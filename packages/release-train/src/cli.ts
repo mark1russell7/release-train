@@ -299,6 +299,42 @@ export function redactNames(text: string, names: Iterable<string>, key: string):
   return t;
 }
 
+/** The part of `process` that `exitWithResult` uses. Tests give a fake. */
+export interface ExitPort {
+  exitCode?: number | string | null | undefined;
+  once(event: "beforeExit", listener: () => void): unknown;
+  readonly stderr: { write(text: string): unknown };
+}
+
+/** This text tells why a command that ended with no result failed. */
+export const NO_RESULT =
+  "release-train: the command ended with no result. A wait held no timer that keeps Node alive, so the process stopped in the wait.\n";
+
+/**
+ * This function sets the exit code of the process from the result of a command.
+ * When the event loop is empty before the command has a result, the exit code is 1, not 0.
+ * Thus a step that stops inside a wait fails, and the next step does not read a report that is not there.
+ */
+export function exitWithResult(work: Promise<number>, proc: ExitPort = process): void {
+  let settled = false;
+  proc.once("beforeExit", () => {
+    if (settled) return;
+    proc.stderr.write(NO_RESULT);
+    proc.exitCode = 1;
+  });
+  work.then(
+    (code) => {
+      settled = true;
+      proc.exitCode = code;
+    },
+    (e: unknown) => {
+      settled = true;
+      proc.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);
+      proc.exitCode = 1;
+    },
+  );
+}
+
 /** This function starts the command line. */
 export async function main(argv: readonly string[]): Promise<number> {
   const o = parseArgs(argv);

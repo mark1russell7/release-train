@@ -1,4 +1,4 @@
-import { retry, retryAfterDelay, type Clock } from "@mark1russell7/service";
+import { platformClock, retry, retryAfterDelay, type Clock } from "@mark1russell7/service";
 import type { Backoff } from "@mark1russell7/service/backoff";
 import { attestationsUrl, workflowProvenance, type Attestations } from "./attest.ts";
 import { DEP_TYPES } from "./types.ts";
@@ -50,6 +50,13 @@ export interface RetryOptions {
 
 /** The default backoff of the GitHub reads: 1 s, 2 s, 4 s and more, up to 15 s, with the full jitter. */
 export const DEFAULT_BACKOFF: Backoff = { base: 1000, factor: 2, cap: 15000, jitter: { kind: "subtract", fraction: 1 } };
+
+/**
+ * This clock waits between the tries when the options give no clock. Its timers keep the Node process alive.
+ * The default clock of `retry` is `realClock`, and its timers do not. During a wait for a rate limit, no other work held
+ * the process, so the command ended with exit code 0 and no report (Train run 43749025226).
+ */
+export const RETRY_CLOCK: Clock = platformClock();
 
 /** This function tells if a status can pass with time: 429 (too many requests) and each 5xx status. */
 export const retryableStatus = (status: number): boolean => status === 429 || status >= 500;
@@ -280,7 +287,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       {
         ...(opts.retry?.backoff ?? DEFAULT_BACKOFF),
         tries: attempts,
-        ...(opts.retry?.clock ? { clock: opts.retry.clock } : {}),
+        clock: opts.retry?.clock ?? RETRY_CLOCK,
         ...(opts.retry?.random ? { random: opts.retry.random } : {}),
         delayOf: (error, attempt) => {
           log(`retry ${attempt} of ${attempts - 1}: ${error instanceof Error ? error.message : String(error)}${error instanceof BusyAnswer ? "" : ` for ${url}`}`);

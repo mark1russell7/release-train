@@ -1,9 +1,42 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { applyHolding, hashKey, paceOptions, parseArgs } from "./cli.ts";
+import { applyHolding, hashKey, NO_RESULT, paceOptions, parseArgs } from "./cli.ts";
+
+/** This function starts `exitWithResult` of cli.ts in a new Node process with a command result, and gives the answer. */
+function exitOf(work: string): { status: number | null; stderr: string } {
+  const cliUrl = JSON.stringify(new URL("./cli.ts", import.meta.url).href);
+  const source = `import { exitWithResult } from ${cliUrl}; import { realClock } from "@mark1russell7/service";\nexitWithResult(${work});`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", source], {
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  return { status: r.status, stderr: r.stderr };
+}
+
+describe("the exit code of a command", () => {
+  it("is the result of the command", () => {
+    expect(exitOf("Promise.resolve(3)").status).toBe(3);
+    expect(exitOf("Promise.resolve(0)").status).toBe(0);
+  });
+
+  it("is 1 with the message when the command throws", () => {
+    const r = exitOf(`Promise.reject(new Error("the token is bad"))`);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("the token is bad");
+  });
+
+  // Train run 43749025226: apply waited on a timer of realClock, Node ended in the wait, and the step was green with no report.
+  it("is 1 when the process ends inside a wait that holds no timer", () => {
+    const r = exitOf("new Promise((done) => realClock.after(60_000, () => done(0)))");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(NO_RESULT.trim());
+  });
+});
 
 const workflow = readFileSync(new URL("../../../.github/workflows/train.yml", import.meta.url), "utf8");
 

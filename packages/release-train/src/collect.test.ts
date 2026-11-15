@@ -1,7 +1,9 @@
 // All names in these tests are made up. No test uses the network.
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { summary } from "./cli.ts";
 import { retryAfterDelay, type Clock } from "@mark1russell7/service";
@@ -570,6 +572,22 @@ describe("the retries of the GitHub reads", () => {
     expect(retryAfterDelay("Thu, 01 Jan 2026 00:00:10 GMT", now)).toBe(10_000);
     expect(retryAfterDelay("soon", now)).toBeNull();
     expect(retryAfterDelay(null, now)).toBeNull();
+  });
+
+  // Train run 43749025226: the wait for a rate limit was on realClock, and Node ended in the wait with exit code 0.
+  it("waits between the tries on a clock that keeps the Node process alive", () => {
+    const collectUrl = JSON.stringify(new URL("./collect.ts", import.meta.url).href);
+    const run = (clock: string) =>
+      spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", `import { RETRY_CLOCK } from ${collectUrl}; import { realClock } from "@mark1russell7/service";\n${clock}.after(50, () => process.stdout.write("ran"));`],
+        { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 20_000 },
+      );
+    const held = run("RETRY_CLOCK");
+    expect(held.stderr).not.toContain("Error");
+    expect(held.stdout).toBe("ran");
+    // The control: the timer of realClock does not hold the process, so the process ends before the timer.
+    expect(run("realClock").stdout).toBe("");
   });
 });
 
