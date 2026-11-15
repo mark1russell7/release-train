@@ -6,6 +6,7 @@ import { applyHolds, lagOver, lagReport, lagSummary } from "./lag.ts";
 import type { LagReport } from "./lag.ts";
 import { apply, applySummary, busyRunners, hashName, MAX_PUSHES, pendingVersions, publicReport } from "./apply.ts";
 import { collect, listRepos, pool } from "./collect.ts";
+import { requestMeter } from "./meter.ts";
 import { writeDb } from "./db.ts";
 import { buildGraph, publicView } from "./graph.ts";
 import { plan } from "./plan.ts";
@@ -468,12 +469,16 @@ async function runApply(o: CliOptions): Promise<number> {
   try {
     const read = o.state === undefined ? null : readState(o.state);
     if (read?.note) log(read.note);
-    const gh = gitHub({ token: tok });
+    // The meter counts the GitHub requests of each part of the run, for the report.
+    const meter = requestMeter();
+    const gh = gitHub({ token: tok, fetch: meter.fetch });
     // The reads of the rate limit at the start and at the end give the GitHub requests of the run. A failed read is no read.
     const rateStart = await readRateLimit(gh);
+    meter.part("collect");
     const data = await collect({
       owner: o.owner,
       token: tok,
+      fetch: meter.fetch,
       log,
       onRepos: (repos) => hide(repos.filter((r) => r.private).map((r) => r.name)),
       ...(read ? { npmTimes: read.state.npm } : {}),
@@ -483,20 +488,19 @@ async function runApply(o: CliOptions): Promise<number> {
     const p = plan(graph);
     // Without a state file the train keeps no first sight of a need, so the run gives no start for a need with no publish time.
     const starts = read ? needStarts(data.npm, read.state.seen, (o.now ?? new Date()).toISOString(), (k) => hashName(k, key)) : null;
-    const updater = gitUpdater({ owner: o.owner, token: tok, author: parseAuthor(o.author) });
+    const updater = gitUpdater({ owner: o.owner, token: tok, author: parseAuthor(o.author), fetch: meter.fetch });
+    meter.part("sync facts");
+    const facts = o.sync ? await syncFacts({ gh, owner: o.owner, fetch: meter.fetch }) : null;
+    meter.part("urgent");
+    const urgent = await urgentNames(o, gh, log);
+    meter.part("apply");
     const report = await apply({
       owner: o.owner,
       plan: p,
       gh,
       updater,
-      sync: o.sync
-        ? {
-            updater,
-            facts: await syncFacts({ gh, owner: o.owner }),
-            workflows: o.workflows,
-          }
-        : null,
-      ...paceOptions({ ...o, urgent: await urgentNames(o, gh, log) }),
+      sync: o.sync ? { updater, facts, workflows: o.workflows } : null,
+      ...paceOptions({ ...o, urgent }),
       runnersBusy: busyRunners(gh, o.owner, data.repos.map((r) => r.name)),
       dryRun: o.dryRun,
       only: o.only,
@@ -508,6 +512,7 @@ async function runApply(o: CliOptions): Promise<number> {
       ...(starts ? { needSince: (u) => starts.since(u.repo, u.items) } : {}),
     });
     report.rateLimit = { start: rateStart, end: await readRateLimit(gh) };
+    report.requests = meter.counts();
     if (o.state !== undefined && starts) {
       writeFileSync(o.state, `${JSON.stringify({ version: 1, npm: data.npmTimes ?? {}, seen: starts.seen() })}\n`);
       const c = starts.counts();

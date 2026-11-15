@@ -6,6 +6,7 @@ import { CANDIDATE_POLICY, bodyAttempt, bodyItems, candidateItems, decide, decid
 import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateKind, CandidateMode, CandidatePolicy, CandidateRule, DecideResult } from "./candidate-policy.ts";
 import { pool } from "./collect.ts";
 import { rateLimitLine } from "./github.ts";
+import { requestLine, type RequestCounts } from "./meter.ts";
 import type { GitHub, RateLimitReport } from "./github.ts";
 import { holdsUpdate } from "./holds.ts";
 import type { LagHold } from "./holds.ts";
@@ -407,6 +408,8 @@ export interface ApplyReport {
   candidates?: CandidateReport;
   /** The reads of the rate limit of the token at the start and at the end of the run. The command `apply` adds them. */
   rateLimit?: RateLimitReport;
+  /** The counts of the GitHub requests of the run, by part and by kind. The command `apply` adds them. */
+  requests?: RequestCounts;
 }
 
 /** An action of a train branch: a push, a merge or a wait. */
@@ -1046,6 +1049,7 @@ export function applySummary(r: ApplyReport): string {
     }
   }
   if (r.rateLimit) lines.push(rateLimitLine(r.rateLimit));
+  if (r.requests) lines.push(requestLine(r.requests));
   const counts = new Map<RepoState, number>();
   for (const x of r.results) counts.set(x.state, (counts.get(x.state) ?? 0) + 1);
   lines.push(`States: ${[...counts].map(([k, v]) => `${v} ${k}`).join(", ") || "none"}`, "");
