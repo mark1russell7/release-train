@@ -1,0 +1,18 @@
+# A probe of "concurrency: queue: max" for mark1russell7/client#631. Three pushes start three runs
+# in one group. With "queue: max" no run is cancelled; with the default "single" the middle one is.
+# The branch is deleted after the probe.
+name: queue probe
+on:
+  push:
+    branches: [probe/queue-max]
+permissions: {}
+concurrency:
+  group: queue-probe
+  cancel-in-progress: false
+  queue: max
+jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: sleep 45 && echo "run ${{ github.run_number }} of ${{ github.sha }}"
