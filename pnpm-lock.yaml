@@ -177,7 +177,7 @@ importers:
     devDependencies:
       '@mark1russell7/api-report':
         specifier: ^0.5.3
-        version: 0.5.27
+        version: 0.5.28
       '@mark1russell7/conventions':
         specifier: ^0.58.0
         version: 0.58.0
@@ -489,8 +489,8 @@ packages:
       zod:
         optional: true
 
-  '@mark1russell7/api-report@0.5.27':
-    resolution: {integrity: sha512-ILU8D8j+YGbJQHvhmJnodn/GbZu1pASS9jLG+lnAptxq/G2pRiRpNpMZbJPFgsAKehTFLJUexpLbJtYroU1oVA==}
+  '@mark1russell7/api-report@0.5.28':
+    resolution: {integrity: sha512-YTtqBG6whqKcmpCNfwseCJ4maANljkxDy5AV70EjBsbPpEs1NznxgUh2VXaEtGTLcMSdL1mmxC/sKgxf/NDWJg==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -511,6 +511,11 @@ packages:
 
   '@mark1russell7/conventions@0.58.0':
     resolution: {integrity: sha512-+ZAroFxz2TfiR2KPFfrx7RJCa++vuqpEPoMlZzjZwy9pgpycSiP1QK8rrTZ5VkwOsf0L8y1FQu0XacxHv+IWpw==}
+    engines: {node: '>=22'}
+    hasBin: true
+
+  '@mark1russell7/conventions@0.59.0':
+    resolution: {integrity: sha512-LYn7CDE8P0mMyrc+sx1gnTiHKEdOCLcSrQ7YjfILhaltlZeZflDCazjgX2y9WrtruftRK3EUdqtfNgbJCN/uoQ==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -1539,9 +1544,9 @@ snapshots:
     optionalDependencies:
       zod: 4.6.7
 
-  '@mark1russell7/api-report@0.5.27':
+  '@mark1russell7/api-report@0.5.28':
     dependencies:
-      '@mark1russell7/conventions': 0.58.0
+      '@mark1russell7/conventions': 0.59.0
 
   '@mark1russell7/code-shape@0.0.2': {}
 
@@ -1569,6 +1574,12 @@ snapshots:
       - zod
 
   '@mark1russell7/conventions@0.58.0':
+    dependencies:
+      '@mark1russell7/code-shape': 0.0.2
+      '@mark1russell7/text': 0.0.28
+      yaml: 2.9.1
+
+  '@mark1russell7/conventions@0.59.0':
     dependencies:
       '@mark1russell7/code-shape': 0.0.2
       '@mark1russell7/text': 0.0.28
