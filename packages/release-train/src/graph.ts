@@ -1,3 +1,4 @@
+import { readKeeps } from "./keep.ts";
 import { BLOCKING_KINDS, DEP_TYPES, UPDATE_SCRIPT } from "./types.ts";
 import type { Edge, Graph, Importer, ManifestFile, NpmInfo, PackageNode, RepoHooks, RepoInfo, RepoSnapshot } from "./types.ts";
 import { parseSpec } from "./parse.ts";
@@ -53,6 +54,9 @@ export function buildGraph(input: GraphInput): Graph {
       needsAgeRule: needsAgeRule({ lockKind: repo.lockKind, pnpmWorkspace: repo.pnpmWorkspace ?? null, packageManager: repo.packageManager ?? null }, ownScopes(input.owner)),
       ...hooksField(repo.manifests),
     };
+    const kept = readKeeps(repo.manifests.find((m) => m.path === "")?.manifest);
+    if (kept.keeps.length > 0) info.keeps = kept.keeps;
+    for (const fault of kept.faults) info.warnings.push(`package.json: ${fault}.`);
     for (const { path, manifest: m } of repo.manifests) {
       const published = Boolean(m.name) && m.private !== true;
       importers.push({

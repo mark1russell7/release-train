@@ -460,3 +460,62 @@ describe("the versions of the open pull requests", () => {
     expect(publicView(g).pulls).toEqual([]);
   });
 });
+
+describe("kept exact ranges (releaseTrain.keep)", () => {
+  const packing = repo("packing-repo", { "": { name: "@ex/packing", version: "0.20.0" } });
+  const site = (range: string, keep: unknown) =>
+    repo(
+      "site-repo",
+      {
+        "": { name: "site-root", private: true, releaseTrain: { keep } },
+        "packages/site": { name: "site", private: true, dependencies: { "@ex/packing": range } },
+      },
+      { resolved: { "packages/site": { "@ex/packing": range.replace(/^\^/, "") } } },
+    );
+  const registry = { "@ex/packing": npm("0.20.0") };
+  const REASON = "The data stamp is a fixed study of 0.6.1.";
+
+  it("leaves a kept exact range as it is and lists it as kept", () => {
+    const p = run([packing, site("0.6.1", { "packages/site": { "@ex/packing": REASON } })], registry);
+    const edge = p.edges.find((e) => e.to === "@ex/packing");
+    expect(edge?.status).toBe("current");
+    expect(edge?.why).toContain(REASON);
+    expect(p.actions.filter((a) => a.repo === "site-repo")).toEqual([]);
+    expect(p.kept).toEqual([{ repo: "site-repo", path: "packages/site", dep: "@ex/packing", type: "dependencies", range: "0.6.1", reason: REASON }]);
+    expect(p.counts.kept).toBe(1);
+    expect(p.keepFaults).toEqual([]);
+  });
+
+  it("gives a fault for a kept caret range, and moves it as usual", () => {
+    const p = run([packing, site("^0.6.1", { "./packages/site/": { "@ex/packing": REASON } })], registry);
+    expect(p.kept).toEqual([]);
+    expect(p.keepFaults).toHaveLength(1);
+    expect(p.keepFaults[0]).toContain("^0.6.1");
+    expect(p.counts.keepFaults).toBe(1);
+    expect(p.actions.filter((a) => a.repo === "site-repo").map((a) => a.kind)).toEqual(["adopt-breaking"]);
+  });
+
+  it("gives a fault for a keep with no reason, and keeps nothing", () => {
+    const p = run([packing, site("0.6.1", { "packages/site": { "@ex/packing": " " } })], registry);
+    expect(p.kept).toEqual([]);
+    expect(p.repos.find((r) => r.name === "site-repo")?.warnings.join("\n")).toContain("has no reason");
+    expect(p.actions.filter((a) => a.repo === "site-repo").map((a) => a.kind)).toEqual(["adopt-breaking"]);
+  });
+
+  it("gives a fault for a keep of a package that the folder does not have", () => {
+    const p = run([packing, site("0.6.1", { "packages/site": { "@ex/packing": REASON, "@ex/other": REASON } })], registry);
+    expect(p.kept).toHaveLength(1);
+    expect(p.keepFaults).toEqual([expect.stringContaining("@ex/other")]);
+  });
+
+  it("starts no cascade release from a kept runtime range of a published package", () => {
+    const lib = repo(
+      "lib-repo",
+      { "": { name: "@ex/lib", version: "1.0.0", dependencies: { "@ex/packing": "0.6.1" }, releaseTrain: { keep: { "": { "@ex/packing": REASON } } } } },
+      { resolved: { "": { "@ex/packing": "0.6.1" } } },
+    );
+    const p = run([packing, lib], { ...registry, "@ex/lib": npm("1.0.0") });
+    expect(p.actions.filter((a) => a.repo === "lib-repo")).toEqual([]);
+    expect(p.kept.map((k) => k.repo)).toEqual(["lib-repo"]);
+  });
+});
