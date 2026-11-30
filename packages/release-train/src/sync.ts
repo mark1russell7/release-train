@@ -6,7 +6,7 @@ import { matchWorkspaces, parsePnpmWorkspace } from "./parse.ts";
 import { escapeRegExp as escapeRe } from "@mark1russell7/text";
 import { addSummaryJob, hasSummaryJob, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
 import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
-import { gapLine, workflowGaps, type ReadAt } from "./permissions.ts";
+import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
 import { assignDays, configDay, pullRequestJobs, PRESET_DAY, renovateSchedule, usesSharedPreset, withSchedule, type DayInput, type RenovateConfig, type RenovateDay } from "./renovate.ts";
 
