@@ -62,7 +62,7 @@ jobs:
   build:
     name: Build and pack
     needs: verify
-    uses: mark1russell7/template/.github/workflows/reusable-release-build.yml@27910b1fe5fe4a5f47f5ba86642b345d2e35872a # main
+    uses: mark1russell7/template/.github/workflows/reusable-release-build.yml@b9a3306274be6ddb52a682c7ddad376e0c813d4b # main
     permissions:
       contents: read
 
@@ -72,7 +72,7 @@ jobs:
     name: Version pull request
     needs: build
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.mode == 'version' }}
-    uses: mark1russell7/template/.github/workflows/reusable-release-version.yml@27910b1fe5fe4a5f47f5ba86642b345d2e35872a # main
+    uses: mark1russell7/template/.github/workflows/reusable-release-version.yml@b9a3306274be6ddb52a682c7ddad376e0c813d4b # main
     permissions:
       # The branch changeset-release/main and the pull request
       contents: write
@@ -106,14 +106,14 @@ jobs:
       # the pin. Renovate does not move it: the release session moves it at a quiet time, because a
       # workflow change between a version merge and its tag job makes GitHub refuse the tag (HTTP 403).
       - id: publish
-        uses: mark1russell7/template/.github/actions/npm-publish@27910b1fe5fe4a5f47f5ba86642b345d2e35872a # main
+        uses: mark1russell7/template/.github/actions/npm-publish@b9a3306274be6ddb52a682c7ddad376e0c813d4b # main
 
   tag:
     name: Git tag and GitHub release
     needs: [build, publish]
     # Also after a failed publish: each version that it published before the failure gets its tag.
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.mode != 'version' }}
-    uses: mark1russell7/template/.github/workflows/reusable-release-tag.yml@27910b1fe5fe4a5f47f5ba86642b345d2e35872a # main
+    uses: mark1russell7/template/.github/workflows/reusable-release-tag.yml@b9a3306274be6ddb52a682c7ddad376e0c813d4b # main
     permissions:
       contents: write
     with:
