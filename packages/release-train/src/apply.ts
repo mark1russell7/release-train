@@ -453,7 +453,7 @@ export interface CandidatePair {
  * `merge-failed`: GitHub refused the merge of a candidate, and no push follows. Only the mode `one-candidate` gives it.
  * `other-commits`: the branch of the open pull request has a commit that the train did not write, or GitHub did not list its commits. Refer to `otherCommits`.
  * `merge-gate`: the change covers a merge gate of the repository, and its commit status is missing, not `success` or old (see `merge-gates.ts`).
- * `permissions`: the permission gate holds the pins of the template sync. A called workflow at the new commit asks for more permissions than its caller job grants (see `permissions.ts`).
+ * `permissions`: the permission gate holds the pins of the template sync. A called workflow at the new commit asks for more permissions than its caller job grants (see the entry /permissions of @mark1russell7/conventions).
  */
 export type HeldCause = "limit" | "busy" | "young" | "release-run" | "release-check" | "skip" | "error" | "merge-failed" | "other-commits" | "merge-gate" | "permissions";
 
