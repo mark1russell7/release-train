@@ -509,11 +509,6 @@ packages:
     resolution: {integrity: sha512-7vYnlTkNTuPia5GXimxVildlFreRrbpZBqNEq92sNzd9e4pNRQ1r+BbAAH8x/uLzBLA3nr5oNJNp64tDs5zA8A==}
     engines: {node: '>=22.12'}
 
-  '@mark1russell7/conventions@0.58.0':
-    resolution: {integrity: sha512-+ZAroFxz2TfiR2KPFfrx7RJCa++vuqpEPoMlZzjZwy9pgpycSiP1QK8rrTZ5VkwOsf0L8y1FQu0XacxHv+IWpw==}
-    engines: {node: '>=22'}
-    hasBin: true
-
   '@mark1russell7/conventions@0.59.0':
     resolution: {integrity: sha512-LYn7CDE8P0mMyrc+sx1gnTiHKEdOCLcSrQ7YjfILhaltlZeZflDCazjgX2y9WrtruftRK3EUdqtfNgbJCN/uoQ==}
     engines: {node: '>=22'}
@@ -1572,12 +1567,6 @@ snapshots:
       '@mark1russell7/rigor-statistics': 0.2.36
     transitivePeerDependencies:
       - zod
-
-  '@mark1russell7/conventions@0.58.0':
-    dependencies:
-      '@mark1russell7/code-shape': 0.0.2
-      '@mark1russell7/text': 0.0.28
-      yaml: 2.9.1
 
   '@mark1russell7/conventions@0.59.0':
     dependencies:
