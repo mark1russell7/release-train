@@ -1,4 +1,6 @@
 import semver from "semver";
+import { isExactRange, keepOf } from "./keep.ts";
+import type { KeptRange } from "./keep.ts";
 import type { DepType, Edge, Graph, Importer, PackageNode, RepoInfo } from "./types.ts";
 
 /** The kinds of the actions of a plan. */
@@ -133,6 +135,17 @@ export interface BehindRange {
   version: string;
 }
 
+/** A range that a repository keeps on purpose (`releaseTrain.keep`, keep.ts). The train does not move it. */
+export interface KeptEdge {
+  repo: string;
+  /** The folder of the package.json. The root folder is the empty string. */
+  path: string;
+  dep: string;
+  type: DepType;
+  range: string;
+  reason: string;
+}
+
 /** The plan: the actions in order and the state of each node and edge. */
 export interface Plan {
   owner: string;
@@ -149,6 +162,10 @@ export interface Plan {
     taken: number;
     /** The count of the published workspace ranges that do not cover the next version. Each gets a cascade release. */
     behind: number;
+    /** The count of the exact ranges that a repository keeps on purpose (`releaseTrain.keep`). */
+    kept: number;
+    /** The count of the keeps that keep nothing: a range that is not exact, or a folder with no range of the package. */
+    keepFaults: number;
   };
   actions: Action[];
   nodes: NodeState[];
@@ -160,6 +177,10 @@ export interface Plan {
   taken: TakenVersion[];
   /** The published workspace ranges that do not cover the next version. The plan gives each dependent a cascade release. */
   behind: BehindRange[];
+  /** The exact ranges that a repository keeps on purpose. The train lists them and does not move them. */
+  kept: KeptEdge[];
+  /** The keeps that keep nothing, in plain words. The train moves such a range as usual. */
+  keepFaults: string[];
   repos: RepoInfo[];
   reposWithoutPnpmLock: string[];
   warnings: string[];
@@ -362,6 +383,11 @@ export function plan(g: Graph): Plan {
   // arm of a bench), so the release train does not move it and it makes no cascade.
   const ownName = new Set(g.edges.filter((e) => !isAlias(e)).map((e) => `${e.from}|${e.to}`));
   const secondCopy = (e: Edge): boolean => isAlias(e) && ownName.has(`${e.from}|${e.to}`);
+  // An exact registry range that its repository keeps (releaseTrain.keep). It does not change, so it starts no cascade.
+  const keptEdge = (e: Edge): boolean => {
+    const imp = importers.get(e.from);
+    return e.kind === "registry" && imp !== undefined && keepOf(repoInfo.get(imp.repo)?.keeps, imp.path, e.to) !== undefined && isExactRange(e.range ?? "*");
+  };
 
   // 2. The cascade: a breaking adoption in a runtime section of a published dependent makes it release.
   const cascade = new Map<string, Bump>();
@@ -382,7 +408,7 @@ export function plan(g: Graph): Plan {
       publishBy.set(name, `release:${p.repo}`);
     }
     for (const e of g.edges) {
-      if ((e.kind !== "registry" && e.kind !== "workspace") || !isRuntime(e.type) || secondCopy(e)) continue;
+      if ((e.kind !== "registry" && e.kind !== "workspace") || !isRuntime(e.type) || secondCopy(e) || keptEdge(e)) continue;
       const dep = pkgOfImporter(importers.get(e.from));
       // A workspace range has its real range only on npm: pnpm wrote it at the last publish of the dependent.
       const range = e.kind === "workspace" ? (dep?.npm.latestDeps?.[e.type]?.[e.to] ?? null) : e.range;
@@ -401,6 +427,9 @@ export function plan(g: Graph): Plan {
   }
 
   // 3. The state of each edge.
+  const kept: KeptEdge[] = [];
+  const keepFaults: string[] = [];
+  const usedKeeps = new Set<KeptRange>();
   const edges: EdgeState[] = g.edges.map((e) => {
     const imp = importers.get(e.from) as Importer;
     const p = pkgs.get(e.to) as PackageNode;
@@ -427,6 +456,17 @@ export function plan(g: Graph): Plan {
     if (e.kind === "tag") {
       if (e.range === "latest") return st("current", "The dist-tag latest always gives the newest version.");
       return st("flagged", `The dist-tag "${e.range}" is not a range. The release train does not move it.`);
+    }
+    // A range that the repository keeps on purpose (item strategy/train-keep-exact-ranges). Only an exact range stays.
+    const keep = keepOf(repoInfo.get(imp.repo)?.keeps, imp.path, e.to);
+    if (keep) {
+      usedKeeps.add(keep);
+      const where = `${imp.repo}/${imp.path || "."}`;
+      if (isExactRange(e.range ?? "*")) {
+        kept.push({ repo: imp.repo, path: imp.path, dep: e.to, type: e.type, range: e.range ?? "*", reason: keep.reason });
+        return st("current", `${where} keeps the exact range ${e.range ?? "*"} on purpose (releaseTrain.keep): ${keep.reason} The release train does not move it.`);
+      }
+      keepFaults.push(`${where}: releaseTrain.keep names ${e.to}, but its range ${e.range ?? "*"} in ${e.type} is not exact, so the train moves it as usual. Keep only an exact version, or remove the keep.`);
     }
     if (!t) return st("waiting", `${e.to} has no version on npm or on main.`);
     const range = e.range ?? "*";
@@ -457,6 +497,12 @@ export function plan(g: Graph): Plan {
     }
     return st("blocked", `The range ${range} asks for a version that is newer than npm (${latest ?? "none"}) and main (${p.version ?? "none"}).`);
   });
+
+  for (const r of g.repos) {
+    for (const k of r.keeps ?? []) {
+      if (!usedKeeps.has(k)) keepFaults.push(`${r.name}/${k.path || "."}: releaseTrain.keep names ${k.dep}, but that package.json has no range of ${k.dep} from npm, so the keep keeps nothing.`);
+    }
+  }
 
   // 4. The actions.
   const actions = new Map<string, Action>();
@@ -710,6 +756,8 @@ export function plan(g: Graph): Plan {
       blockingFlags: flags.filter((f) => f.blocking).length,
       taken: taken.size + clashes.length,
       behind: behind.size,
+      kept: kept.length,
+      keepFaults: keepFaults.length,
     },
     actions: ordered,
     nodes,
@@ -719,6 +767,8 @@ export function plan(g: Graph): Plan {
     flags,
     taken: [...taken.values(), ...clashes].sort((x, y) => x.name.localeCompare(y.name) || x.version.localeCompare(y.version) || x.pulls.length - y.pulls.length),
     behind: [...behind.values()].sort((x, y) => x.name.localeCompare(y.name) || x.dep.localeCompare(y.dep)),
+    kept: kept.sort((x, y) => x.repo.localeCompare(y.repo) || x.path.localeCompare(y.path) || x.dep.localeCompare(y.dep) || x.type.localeCompare(y.type)),
+    keepFaults,
     repos: g.repos,
     reposWithoutPnpmLock: g.repos.filter((r) => r.lockKind !== "pnpm" && r.importers > 0).map((r) => r.name),
     warnings,

@@ -16,6 +16,7 @@ export * from "@mark1russell7/conventions/permissions";
 export * from "./renovate.ts";
 export * from "./tags.ts";
 export * from "./holds.ts";
+export * from "./keep.ts";
 export * from "./lag.ts";
 export * from "./attest.ts";
 export * from "./move.ts";

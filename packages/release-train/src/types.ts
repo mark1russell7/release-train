@@ -1,3 +1,4 @@
+import type { KeptRange } from "./keep.ts";
 /** The four sections of a `package.json` that hold dependencies. */
 export type DepType = "dependencies" | "peerDependencies" | "optionalDependencies" | "devDependencies";
 
@@ -28,6 +29,8 @@ export interface Manifest {
   packageManager?: string;
   /** The graph reads only the names of the scripts that the updater starts (`RepoHooks`). */
   scripts?: Record<string, unknown>;
+  /** The settings of the train: `mergeGates` (merge-gates.ts) and `keep` (keep.ts). The graph reads only `keep`. */
+  releaseTrain?: unknown;
 }
 
 /** The root script that the train starts after the install of each update. Its file changes go into the train commit. */
@@ -167,6 +170,8 @@ export interface RepoInfo {
   submodules?: string[];
   /** The scripts of the repository that the updater starts. Absent: the repository has none of them. */
   hooks?: RepoHooks;
+  /** The ranges that the repository keeps on purpose (`releaseTrain.keep` of its root package.json, keep.ts). Absent: none. */
+  keeps?: KeptRange[];
 }
 
 /** The dependency graph of the packages of one owner. */

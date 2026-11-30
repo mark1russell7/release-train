@@ -271,8 +271,11 @@ export function summary(p: Plan, progress: Readonly<Record<string, Progress>> = 
     `Nodes: ${Object.entries(c.nodes).map(([k, v]) => `${v} ${k}`).join(", ")}`,
     `Flags: ${c.flags} git/file/link specifiers, ${c.blockingFlags} block a release`,
     `Versions: ${c.taken} not free, ${c.behind} published ranges behind`,
+    `Kept: ${c.kept} exact ranges kept on purpose, ${c.keepFaults} keeps that keep nothing`,
   ];
   for (const t of p.taken) lines.push(`taken: ${t.name}@${t.version} (${[t.repo, ...t.pulls.map((n) => `#${n}`)].join(" ")}). ${t.why}`);
+  for (const k of p.kept) lines.push(`kept: ${k.repo}/${k.path || "."} keeps ${k.dep}@${k.range} in ${k.type}. ${k.reason}`);
+  for (const fault of p.keepFaults) lines.push(`keep fault: ${fault}`);
   for (const b of p.behind) lines.push(`behind: ${b.name} has ${b.dep}@${b.range} on npm, but ${b.dep} goes to ${b.version}. ${b.name} gets a cascade release in ${b.repo}.`);
   if (p.cycles.length > 0) lines.push(`Cycles: ${p.cycles.map((cy) => `${cy.packages.join(" <-> ")}${cy.runtime ? " (runtime)" : " (dev)"}`).join("; ")}`);
   if (p.actionCycles.length > 0) lines.push(`Action cycles: ${p.actionCycles.map((cy) => cy.join(" <-> ")).join("; ")}`);
