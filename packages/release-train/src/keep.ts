@@ -1,16 +1,17 @@
+import { isRecord } from "@mark1russell7/optional/read";
 import semver from "semver";
 import { SETTINGS_KEY } from "./merge-gates.ts";
 
 /**
- * One range that a repository keeps on purpose, from the field `releaseTrain.keep` of its root package.json. The train
- * does not move the range of `dep` in the package.json of the folder `path`, and it lists the range as kept in the report.
+ * One range that a repository keeps on purpose, from the field `releaseTrain.keep` of its root package.json.
+ * The train does not move the range of `dep` in the package.json of the folder `path`. The report lists the range as kept.
  *
  * The field maps a package folder (the root folder is "" or ".") to the names of the kept packages and the reason of
  * each keep:
  *
  *   "releaseTrain": { "keep": { "packages/site": { "@ex/packing": "The data stamp is a fixed study of 0.6.1." } } }
  *
- * Only an exact range (one version, such as `0.6.1`) can be kept. A caret range moves with each install, so a keep of
+ * Only an exact range (one version, for example `0.6.1`) can be kept. A caret range moves with each install, so a keep of
  * it says nothing. On 11-27 the train moved the exact pin `0.6.1` of a site to `^0.20.0`, and its stamp test stayed red
  * for 24 hours (item strategy/train-keep-exact-ranges).
  */
@@ -27,12 +28,16 @@ export interface KeepReading {
   faults: string[];
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** This function gives the folder of a key of the field: no "./" at the start, no "/" at the end, and "" for the root. */
+/**
+ * This function gives the folder of a key of the field. It drops each empty segment and each "." segment.
+ * The root folder is "".
+ */
 export function keepFolder(key: string): string {
-  const folder = key.trim().replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, "");
-  return folder === "." ? "" : folder;
+  return key
+    .trim()
+    .split(/[/\\]/)
+    .filter((segment) => segment !== "" && segment !== ".")
+    .join("/");
 }
 
 /**
