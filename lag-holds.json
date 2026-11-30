@@ -6,13 +6,6 @@
       "reason": "client takes collections ^0.10.0 since the deprecation release, so the removal of 0.7.0 and 0.10.0 is done. The hold stays for the next minor (0.11.x): @procedures/collections exports the names of its root again, and the client owner checks 0.11 for removed names before the update ships, as its own MINOR if it breaks. Renewed 2026-11-24.",
       "ruling": "https://github.com/mark1russell7/client/blob/556d0a827684e4d7cee70fe35b908e643b088d8d/packages/documentation/SERVER-LAYERS.md#releases-of-the-server-stack",
       "until": "2026-12-07"
-    },
-    {
-      "package": "@mark1russell7/packing",
-      "repo": "template",
-      "reason": "packages/site keeps the exact devDependency 0.6.1: its data stamp is a fixed study of packing 0.6.1 (src/data-stamps.ts, scripts/measure-packing.ts), and src/data-stamps.test.ts checks that the pin equals the stamp version, so template#520 failed on the move to ^0.20.0. The hold ends when the train has a per-repo keep rule (releaseTrain.keep), which replaces it.",
-      "ruling": "https://github.com/mark1russell7/template/blob/27910b1fe5fe4a5f47f5ba86642b345d2e35872a/packages/site/src/data-stamps.test.ts",
-      "until": "2026-12-13"
     }
   ]
 }
