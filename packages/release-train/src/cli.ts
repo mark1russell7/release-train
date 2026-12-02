@@ -24,7 +24,7 @@ import type { Progress } from "./progress.ts";
 import { awaitRelease, dispatchReleased } from "./release.ts";
 import { takeReplaced } from "./urgent.ts";
 import { needStarts, readState } from "./state.ts";
-import { SYNC_RULES, apiFiles, renovateDays, syncFacts, syncRepo, syncSummary } from "./sync.ts";
+import { SYNC_RULES, apiFiles, releaseInFlight, renovateDays, syncFacts, syncRepo, syncSummary } from "./sync.ts";
 import type { SyncPlanItem, WorkflowsMode } from "./sync.ts";
 import { backfillTags, checkWriteWindow, defaultSince, ghCommand, tagRepos, tagsSummary, validDate } from "./tags.ts";
 import { versionFixRun, versionFixSummary } from "./version-fix.ts";
@@ -458,8 +458,7 @@ async function planSync(p: Plan, accounts: Accounts, workflows: WorkflowsMode, l
   const items = await pool(p.repos, 6, async (r): Promise<SyncPlanItem | null> => {
     const files = filesOf.get(r.name) ?? null;
     if (!files) return null;
-    const releaseInFlight = pending.has(r.name) || (r.pendingChangesets ?? 0) > 0;
-    const result = await syncRepo(files, { ...runFacts, repo: r.name, account: r.account, releaseInFlight, private: r.private }, SYNC_RULES, workflows !== "no");
+    const result = await syncRepo(files, { ...runFacts, repo: r.name, account: r.account, releaseInFlight: releaseInFlight(r.name, pending), private: r.private }, SYNC_RULES, workflows !== "no");
     return { repo: r.name, private: r.private, result };
   });
   return items.filter((i): i is SyncPlanItem => i !== null);
