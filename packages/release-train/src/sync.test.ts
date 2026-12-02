@@ -24,6 +24,7 @@ import {
   pinsOf,
   pinsStale,
   printWidthOf,
+  releaseInFlight,
   renovateDays,
   renovateInput,
   syncBody,
@@ -204,6 +205,17 @@ describe("pins", () => {
       expect(Object.keys(r.writes).sort()).toEqual([".github/workflows/ci.yml", ".github/workflows/release.yml"]);
       expect(outcome(r, "pins")).toMatchObject({ state: "applied", needs: [], waits: [] });
     });
+  });
+
+  it("holds release.yml for a version not on npm yet, not for a pending changeset (alerts 12-01)", async () => {
+    // alerts had a changeset on most days, and the old hold kept release.yml 78 template commits behind ci.yml.
+    const pending = new Map([["shipping", [{ name: "@o/shipping", version: "1.2.0" }]]]);
+    expect(releaseInFlight("shipping", pending)).toBe(true);
+    expect(releaseInFlight("busy", pending)).toBe(false);
+    const files = mem({ ".github/workflows/ci.yml": ci(OLD), ".github/workflows/release.yml": release(OLD) });
+    const r = await syncRepo(files, facts({ releaseInFlight: releaseInFlight("busy", pending) }));
+    expect(Object.keys(r.writes).sort()).toEqual([".github/workflows/ci.yml", ".github/workflows/release.yml"]);
+    expect(outcome(r, "pins")?.waits).toEqual([]);
   });
 
   it("keeps the pins of release.yml while a version is in flight", async () => {

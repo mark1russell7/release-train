@@ -19,7 +19,7 @@ import type { Action, ActionItem, Plan } from "./plan.ts";
 import { UPDATE_SCRIPT, type DepType, type LockKind, type RepoHooks } from "./types.ts";
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
-import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
+import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, releaseInFlight, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
 import type { RepoFiles, RunFacts, SyncFacts, SyncPush, SyncResult, SyncRule, SyncUpdater, WorkflowsMode } from "./sync.ts";
 import type { SyncStarts } from "./state.ts";
 
@@ -2409,13 +2409,12 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     // waits from the template commit that it needs, not from for ever.
     const syncSince = pacing ? ((await commitDate(TEMPLATE_REPO, s.facts.templateSha)) ?? runStart) : runStart;
     const pending = pendingVersions(o.plan, o.only ?? null);
-    const changesets = new Set(o.plan.repos.filter((r) => (r.pendingChangesets ?? 0) > 0).map((r) => r.name));
     let workflows = s.workflows !== "no";
     /** This function syncs the template files of one repository. */
     const syncOne = async (repo: string, record: DecisionRecord): Promise<void> => {
       const isPrivate = privateOf.get(repo) ?? true;
       const existing = syncOpen.get(repo) ?? null;
-      const facts: SyncFacts = { ...facts0, repo, account: accountOf(repo), releaseInFlight: pending.has(repo) || changesets.has(repo), private: isPrivate };
+      const facts: SyncFacts = { ...facts0, repo, account: accountOf(repo), releaseInFlight: releaseInFlight(repo, pending), private: isPrivate };
       const commonOf = (r: SyncResult) => ({
         repo,
         private: isPrivate,

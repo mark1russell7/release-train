@@ -77,10 +77,20 @@ export interface SyncFacts extends RunFacts {
   repo: string;
   /** The account of the repository. Absent: the account is `owner`, the home account of the template. */
   account?: string | undefined;
-  /** This value is true when a version of the repository is in flight. Then `release.yml` keeps its pins. */
+  /** This value is true when a version of the repository is in flight (`releaseInFlight`). Then `release.yml` keeps its pins. */
   releaseInFlight: boolean;
   /** This value is true for a private repository. Absent: the visibility is not known, and a rule for public repositories only changes nothing. */
   private?: boolean | undefined;
+}
+
+/**
+ * This function tells if a version of a repository is in flight. Then a `package.json` has a version that npm does not have
+ * yet, and the next release run publishes it. A pending changeset is not in flight: it is a later version, and the new pins
+ * apply to it. A busy repository has a changeset on most days, so a hold on changesets kept the pins of `release.yml` old.
+ * On 12-01, alerts pinned the template 78 commits behind `ci.yml`, and the release fix of the template did not reach it.
+ */
+export function releaseInFlight(repo: string, pending: ReadonlyMap<string, unknown>): boolean {
+  return pending.has(repo);
 }
 
 /** The file changes of one rule. A path in `remove` is a file or a folder. */
