@@ -84,10 +84,10 @@ export interface SyncFacts extends RunFacts {
 }
 
 /**
- * This function tells if a version of a repository is in flight: a version in a `package.json` that is not on npm yet, so
- * the next release run publishes it. A pending changeset is not in flight: it is a later version, and the new pins apply to
- * it. A busy repository has a changeset on most days, so a hold on changesets kept the pins of `release.yml` old for good
- * (alerts, 12-01: 78 template commits behind `ci.yml`, and a release fix of the template never reached it).
+ * This function tells if a version of a repository is in flight. Then a `package.json` has a version that npm does not have
+ * yet, and the next release run publishes it. A pending changeset is not in flight: it is a later version, and the new pins
+ * apply to it. A busy repository has a changeset on most days, so a hold on changesets kept the pins of `release.yml` old.
+ * On 12-01, alerts pinned the template 78 commits behind `ci.yml`, and the release fix of the template did not reach it.
  */
 export function releaseInFlight(repo: string, pending: ReadonlyMap<string, unknown>): boolean {
   return pending.has(repo);
