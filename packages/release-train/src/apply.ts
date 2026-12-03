@@ -6,6 +6,8 @@ import type { CandidateTarget } from "./candidate-facts.ts";
 import { CANDIDATE_POLICY, bodyAttempt, bodyFiles, bodyItems, candidateItems, decide, decideWith, markLines, modeFor, nextAttempt, syncItems } from "./candidate-policy.ts";
 import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateKind, CandidateMode, CandidatePolicy, CandidateRule, DecideResult } from "./candidate-policy.ts";
 import { guardLine } from "./budget.ts";
+import { BACKSTOP_KIND, BEHIND_LABEL, BEHIND_MERGE_POLICY, REVERTED_LABEL, backstopAction, behindMergeNoRead, readBehindMerge } from "./behind-merge.ts";
+import type { BehindMergePolicy, BehindMergeVerdict, CommitCi } from "./behind-merge.ts";
 import { gateReasons, gatesFor, readMergeGates } from "./merge-gates.ts";
 import type { CommitStatus, GateReading } from "./merge-gates.ts";
 import { pool } from "./collect.ts";
@@ -584,6 +586,13 @@ export interface ApplyOptions {
    * Absent or null: the train does not read the commits of a branch.
    */
   author?: { name: string; email: string } | null;
+  /**
+   * The policy of the merge of a green pull request of the train or of the template sync that is behind its default branch
+   * (behind-merge.ts). The default is `BEHIND_MERGE_POLICY`. Null: the strict rule, so each branch that is behind gets a new build.
+   */
+  behindMerge?: BehindMergePolicy | null;
+  /** This function waits, between two reads of the mergeable state of GitHub. The default waits with a timer. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** The options of the template sync of `apply`. */
@@ -1419,15 +1428,28 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
    * This function gives the number of commits of the default branch that are not in `sha`, or null when GitHub does not
    * answer. A branch that is behind has CI on an old base. A merge then can give a lockfile with no entry for a version.
    */
-  const compareOf = async (repo: string, sha: string, defaultBranch: string): Promise<{ behind: number; workflows: boolean; files: string[]; cut: boolean } | null> => {
-    const res = await gh.request<{ behind_by: number; files?: { filename: string }[] }>("GET", `${at(repo)}/compare/${encodeURIComponent(defaultBranch)}...${sha}`);
+  const compareOf = async (
+    repo: string,
+    sha: string,
+    defaultBranch: string,
+  ): Promise<{ behind: number; workflows: boolean; files: string[]; cut: boolean; mergeBase: string | null; mainHead: string | null } | null> => {
+    const res = await gh.request<{ behind_by: number; files?: { filename: string }[]; merge_base_commit?: { sha?: string }; base_commit?: { sha?: string } }>(
+      "GET",
+      `${at(repo)}/compare/${encodeURIComponent(defaultBranch)}...${sha}`,
+    );
     if (typeof res.data?.behind_by !== "number") return null;
     const files = (res.data.files ?? []).map((f) => f.filename);
     // GitHub gives at most COMPARE_FILES_MAX files. A longer list can hide a workflow file, so it counts as one.
     const cut = files.length >= COMPARE_FILES_MAX;
-    return { behind: res.data.behind_by, workflows: cut || files.some((f) => f.startsWith(WORKFLOWS_DIR)), files, cut };
+    return {
+      behind: res.data.behind_by,
+      workflows: cut || files.some((f) => f.startsWith(WORKFLOWS_DIR)),
+      files,
+      cut,
+      mergeBase: res.data.merge_base_commit?.sha ?? null,
+      mainHead: res.data.base_commit?.sha ?? null,
+    };
   };
-  const behindBy = async (repo: string, sha: string, defaultBranch: string): Promise<number | null> => (await compareOf(repo, sha, defaultBranch))?.behind ?? null;
 
   /**
    * This function counts the runs of the release workflow on the default branch that are not done (queued, waiting or in
@@ -1567,9 +1589,41 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     return no(r.status === 422 ? conflict : ` The update of the branch failed (HTTP ${r.status}).`);
   };
 
+  const behindPolicy = o.behindMerge === undefined ? BEHIND_MERGE_POLICY : o.behindMerge;
+  const behindRead = new Map<string, BehindMergeVerdict>();
+  /** The reason of a rebuild of a green branch that is behind and that the rule of behind-merge.ts does not merge, by repository and branch. */
+  const rebuildWhy = new Map<string, string>();
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
   /**
-   * This function merges a green pull request, or labels a red one. It gives the new state. It merges only a branch that
-   * has each commit of the default branch, so CI ran on the current base. A branch that is behind waits for a new build.
+   * This function gives the decision of the rule of behind-merge.ts for a green branch of the train or of the template sync
+   * that is behind. It gives null for another branch, or when the policy is null: then the strict rule holds.
+   */
+  const behindVerdict = async (
+    repo: string,
+    pr: Pull,
+    branch: string,
+    cmp: { behind: number; mergeBase: string | null; mainHead: string | null },
+  ): Promise<BehindMergeVerdict | null> => {
+    if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return null;
+    // One read for each head on each head of the default branch: the check before the rebuild and settle share it.
+    const key = cmp.mainHead === null ? null : `${repo}#${pr.number}@${pr.head.sha}...${cmp.mainHead}`;
+    const known = key === null ? undefined : behindRead.get(key);
+    if (known) return known;
+    const io = { get: <T>(path: string) => gh.request<T>("GET", path), sleep };
+    const v = await readBehindMerge(behindPolicy, io, { repoPath: at(repo), number: pr.number, behind: cmp.behind, mergeBase: cmp.mergeBase, mainHead: cmp.mainHead, filesMax: COMPARE_FILES_MAX });
+    if (key !== null) behindRead.set(key, v);
+    return v;
+  };
+  /** This function labels a pull request that the train merged while it was behind, so the backstop reads the CI of its merge commit. */
+  const labelBehind = async (repo: string, pr: Pull): Promise<string> => {
+    const r = await gh.request("POST", `${at(repo)}/issues/${pr.number}/labels`, { labels: [BEHIND_LABEL] });
+    return r.ok ? "" : ` The label ${BEHIND_LABEL} failed (HTTP ${r.status}), so the backstop does not read this merge.`;
+  };
+
+  /**
+   * This function merges a green pull request, or labels a red one. It gives the new state. It merges a branch that has
+   * each commit of the default branch, so CI ran on the current base. A branch of the train or of the template sync that
+   * is behind merges only by the rule of behind-merge.ts. Another branch that is behind waits for a new build.
    *
    * `caughtUp` is true when it merged the default branch into the branch: that is a push. `held` names a cause outside
    * the candidate rules that stopped the merge. `limited` is true when the detail tells the limit of the run.
@@ -1595,16 +1649,23 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const main = meta?.default_branch ?? "main";
       const cmp = await compareOf(repo, pr.head.sha, main);
       if (cmp === null) return { state: "unchanged", ci, detail: `CI is green, but GitHub did not compare the branch with ${main}. The train does not merge it now.` };
+      let behindWhy = "";
       if (cmp.behind > 0) {
-        const caught = await catchUp(repo, pr, main);
-        return {
-          state: "unchanged",
-          ci,
-          behind: cmp.behind,
-          detail: `CI is green, but the branch is ${cmp.behind} commit(s) behind ${main}. The train builds it again from ${main} before a merge.${caught.note}`,
-          ...(caught.pushed ? { caughtUp: true } : {}),
-          ...(caught.limited ? { limited: true } : {}),
-        };
+        const verdict = await behindVerdict(repo, pr, branch, cmp);
+        if (verdict?.merge) {
+          behindWhy = verdict.reason;
+        } else {
+          const caught = await catchUp(repo, pr, main);
+          const why = verdict ? ` It does not merge as it is [${verdict.code}]: ${verdict.reason}.` : "";
+          return {
+            state: "unchanged",
+            ci,
+            behind: cmp.behind,
+            detail: `CI is green, but the branch is ${cmp.behind} commit(s) behind ${main}.${why} The train builds it again from ${main} before a merge.${caught.note}`,
+            ...(caught.pushed ? { caughtUp: true } : {}),
+            ...(caught.limited ? { limited: true } : {}),
+          };
+        }
       }
       // A release run tags the commit of its version. When a merge changes a workflow file before the tag, GitHub refuses the
       // tag (HTTP 403): the token of a workflow cannot write workflow files. So a change of a workflow file waits for the run.
@@ -1621,8 +1682,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       if (gate !== null) return { state: "unchanged", ci, held: "merge-gate", detail: gate };
       const m = await gh.request("PUT", `${at(repo)}/pulls/${pr.number}/merge`, { merge_method: mergeMethod(meta), sha: pr.head.sha });
       if (m.ok) {
+        const note = cmp.behind > 0 ? await labelBehind(repo, pr) : "";
         if (deleteBranch) await gh.request("DELETE", `${at(repo)}/git/refs/heads/${branch}`);
-        return { state: "merged", ci, detail: "CI was green. The train merged the pull request.", mergedBehind: cmp.behind };
+        const detail = cmp.behind > 0 ? `CI was green. The train merged the pull request ${cmp.behind} commit(s) behind ${main} [behind-merge]: ${behindWhy}.${note}` : "CI was green. The train merged the pull request.";
+        return { state: "merged", ci, detail, mergedBehind: cmp.behind };
       }
       return { state: "unchanged", ci, detail: `CI is green, but the merge failed (HTTP ${m.status}${m.message ? `: ${m.message}` : ""}).` };
     }
@@ -1649,13 +1712,28 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   /**
    * This function tells if the branch of an open pull request must start again from the default branch, with a new install.
    * That is so when GitHub cannot merge it, or when it is behind the default branch. A merge of the default branch into the branch is not the fix:
-   * it makes the same merge of two lockfiles.
+   * it makes the same merge of two lockfiles. A green branch that is behind keeps its build when the rule of behind-merge.ts
+   * merges it as it is: then settle merges it.
    */
-  const needsRebuild = async (repo: string, existing: Pull | null, defaultBranch: string): Promise<boolean> => {
+  const needsRebuild = async (repo: string, existing: Pull | null, defaultBranch: string, branch: string): Promise<boolean> => {
     if (!existing) return false;
     const full = await gh.request<Pull>("GET", `${at(repo)}/pulls/${existing.number}`);
     if (full.data?.mergeable === false) return true;
-    return ((await behindBy(repo, existing.head.sha, defaultBranch)) ?? 0) > 0;
+    const cmp = await compareOf(repo, existing.head.sha, defaultBranch);
+    if (!cmp || cmp.behind === 0) return false;
+    if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return true;
+    const why = (v: BehindMergeVerdict) => rebuildWhy.set(`${repo}@${branch}`, ` The branch was ${cmp.behind} commit(s) behind ${defaultBranch}. It did not merge as it was [${v.code}]: ${v.reason}.`);
+    // A decision of the rule with no read needs no read of the CI either (3 requests).
+    const early = behindMergeNoRead(behindPolicy, cmp);
+    if (early) {
+      why(early);
+      return true;
+    }
+    if ((await ciOf(repo, existing.head.sha)) !== "green") return true;
+    const v = await behindVerdict(repo, existing, branch, cmp);
+    if (v?.merge) return false;
+    if (v) why(v);
+    return true;
   };
 
   const prRef = (p: Pull | null) => (p ? { number: p.number, url: p.html_url } : null);
@@ -1961,8 +2039,9 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     }
     const m = await gh.request("PUT", `${at(repo)}/pulls/${pr.number}/merge`, { merge_method: mergeMethod(meta), sha: pr.head.sha });
     if (m.ok) {
+      const note = dr.facts.behind !== 0 ? await labelBehind(repo, pr) : "";
       await gh.request("DELETE", `${at(repo)}/git/refs/heads/${t.branch}`);
-      result({ ...common, state: "merged", pr: prRef(pr), autoMerge, ci, detail: `The train merged the pull request: ${d.reason}.`, mergedBehind: dr.facts.behind ?? null });
+      result({ ...common, state: "merged", pr: prRef(pr), autoMerge, ci, detail: `The train merged the pull request: ${d.reason}.${note}`, mergedBehind: dr.facts.behind ?? null });
       return null;
     }
     const failed = `the merge failed (HTTP ${m.status}${m.message ? `: ${m.message}` : ""})`;
@@ -2138,6 +2217,82 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const inScan = new Set(scan);
       return items.map((i) => ({ repo: i.repository_url.split("/").pop() ?? "", number: i.number })).filter((i) => inScan.has(i.repo));
     })());
+  /**
+   * The backstop of behind-merge.ts. One search for each account finds the merged pull requests with the label BEHIND_LABEL
+   * and without the label REVERTED_LABEL. The CI of each merge commit decides (backstopAction). A red merge commit on a
+   * green first parent gets a revert pull request, the label REVERTED_LABEL and a comment. The train does not merge the
+   * revert: a person reads the cause first. A green merge commit, a red one on a red parent, and a merge older than the
+   * window lose the label BEHIND_LABEL. A merge commit with CI that runs, or with no read, waits for a later run.
+   */
+  const backstop = async (policy: BehindMergePolicy): Promise<void> => {
+    const items: { number: number; repository_url: string }[] = [];
+    for (const account of accounts) {
+      const q = `user:${account} is:pr is:merged label:${BEHIND_LABEL} -label:${REVERTED_LABEL}`;
+      const found = await gh.request<{ items?: { number: number; repository_url: string }[] }>("GET", `/search/issues?per_page=100&q=${encodeURIComponent(q)}`);
+      if (!found.ok || !found.data) {
+        log(`GitHub did not search the pull requests with the label ${BEHIND_LABEL} (HTTP ${found.status}), so the backstop reads them in a later run.`);
+        return;
+      }
+      items.push(...(found.data.items ?? []));
+    }
+    const inScan = new Set(scan);
+    for (const item of items) {
+      const repo = item.repository_url.split("/").pop() ?? "";
+      if (!inScan.has(repo)) continue;
+      const base0 = { repo, actionId: `backstop:${repo}#${item.number}`, kind: BACKSTOP_KIND, wave: null, items: 0, autoMerge: null };
+      const name = label(repo, privateOf.get(repo) ?? true);
+      try {
+        const pr = (await gh.request<Pull & { merge_commit_sha?: string | null }>("GET", `${at(repo)}/pulls/${item.number}`)).data;
+        // A search result can be old: the backstop acts only on a merged pull request that has the label now.
+        if (!pr?.merged_at || !pr.merge_commit_sha || !hasLabel(pr, BEHIND_LABEL) || hasLabel(pr, REVERTED_LABEL)) continue;
+        const sha = pr.merge_commit_sha;
+        const merge: CommitCi = await ciOf(repo, sha);
+        let parent: CommitCi = "unread";
+        if (merge === "failed") {
+          const first = (await gh.request<{ parents?: { sha: string }[] }>("GET", `${at(repo)}/commits/${sha}`)).data?.parents?.[0]?.sha;
+          if (first) parent = await ciOf(repo, first);
+        }
+        const ageDays = ((o.now ?? new Date()).getTime() - Date.parse(pr.merged_at)) / 86_400_000;
+        const action = backstopAction(policy, merge, parent, ageDays);
+        if (action === "wait") continue;
+        if (action !== "revert") {
+          if (!o.dryRun) await gh.request("DELETE", `${at(repo)}/issues/${pr.number}/labels/${encodeURIComponent(BEHIND_LABEL)}`);
+          log(`${name}: the backstop of PR #${pr.number}: ${action}.`);
+          continue;
+        }
+        const short = sha.slice(0, 7);
+        if (o.dryRun) {
+          result({ ...base0, state: "planned", pr: prRef(pr), ci: "failed", detail: `The push CI of the merge commit ${short} of #${pr.number} is red, and its parent was green. The run opens a revert pull request.` });
+          continue;
+        }
+        // The label goes first: the search leaves out a pull request with it, so no later run opens a second revert.
+        const marked = await gh.request("POST", `${at(repo)}/issues/${pr.number}/labels`, { labels: [REVERTED_LABEL] });
+        if (!marked.ok) {
+          result({ ...base0, state: "error", pr: prRef(pr), ci: "failed", detail: `The push CI of the merge commit ${short} of #${pr.number} is red, but the label ${REVERTED_LABEL} failed (HTTP ${marked.status}). A later run tries again.` });
+          continue;
+        }
+        const body = `The release train merged #${pr.number} while the branch was behind the default branch. The push CI of its merge commit ${short} is red, and the CI of its parent was green. This pull request reverts it. The train does not merge it: read the cause first.\n\n${CLAUDE_LINE}`;
+        const made = await gh.graphql<{ revertPullRequest?: { revertPullRequest?: { number: number; url: string } | null } | null }>(
+          "mutation($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { number url } } }",
+          { id: pr.node_id, title: `Revert "${pr.title}"`, body },
+          accountOf(repo),
+        );
+        const revert = made.data?.revertPullRequest?.revertPullRequest ?? null;
+        if (!revert) {
+          // No revert: the label goes again, so a later run tries again.
+          await gh.request("DELETE", `${at(repo)}/issues/${pr.number}/labels/${encodeURIComponent(REVERTED_LABEL)}`);
+          result({ ...base0, state: "error", pr: prRef(pr), ci: "failed", detail: `The push CI of the merge commit ${short} of #${pr.number} is red, but GitHub did not open the revert${made.errors.length ? ` (${made.errors.join("; ")})` : ""}. A later run tries again.` });
+          continue;
+        }
+        await gh.request("DELETE", `${at(repo)}/issues/${pr.number}/labels/${encodeURIComponent(BEHIND_LABEL)}`);
+        await gh.request("POST", `${at(repo)}/issues/${pr.number}/comments`, { body: `The push CI of the merge commit ${short} is red, and the CI of its parent was green. The release train opened the revert #${revert.number}.\n\n${CLAUDE_LINE}` });
+        result({ ...base0, state: "opened", pr: { number: revert.number, url: revert.url }, ci: "failed", detail: `The push CI of the merge commit ${short} of #${pr.number} is red, and its parent was green. The train opened the revert #${revert.number}. A person reads the cause and merges it.` });
+      } catch (e) {
+        result({ ...base0, state: "error", pr: null, ci: null, detail: e instanceof Error ? e.message : String(e) });
+        stopOn(e);
+      }
+    }
+  };
   const metas = new Map<string, RepoMeta | null>();
   const metaOf = async (repo: string): Promise<RepoMeta | null> => {
     if (!metas.has(repo)) metas.set(repo, (await gh.request<RepoMeta>("GET", `${at(repo)}`)).data);
@@ -2290,7 +2445,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const step = await candidateStep(mode, "update", common, target, meta, { fingerprint: u.fingerprint, items: candidateItems(u.items) }, urgent, record, heldFirst);
       if (step.done) return;
       const act = step.act;
-      const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch);
+      const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch, TRAIN_BRANCH);
       // A branch with these changes on the current default branch needs no push.
       const due = act !== null || !existing || rebuild || bodyFingerprint(existing.body) !== u.fingerprint;
       const wait = urgent ? null : limitWait();
@@ -2361,7 +2516,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         sha: r.sha,
         title: prTitle(shown),
         body: prBody(shown, r, marksOf(mode, attemptOf(existing, u.fingerprint, pushed, act, record.facts?.ci?.state === "failed"), candidateItems(shown.items))),
-        note: r.unresolved.length > 0 ? ` Unresolved: ${r.unresolved.join(", ")}.` : "",
+        note: `${rebuildWhy.get(`${u.repo}@${TRAIN_BRANCH}`) ?? ""}${r.unresolved.length > 0 ? ` Unresolved: ${r.unresolved.join(", ")}.` : ""}`,
         settle: act === null,
         ...(act?.removeLabel ? { removeLabel: policy.retryLabel } : {}),
         record,
@@ -2479,7 +2634,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         const step = await candidateStep(mode, "sync", commonOf(planned), target, meta, { fingerprint: planned.fingerprint, items: filesOfSync(planned) }, false, record, early?.cause ?? null);
         if (step.done) return;
         const act = step.act;
-        const rebuild = act ? act.rebuild === true : await needsRebuild(repo, existing, meta.default_branch);
+        const rebuild = act ? act.rebuild === true : await needsRebuild(repo, existing, meta.default_branch, SYNC_BRANCH);
         const same = act === null && existing !== null && !rebuild && bodyFingerprint(existing.body) === planned.fingerprint;
         const held = same ? { wait: null, cause: null } : (early ?? (await waitOf()));
         const wait = held.wait;
@@ -2536,7 +2691,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
           title: SYNC_TITLE,
           // Without a new clone, the body keeps the name of the tool that made the lockfile.
           body: existing && r.status === "same" && r.tool === null && existing.body ? existing.body : syncPrBody(done, r.tool, rules, marksOf(mode, attemptOf(existing, done.fingerprint, pushed, act, record.facts?.ci?.state === "failed"), null, filesOfSync(done))),
-          note: "",
+          note: rebuildWhy.get(`${repo}@${SYNC_BRANCH}`) ?? "",
           settle: act === null,
           ...(act?.removeLabel ? { removeLabel: policy.retryLabel } : {}),
           record,
@@ -2629,6 +2784,9 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   // A merge by Renovate or by the auto-merge of GitHub has no hold for a release run, so GitHub can refuse a tag. The train
   // merges them with the holds of settle. This step comes after the releases, so a release run that this run started holds too.
   await mergeLabeled();
+
+  // 6b. The backstop of the merges of branches that were behind (behind-merge.ts): a red merge commit gets a revert.
+  if (behindPolicy !== null) await backstop(behindPolicy);
 
   // 7. The error notes: the reason of each error of this run, on the open pull request of the repository (errorNote).
   if (!o.dryRun) await errorNotes();
