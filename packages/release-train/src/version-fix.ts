@@ -44,6 +44,43 @@ const MISSING_CHANGESET = /These published packages change and have no changeset
 /** The last line of each failed job of GitHub Actions. It tells no reason. */
 const GENERIC_EXIT = /^Process completed with exit code \d+\.?$/;
 
+/**
+ * The kind of a crash of a job. A crash is a fault of its own: no version fix can repair it, and its log has no known
+ * message. Before this kind, the version fix gave a heap abort as "no known message" (AsyncBrowserContext#89, exit 134).
+ */
+export type CrashKind = "heap" | "abort" | "kill" | "segfault";
+
+/**
+ * The two parts of the line of Node.js when V8 stops at the heap limit. A job then ends with exit code 134. The test uses
+ * `includes`, not a regular expression with `.*`, so a long line of a log takes linear time.
+ */
+const HEAP_LINE = ["FATAL ERROR: ", "JavaScript heap out of memory"] as const;
+
+/** The exit codes of a crash: 128 plus the number of the signal (SIGABRT 6, SIGKILL 9, SIGSEGV 11). */
+const CRASH_EXITS: Readonly<Record<string, CrashKind>> = { "134": "abort", "137": "kill", "139": "segfault" };
+
+/** The skip reason of each kind of crash. */
+export const CRASH_REASONS: Readonly<Record<CrashKind, string>> = {
+  heap: "a check crashed: the JavaScript heap ran out of memory",
+  abort: "a check crashed: the process aborted (exit code 134)",
+  kill: "a check crashed: the process was killed (exit code 137)",
+  segfault: "a check crashed: a segmentation fault (exit code 139)",
+};
+
+/** This function gives the kind of crash of one check line, or null. The heap line is more exact than its exit code. */
+function crashOf(line: string): CrashKind | null {
+  const fatal = line.indexOf(HEAP_LINE[0]);
+  if (fatal >= 0 && line.includes(HEAP_LINE[1], fatal + HEAP_LINE[0].length)) return "heap";
+  const code = /^Process completed with exit code (\d+)\.?$/.exec(line.trim())?.[1];
+  return code === undefined ? null : (CRASH_EXITS[code] ?? null);
+}
+
+/** This function keeps the more exact kind of two crashes: a heap line explains its exit code 134. */
+function moreExact(a: CrashKind | null, b: CrashKind | null): CrashKind | null {
+  if (a === "heap" || b === "heap") return "heap";
+  return a ?? b;
+}
+
 /** The results of other jobs in a summary job. An annotation gives one result, for example `ci: failure`. */
 const RESULT = "(?:success|failure|cancelled|skipped|timed_out|action_required|startup_failure)";
 const RESULT_LINE = new RegExp(`^[\\w./() -]{1,100}: ${RESULT}(?:, [\\w./() -]{1,100}: ${RESULT})*$`);
@@ -149,6 +186,8 @@ export interface CheckReading {
   aggregate: boolean;
   /** The error lines that are not a known message. */
   other: string[];
+  /** The kind of crash of the job, from its exit code or from a line of its log. Null when the job did not crash. */
+  crash: CrashKind | null;
 }
 
 /** This function tells if a text is a known message: the release check or the changeset check. */
@@ -161,13 +200,14 @@ function known(text: string): boolean {
  * of a failed job, or another error. In a job log, only the error lines (`##[error]`) can be another error.
  */
 export function readCheck(c: FailedCheck): CheckReading {
-  const reading: CheckReading = { unshipped: [], missing: [], aggregate: false, other: [] };
+  const reading: CheckReading = { unshipped: [], missing: [], aggregate: false, other: [], crash: null };
   const add = (text: string): void => {
     reading.unshipped.push(...parseUnshipped(text));
     reading.missing.push(...parseMissingChangesets(text));
   };
   for (const message of c.annotations) {
     const t = message.trim();
+    reading.crash = moreExact(reading.crash, crashOf(t));
     if (GENERIC_EXIT.test(t)) continue;
     if (known(t)) add(t);
     else if (RESULT_LINE.test(t) || SKIPPED_LINE.test(t)) reading.aggregate = true;
@@ -175,6 +215,7 @@ export function readCheck(c: FailedCheck): CheckReading {
   }
   if (c.log) {
     add(c.log);
+    for (const line of checkLines(c.log)) reading.crash = moreExact(reading.crash, crashOf(line));
     for (const raw of c.log.split(/\r?\n/)) {
       const at = raw.indexOf("##[error]");
       if (at < 0) continue;
@@ -259,6 +300,7 @@ export function decideFix(source: "renovate" | "train", ci: CiFacts, marks: read
   const needs = new Map<string, FixNeed>();
   for (const c of ci.failed) {
     const r = readCheck(c);
+    if (r.crash !== null) return skip(CRASH_REASONS[r.crash], c.name);
     if (r.other.length > 0) return skip("a check failed with another error", `${c.name}: ${r.other[0]?.slice(0, 200) ?? ""}`);
     if (r.unshipped.length === 0 && r.missing.length === 0 && !r.aggregate) return skip("a check failed with no known message", c.name);
     for (const u of r.unshipped) needs.set(u.name, u);
