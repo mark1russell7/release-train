@@ -520,12 +520,12 @@ describe("apply", () => {
 
   it("waits for a branch that is behind while its CI runs, and builds it again when its CI is red or stuck (RT31)", async () => {
     const now = new Date("2026-12-03T05:00:00Z");
-    const rebuildOf = async (checks: unknown[], workflowRuns: unknown[], behind = 2): Promise<boolean[]> => {
+    const rebuildOf = async (checks: unknown[], workflowRuns: unknown[], baseAt = "2026-12-03T03:00:00Z"): Promise<boolean[]> => {
       const s = server({
         [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: checks }],
         [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
         [`GET ${base}/secret-repo/actions/runs`]: () => [200, { workflow_runs: workflowRuns }],
-        [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: behind, merge_base_commit: mergeBaseCommit(), base_commit: { sha: "main1" } }],
+        [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: 2, merge_base_commit: mergeBaseCommit(baseAt), base_commit: { sha: "main1" } }],
         [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
         [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
         [`PATCH ${base}/secret-repo/pulls/7`]: (b) => [200, { ...pull(7, "secret-repo"), ...b }],
@@ -545,8 +545,8 @@ describe("apply", () => {
     expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-02T22:00:00Z" }])).toEqual([true]);
     // A red CI gets the rebuild.
     expect(await rebuildOf([{ status: "completed", conclusion: "failure", check_suite: { id: 1 } }], [])).toEqual([true]);
-    // Too far behind (the limit of behind-merge.ts): the rebuild comes also while the CI runs.
-    expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-03T04:00:00Z" }], 21)).toEqual([true]);
+    // A merge base 25 hours old (the limit of behind-merge.ts is 24): the rebuild comes also while the CI runs.
+    expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-03T04:00:00Z" }], "2026-12-02T04:00:00Z")).toEqual([true]);
   });
 
   it("does not merge a green branch that fell behind main during the run, and does not merge when GitHub does not compare", async () => {
