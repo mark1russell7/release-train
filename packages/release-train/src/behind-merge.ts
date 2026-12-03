@@ -8,7 +8,9 @@
  *
  * The rule merges a branch that is behind only when each of these facts holds:
  * - The checks of the head are green. The caller reads them before this module.
- * - The branch is `maxBehind` commits behind or fewer.
+ * - The commit of the merge base is `maxBaseAgeHours` hours old or newer (roadmap item RT30). The count of the commits
+ *   behind is no limit. A busy default branch takes 100 commits in one hour. A limit of 20 commits gave a new build at
+ *   each run of the train, so the branch did not merge.
  * - The commits behind change no file that changes the install: a `package.json`, the lockfile, `.npmrc` or
  *   `pnpm-workspace.yaml`, in any folder, and no workflow file. GitHub can cut a list of files short, and a cut list counts
  *   as a change.
@@ -22,8 +24,8 @@
 
 /** The policy of the merge of a branch that is behind its default branch. */
 export interface BehindMergePolicy {
-  /** The most commits of the default branch that a branch can miss at its merge. */
-  readonly maxBehind: number;
+  /** The most hours from the commit of the merge base to the read. A branch with an older merge base gets a new build. */
+  readonly maxBaseAgeHours: number;
   /** The names of the files that stop the merge when a commit behind changes one of them, in any folder. */
   readonly blockedNames: readonly string[];
   /** The folders whose files stop the merge when a commit behind changes one of them. */
@@ -36,9 +38,12 @@ export interface BehindMergePolicy {
   readonly backstopDays: number;
 }
 
-/** The policy of the train, with the values of 2026-12-02. */
+/**
+ * The policy of the train, with the values of 2026-12-03. The limit of the age is the yield window of the train (24 hours),
+ * so a pull request in its yield window keeps its build.
+ */
 export const BEHIND_MERGE_POLICY: BehindMergePolicy = {
-  maxBehind: 20,
+  maxBaseAgeHours: 24,
   blockedNames: ["package.json", "pnpm-lock.yaml", ".npmrc", "pnpm-workspace.yaml"],
   blockedFolders: [".github/workflows/"],
   mergeableReads: 5,
@@ -55,8 +60,10 @@ export const BACKSTOP_KIND = "behind-revert";
 
 /** The facts of the rule. The reader gives them in this order, and it stops at the first fact that stops the merge. */
 export interface BehindMergeFacts {
-  /** The count of the commits of the default branch that are not in the branch. */
+  /** The count of the commits of the default branch that are not in the branch. The reason tells it, but it is no limit. */
   behind: number;
+  /** The hours from the commit of the merge base to the read. Null: the compare gave no time of the merge base. */
+  baseAgeHours: number | null;
   /** The files that the default branch changed since the merge base. Null: the read failed. Undefined: not read. */
   mainFiles?: readonly string[] | null;
   /** True when GitHub cut the list of files short. */
@@ -70,7 +77,8 @@ export interface BehindMergeFacts {
 /** The code of a decision of the rule. Only `behind-merge` merges. */
 export type BehindMergeCode =
   | "behind-merge"
-  | "too-far"
+  | "base-age-no-read"
+  | "too-old"
   | "main-files-no-read"
   | "main-files-cut"
   | "blocked-file"
@@ -94,13 +102,24 @@ export function blockedFiles(p: BehindMergePolicy, files: readonly string[]): st
 }
 
 /**
+ * This function gives the hours from the commit time of a merge base to `nowMs`. It gives null for no time or a time that
+ * does not parse. A time after `nowMs` gives 0, because a clock skew of GitHub does not make a base newer than the read.
+ */
+export function baseAgeHours(mergeBaseAt: string | null, nowMs: number): number | null {
+  if (mergeBaseAt === null) return null;
+  const t = Date.parse(mergeBaseAt);
+  return Number.isFinite(t) ? Math.max(0, (nowMs - t) / 3_600_000) : null;
+}
+
+/**
  * This function gives the decision of the rule for a branch that is behind. A fact that is not read yet gives no decision
- * (null), so the reader reads the next fact. The facts go in the order of the reader: the count, the files, the mergeable
- * state, the test merge.
+ * (null), so the reader reads the next fact. The facts go in the order of the reader: the age of the merge base, the files,
+ * the mergeable state, the test merge.
  */
 export function behindMerge(p: BehindMergePolicy, f: BehindMergeFacts): BehindMergeVerdict | null {
   const no = (code: BehindMergeCode, reason: string, files?: string[]): BehindMergeVerdict => ({ merge: false, code, reason, ...(files ? { files } : {}) });
-  if (f.behind > p.maxBehind) return no("too-far", `it is ${f.behind} commits behind, more than ${p.maxBehind}`);
+  if (f.baseAgeHours === null) return no("base-age-no-read", "GitHub gave no commit time of the merge base");
+  if (f.baseAgeHours > p.maxBaseAgeHours) return no("too-old", `its merge base is ${f.baseAgeHours.toFixed(1)} hours old, more than ${p.maxBaseAgeHours}`);
   if (f.mainFiles === undefined) return null;
   if (f.mainFiles === null) return no("main-files-no-read", "GitHub did not list the files of the commits behind");
   if (f.mainFilesCut) return no("main-files-cut", "GitHub cut the list of the files of the commits behind short, so it can hide a blocked file");
@@ -112,7 +131,7 @@ export function behindMerge(p: BehindMergePolicy, f: BehindMergeFacts): BehindMe
   if (f.testMergeCurrent === undefined) return null;
   if (f.testMergeCurrent === null) return no("test-merge-no-read", "GitHub gave no test merge commit to read");
   if (!f.testMergeCurrent) return no("test-merge-stale", "the test merge of GitHub is of an old head of the default branch");
-  return { merge: true, code: "behind-merge", reason: `it is ${f.behind} commit(s) behind, the commits behind change no install or workflow file, and the merge read of GitHub is clean on the current head` };
+  return { merge: true, code: "behind-merge", reason: `it is ${f.behind} commit(s) behind on a merge base ${f.baseAgeHours.toFixed(1)} hours old, the commits behind change no install or workflow file, and the merge read of GitHub is clean on the current head` };
 }
 
 /** The reads of the reader: one GET of the API of GitHub, and a wait. */
@@ -127,6 +146,8 @@ export interface BehindMergeTarget {
   repoPath: string;
   number: number;
   behind: number;
+  /** The hours from the commit of the merge base to the read. Null: the compare gave no time. */
+  baseAgeHours: number | null;
   /** The merge base of the branch and the default branch. Null: the compare gave none. */
   mergeBase: string | null;
   /** The head of the default branch at the compare. Null: the compare gave none. */
@@ -136,21 +157,22 @@ export interface BehindMergeTarget {
 }
 
 /**
- * This function gives the decision of the rule that needs no read of GitHub, or null when the rule must read. A branch that
- * is too far behind does not merge. A compare with no merge base or no head of the default branch gives no list of files, so
- * the branch does not merge. The caller then skips its other reads, for example the CI of the head.
+ * This function gives the decision of the rule that needs no read of GitHub, or null when the rule must read. A branch with
+ * a merge base that is too old, or with no time of the merge base, does not merge. A compare with no merge base or no head of
+ * the default branch gives no list of files, so the branch does not merge. The caller then skips its other reads, for example
+ * the CI of the head.
  */
-export function behindMergeNoRead(p: BehindMergePolicy, t: Pick<BehindMergeTarget, "behind" | "mergeBase" | "mainHead">): BehindMergeVerdict | null {
-  const v = behindMerge(p, { behind: t.behind });
+export function behindMergeNoRead(p: BehindMergePolicy, t: Pick<BehindMergeTarget, "behind" | "baseAgeHours" | "mergeBase" | "mainHead">): BehindMergeVerdict | null {
+  const v = behindMerge(p, { behind: t.behind, baseAgeHours: t.baseAgeHours });
   if (v) return v;
-  return t.mergeBase === null || t.mainHead === null ? behindMerge(p, { behind: t.behind, mainFiles: null }) : null;
+  return t.mergeBase === null || t.mainHead === null ? behindMerge(p, { behind: t.behind, baseAgeHours: t.baseAgeHours, mainFiles: null }) : null;
 }
 
 /** This function reads the facts of the rule in order, and it gives the decision. It stops at the first fact that stops the merge. */
 export async function readBehindMerge(p: BehindMergePolicy, io: BehindMergeIo, t: BehindMergeTarget): Promise<BehindMergeVerdict> {
   const early = behindMergeNoRead(p, t);
   if (early) return early;
-  const f: BehindMergeFacts = { behind: t.behind };
+  const f: BehindMergeFacts = { behind: t.behind, baseAgeHours: t.baseAgeHours };
   const res = await io.get<{ files?: { filename: string }[] }>(`${t.repoPath}/compare/${t.mergeBase}...${t.mainHead}`);
   const files = res.ok && res.data ? (res.data.files ?? []).map((x) => x.filename) : null;
   f.mainFiles = files;

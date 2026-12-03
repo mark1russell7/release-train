@@ -136,6 +136,10 @@ function updater(result: Partial<UpdateResult> = {}): Updater & { seen: RepoUpda
 
 const base = `/repos/${OWNER}`;
 const meta: Handler = () => [200, { default_branch: "main", allow_auto_merge: false }];
+/** The clock of the tests of a branch that is behind. */
+const BEHIND_NOW = new Date("2026-12-03T05:00:00Z");
+/** The merge base base1 of a compare, with its commit time. The default time is 2 hours before BEHIND_NOW. Null: GitHub gave no time. */
+const mergeBaseCommit = (at: string | null = "2026-12-03T03:00:00Z") => ({ sha: "base1", ...(at === null ? {} : { commit: { committer: { date: at } } }) });
 const green: Record<string, Handler> = {
   [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }],
   [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
@@ -521,7 +525,7 @@ describe("apply", () => {
         [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: checks }],
         [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
         [`GET ${base}/secret-repo/actions/runs`]: () => [200, { workflow_runs: workflowRuns }],
-        [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: behind, merge_base_commit: { sha: "base1" }, base_commit: { sha: "main1" } }],
+        [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: behind, merge_base_commit: mergeBaseCommit(), base_commit: { sha: "main1" } }],
         [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
         [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
         [`PATCH ${base}/secret-repo/pulls/7`]: (b) => [200, { ...pull(7, "secret-repo"), ...b }],
@@ -575,13 +579,20 @@ describe("apply", () => {
 
   describe("a green branch of the train that is behind main (behind-merge.ts)", () => {
     const R = "secret-repo";
+    // RT30: a busy default branch. The branch is 500 commits behind, but its merge base is 2 hours old, so it merges.
+    it("merges a branch 500 commits behind on a merge base 2 hours old, as the age of the base is the limit (RT30)", async () => {
+      const x = await run({ behind: 500 });
+      expect(x.rebuilds).toEqual([false]);
+      expect(x.row).toMatchObject({ state: "merged", mergedBehind: 500 });
+    });
+
     /**
      * This function runs the train on the open pull request 7 of `secret-repo`. Its head sha7 is green and `behind` commits
      * behind the head main1 of main. `mergeable` gives the answers of the reads of the rule, in order: the last one again after
      * the end. With `moved`, the first compare gives 0, so the branch keeps its build and only settle reads the rule. The mode
      * is strict, so the candidate rules read no compare before the rebuild check. With `shadow`, the mode is shadow, as for alerts.
      */
-    const run = async (o: { behind?: number; mainFiles?: string[]; mergeable?: (boolean | null)[]; testParent?: string; moved?: boolean; policy?: null; shadow?: boolean }) => {
+    const run = async (o: { behind?: number; baseAt?: string | null; mainFiles?: string[]; mergeable?: (boolean | null)[]; testParent?: string; moved?: boolean; policy?: null; shadow?: boolean }) => {
       let compares = 0;
       let ruleReads = -1;
       const answers = o.mergeable ?? [true];
@@ -595,7 +606,7 @@ describe("apply", () => {
       const s = server({
         ...green,
         // The files of the branch itself change the lockfile: the rule reads only the files of the commits behind.
-        [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.moved && compares++ === 0 ? 0 : (o.behind ?? 3), files: [{ filename: "pnpm-lock.yaml" }], merge_base_commit: { sha: "base1" }, base_commit: { sha: "main1" } }],
+        [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.moved && compares++ === 0 ? 0 : (o.behind ?? 3), files: [{ filename: "pnpm-lock.yaml" }], merge_base_commit: mergeBaseCommit(o.baseAt), base_commit: { sha: "main1" } }],
         [`GET ${base}/${R}/compare/base1...main1`]: () => {
           ruleReads = 0;
           return [200, { files: (o.mainFiles ?? ["src/a.ts"]).map((filename) => ({ filename })) }];
@@ -626,6 +637,7 @@ describe("apply", () => {
         sleep: async (ms) => {
           sleeps.push(ms);
         },
+        now: BEHIND_NOW,
         ...(o.policy === null ? { behindMerge: null } : {}),
       });
       const put = (end: string) => s.calls.some((c) => c.method === "PUT" && c.path.endsWith(end));
@@ -660,7 +672,8 @@ describe("apply", () => {
     it("merges main into a branch that fell behind during the run when the rule does not merge it", async () => {
       const cases: [Parameters<typeof run>[0], string][] = [
         [{ moved: true, mainFiles: ["packages/x/package.json"] }, "[blocked-file]"],
-        [{ moved: true, behind: 21 }, "[too-far]"],
+        [{ moved: true, baseAt: "2026-12-02T04:00:00Z" }, "[too-old]"],
+        [{ moved: true, baseAt: null }, "[base-age-no-read]"],
         [{ moved: true, mainFiles: [".github/workflows/ci.yml"] }, "[blocked-file]"],
         [{ moved: true, testParent: "old-main" }, "[test-merge-stale]"],
       ];

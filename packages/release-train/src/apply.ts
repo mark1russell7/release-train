@@ -6,7 +6,7 @@ import type { CandidateTarget } from "./candidate-facts.ts";
 import { CANDIDATE_POLICY, bodyAttempt, bodyFiles, bodyItems, candidateItems, decide, decideWith, markLines, modeFor, nextAttempt, syncItems } from "./candidate-policy.ts";
 import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateKind, CandidateMode, CandidatePolicy, CandidateRule, DecideResult } from "./candidate-policy.ts";
 import { guardLine } from "./budget.ts";
-import { BACKSTOP_KIND, BEHIND_LABEL, BEHIND_MERGE_POLICY, REVERTED_LABEL, backstopAction, behindMergeNoRead, readBehindMerge } from "./behind-merge.ts";
+import { BACKSTOP_KIND, BEHIND_LABEL, BEHIND_MERGE_POLICY, REVERTED_LABEL, backstopAction, baseAgeHours, behindMergeNoRead, readBehindMerge } from "./behind-merge.ts";
 import type { BehindMergePolicy, BehindMergeVerdict, CommitCi } from "./behind-merge.ts";
 import { gateReasons, gatesFor, readMergeGates } from "./merge-gates.ts";
 import type { CommitStatus, GateReading } from "./merge-gates.ts";
@@ -1466,8 +1466,13 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     repo: string,
     sha: string,
     defaultBranch: string,
-  ): Promise<{ behind: number; workflows: boolean; files: string[]; cut: boolean; mergeBase: string | null; mainHead: string | null } | null> => {
-    const res = await gh.request<{ behind_by: number; files?: { filename: string }[]; merge_base_commit?: { sha?: string }; base_commit?: { sha?: string } }>(
+  ): Promise<{ behind: number; workflows: boolean; files: string[]; cut: boolean; mergeBase: string | null; baseAgeHours: number | null; mainHead: string | null } | null> => {
+    const res = await gh.request<{
+      behind_by: number;
+      files?: { filename: string }[];
+      merge_base_commit?: { sha?: string; commit?: { committer?: { date?: string } } };
+      base_commit?: { sha?: string };
+    }>(
       "GET",
       `${at(repo)}/compare/${encodeURIComponent(defaultBranch)}...${sha}`,
     );
@@ -1481,6 +1486,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       files,
       cut,
       mergeBase: res.data.merge_base_commit?.sha ?? null,
+      // The age of the merge base is the limit of the rule of behind-merge.ts (RT30), not the count of the commits behind.
+      baseAgeHours: baseAgeHours(res.data.merge_base_commit?.commit?.committer?.date ?? null, (o.now ?? new Date()).getTime()),
       mainHead: res.data.base_commit?.sha ?? null,
     };
   };
@@ -1643,7 +1650,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     repo: string,
     pr: Pull,
     branch: string,
-    cmp: { behind: number; mergeBase: string | null; mainHead: string | null },
+    cmp: { behind: number; baseAgeHours: number | null; mergeBase: string | null; mainHead: string | null },
   ): Promise<BehindMergeVerdict | null> => {
     if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return null;
     // One read for each head on each head of the default branch: the check before the rebuild and settle share it.
@@ -1651,7 +1658,15 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     const known = key === null ? undefined : behindRead.get(key);
     if (known) return known;
     const io = { get: <T>(path: string) => gh.request<T>("GET", path), sleep };
-    const v = await readBehindMerge(behindPolicy, io, { repoPath: at(repo), number: pr.number, behind: cmp.behind, mergeBase: cmp.mergeBase, mainHead: cmp.mainHead, filesMax: COMPARE_FILES_MAX });
+    const v = await readBehindMerge(behindPolicy, io, {
+      repoPath: at(repo),
+      number: pr.number,
+      behind: cmp.behind,
+      baseAgeHours: cmp.baseAgeHours,
+      mergeBase: cmp.mergeBase,
+      mainHead: cmp.mainHead,
+      filesMax: COMPARE_FILES_MAX,
+    });
     if (key !== null) behindRead.set(key, v);
     return v;
   };
@@ -1772,7 +1787,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     }
     // A branch whose CI runs waits for its end, as R1 of the candidate rules: a rebuild throws the running CI away. On a
     // repository with long CI (labs) and a default branch that moves, each run of the train threw away the CI again (RT31).
-    // A red or stuck CI gets the rebuild. The limit of behind-merge.ts (above) still rebuilds a branch that is too far behind.
+    // A red or stuck CI gets the rebuild. The limit of behind-merge.ts (above) still rebuilds a branch whose merge base is too old.
     const ci = await checksOf(repo, existing.head.sha);
     if (ci.ci === "running" && !ci.stuck) return false;
     if (ci.ci !== "green") return true;
