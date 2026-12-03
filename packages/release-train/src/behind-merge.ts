@@ -135,20 +135,27 @@ export interface BehindMergeTarget {
   filesMax: number;
 }
 
+/**
+ * This function gives the decision of the rule that needs no read of GitHub, or null when the rule must read. A branch that
+ * is too far behind does not merge. A compare with no merge base or no head of the default branch gives no list of files, so
+ * the branch does not merge. The caller then skips its other reads, for example the CI of the head.
+ */
+export function behindMergeNoRead(p: BehindMergePolicy, t: Pick<BehindMergeTarget, "behind" | "mergeBase" | "mainHead">): BehindMergeVerdict | null {
+  const v = behindMerge(p, { behind: t.behind });
+  if (v) return v;
+  return t.mergeBase === null || t.mainHead === null ? behindMerge(p, { behind: t.behind, mainFiles: null }) : null;
+}
+
 /** This function reads the facts of the rule in order, and it gives the decision. It stops at the first fact that stops the merge. */
 export async function readBehindMerge(p: BehindMergePolicy, io: BehindMergeIo, t: BehindMergeTarget): Promise<BehindMergeVerdict> {
+  const early = behindMergeNoRead(p, t);
+  if (early) return early;
   const f: BehindMergeFacts = { behind: t.behind };
+  const res = await io.get<{ files?: { filename: string }[] }>(`${t.repoPath}/compare/${t.mergeBase}...${t.mainHead}`);
+  const files = res.ok && res.data ? (res.data.files ?? []).map((x) => x.filename) : null;
+  f.mainFiles = files;
+  f.mainFilesCut = files !== null && files.length >= t.filesMax;
   let v = behindMerge(p, f);
-  if (v) return v;
-  if (t.mergeBase === null || t.mainHead === null) {
-    f.mainFiles = null;
-  } else {
-    const res = await io.get<{ files?: { filename: string }[] }>(`${t.repoPath}/compare/${t.mergeBase}...${t.mainHead}`);
-    const files = res.ok && res.data ? (res.data.files ?? []).map((x) => x.filename) : null;
-    f.mainFiles = files;
-    f.mainFilesCut = files !== null && files.length >= t.filesMax;
-  }
-  v = behindMerge(p, f);
   if (v) return v;
   let pull: { mergeable?: boolean | null; merge_commit_sha?: string | null } | null = null;
   f.mergeable = null;

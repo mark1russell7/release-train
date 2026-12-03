@@ -1,7 +1,7 @@
 // All repository names in these tests are made up.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { BEHIND_MERGE_POLICY, backstopAction, behindMerge, blockedFiles, readBehindMerge } from "./behind-merge.ts";
+import { BEHIND_MERGE_POLICY, backstopAction, behindMerge, behindMergeNoRead, blockedFiles, readBehindMerge } from "./behind-merge.ts";
 import type { BehindMergeFacts, BehindMergeIo, BehindMergeTarget, CommitCi } from "./behind-merge.ts";
 
 const P = BEHIND_MERGE_POLICY;
@@ -95,6 +95,19 @@ function io(routes: Record<string, { ok: boolean; data: unknown }[]>) {
   };
   return { r, reads, sleeps };
 }
+
+describe("behindMergeNoRead", () => {
+  it("decides with no read for a branch too far behind, or a compare with no merge base or no head of main", () => {
+    expect(behindMergeNoRead(P, { behind: 21, mergeBase: "base1", mainHead: "main1" })).toMatchObject({ merge: false, code: "too-far" });
+    expect(behindMergeNoRead(P, { behind: 3, mergeBase: null, mainHead: "main1" })).toMatchObject({ merge: false, code: "main-files-no-read" });
+    expect(behindMergeNoRead(P, { behind: 3, mergeBase: "base1", mainHead: null })).toMatchObject({ merge: false, code: "main-files-no-read" });
+  });
+
+  it("gives null when the rule must read GitHub", () => {
+    expect(behindMergeNoRead(P, { behind: 3, mergeBase: "base1", mainHead: "main1" })).toBeNull();
+    expect(behindMergeNoRead(P, { behind: 20, mergeBase: "base1", mainHead: "main1" })).toBeNull();
+  });
+});
 
 describe("readBehindMerge", () => {
   const repoPath = "/repos/example-owner/busy-repo";

@@ -6,7 +6,7 @@ import type { CandidateTarget } from "./candidate-facts.ts";
 import { CANDIDATE_POLICY, bodyAttempt, bodyFiles, bodyItems, candidateItems, decide, decideWith, markLines, modeFor, nextAttempt, syncItems } from "./candidate-policy.ts";
 import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateKind, CandidateMode, CandidatePolicy, CandidateRule, DecideResult } from "./candidate-policy.ts";
 import { guardLine } from "./budget.ts";
-import { BACKSTOP_KIND, BEHIND_LABEL, BEHIND_MERGE_POLICY, REVERTED_LABEL, backstopAction, readBehindMerge } from "./behind-merge.ts";
+import { BACKSTOP_KIND, BEHIND_LABEL, BEHIND_MERGE_POLICY, REVERTED_LABEL, backstopAction, behindMergeNoRead, readBehindMerge } from "./behind-merge.ts";
 import type { BehindMergePolicy, BehindMergeVerdict, CommitCi } from "./behind-merge.ts";
 import { gateReasons, gatesFor, readMergeGates } from "./merge-gates.ts";
 import type { CommitStatus, GateReading } from "./merge-gates.ts";
@@ -1722,10 +1722,17 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     const cmp = await compareOf(repo, existing.head.sha, defaultBranch);
     if (!cmp || cmp.behind === 0) return false;
     if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return true;
+    const why = (v: BehindMergeVerdict) => rebuildWhy.set(`${repo}@${branch}`, ` The branch was ${cmp.behind} commit(s) behind ${defaultBranch}. It did not merge as it was [${v.code}]: ${v.reason}.`);
+    // A decision of the rule with no read needs no read of the CI either (3 requests).
+    const early = behindMergeNoRead(behindPolicy, cmp);
+    if (early) {
+      why(early);
+      return true;
+    }
     if ((await ciOf(repo, existing.head.sha)) !== "green") return true;
     const v = await behindVerdict(repo, existing, branch, cmp);
     if (v?.merge) return false;
-    if (v) rebuildWhy.set(`${repo}@${branch}`, ` CI was green, but the branch was ${cmp.behind} commit(s) behind ${defaultBranch}. It did not merge as it was [${v.code}]: ${v.reason}.`);
+    if (v) why(v);
     return true;
   };
 
