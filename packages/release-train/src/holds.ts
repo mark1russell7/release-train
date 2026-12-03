@@ -5,7 +5,7 @@ export const HOLDS_FILE = "lag-holds.json";
 export const HOLD_MAX_DAYS = 14;
 
 /** The length of one day in milliseconds. */
-export const DAY_MS = 24 * 60 * 60 * 1000;
+export const DAY_MS: number = 24 * 60 * 60 * 1000;
 
 /**
  * One decision that a package waits. With no field `repo`, the package stays with no release. A row over its limit with
