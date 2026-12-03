@@ -234,6 +234,9 @@ describe("decideFix", () => {
     expect(readCheck({ name: "Build", annotations: [exit(1)] }).crash).toBeNull();
     // The heap line alone tells the kind, also when the annotations have no exit code.
     expect(readCheck({ name: "Build", annotations: [], log: heapLog }).crash).toBe("heap");
+    // The two parts count only in their order. A long line of repeated parts takes linear time.
+    expect(readCheck({ name: "Build", annotations: ["JavaScript heap out of memory, then FATAL ERROR: x"] }).crash).toBeNull();
+    expect(readCheck({ name: "Build", annotations: [], log: "FATAL ERROR: ".repeat(50_000) }).crash).toBeNull();
     // A heap line in the log explains the exit code 134 of the annotations, in either order of the reads.
     expect(readCheck({ name: "Build", annotations: [exit(134), exit(1)], log: `${exit(1)}\n${heapLog}` }).crash).toBe("heap");
 

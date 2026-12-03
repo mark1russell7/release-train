@@ -50,8 +50,11 @@ const GENERIC_EXIT = /^Process completed with exit code \d+\.?$/;
  */
 export type CrashKind = "heap" | "abort" | "kill" | "segfault";
 
-/** The line of Node.js when V8 stops at the heap limit. A job then ends with exit code 134. */
-const HEAP_LINE = /FATAL ERROR: .*JavaScript heap out of memory/;
+/**
+ * The two parts of the line of Node.js when V8 stops at the heap limit. A job then ends with exit code 134. The test uses
+ * `includes`, not a regular expression with `.*`, so a long line of a log takes linear time.
+ */
+const HEAP_LINE = ["FATAL ERROR: ", "JavaScript heap out of memory"] as const;
 
 /** The exit codes of a crash: 128 plus the number of the signal (SIGABRT 6, SIGKILL 9, SIGSEGV 11). */
 const CRASH_EXITS: Readonly<Record<string, CrashKind>> = { "134": "abort", "137": "kill", "139": "segfault" };
@@ -66,7 +69,8 @@ export const CRASH_REASONS: Readonly<Record<CrashKind, string>> = {
 
 /** This function gives the kind of crash of one check line, or null. The heap line is more exact than its exit code. */
 function crashOf(line: string): CrashKind | null {
-  if (HEAP_LINE.test(line)) return "heap";
+  const fatal = line.indexOf(HEAP_LINE[0]);
+  if (fatal >= 0 && line.includes(HEAP_LINE[1], fatal + HEAP_LINE[0].length)) return "heap";
   const code = /^Process completed with exit code (\d+)\.?$/.exec(line.trim())?.[1];
   return code === undefined ? null : (CRASH_EXITS[code] ?? null);
 }
