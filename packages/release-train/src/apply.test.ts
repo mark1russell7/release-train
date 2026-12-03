@@ -29,6 +29,7 @@ import {
   plannedHooks,
   prBody,
   publicReport,
+  queueOrder,
   releaseCheckLets,
   releaseCheckOf,
   rotate,
@@ -1178,18 +1179,21 @@ describe("the pace of the update pushes", () => {
       expect(b?.detail).toContain("This run pushed 2 branches, the most of one run");
     });
 
-    it("waits behind pushes that waited longer, and gets its turn when they are done", async () => {
+    it("goes before the pushes that waited longer, because its merge finishes work in flight", async () => {
+      // The updates with no pull request wait from the start of the run, 00:00. The last push of the labeled branch is newer.
       const m = memory(names);
       labeled(m, "1970-01-01T02:30:00Z");
       const up = once();
       const first = await apply({ owner: OWNER, plan: fan(names), gh: m.gh, updater: up, dryRun: false, maxPushes: 2, now: slot(0) });
-      expect(up.pushed).toEqual(["a-repo", "b-repo"]);
-      expect(updates(m)).toBe(0);
-      expect(first.results.find((x) => x.kind === "train-merge")?.detail).toContain("The merge of main into the branch waits: This run pushed 2 branches");
-      // In slot 6 the updates with no pull request wait from 03:00, so the labeled branch is older and goes first.
-      await apply({ owner: OWNER, plan: fan(names), gh: m.gh, updater: up, dryRun: false, maxPushes: 2, now: slot(6) });
-      expect(up.pushed).toEqual(["a-repo", "b-repo", "c-repo"]);
       expect(updates(m)).toBe(1);
+      expect(up.pushed).toEqual(["a-repo"]);
+      expect(first.results.find((x) => x.kind === "train-merge")?.detail).toContain("The train merged main into the branch, so CI runs again.");
+      // At the limit 0, the merge waits too, and it tells the limit.
+      const held = memory(names);
+      labeled(held, "1970-01-01T02:30:00Z");
+      const second = await apply({ owner: OWNER, plan: fan(names), gh: held.gh, updater: once(), dryRun: false, maxPushes: 0, now: slot(0) });
+      expect(updates(held)).toBe(0);
+      expect(second.results.find((x) => x.kind === "train-merge")?.detail).toContain("The merge of main into the branch waits: This run pushed 0 branches");
     });
   });
 
@@ -1310,6 +1314,40 @@ describe("the pace of the update pushes", () => {
     expect(longestWaitFirst([], () => undefined)).toEqual([]);
     // With since, an item with no pull request waits from that time: after z and before x.
     expect(longestWaitFirst(["x", "y", "z"], (k) => times[k], "2026-01-01T12:00:00Z")).toEqual(["z", "y", "x"]);
+  });
+
+  it("puts the finishing items first, then the oldest key, then the place in the rotation", () => {
+    const list = [
+      { at: 1, tie: 0 },
+      { at: 5, tie: 1, finish: true },
+      { at: 3, tie: 2, finish: true },
+      { at: 0, tie: 3, finish: false },
+      { at: Number.NEGATIVE_INFINITY, tie: 4 },
+      { at: 3, tie: 5, finish: true },
+    ];
+    expect(queueOrder(list).map((x) => x.tie)).toEqual([2, 5, 1, 4, 3, 0]);
+    expect(queueOrder([])).toEqual([]);
+  });
+
+  it("pushes first an open pull request that is green and behind, before a push that waited longer", async () => {
+    // Both repositories have an open pull request. CI runs on a-repo, which had its last push first. b-repo is green and
+    // 33 commits behind, so the behind rule asks for a new build: one push lets it merge.
+    const two = ["a-repo", "b-repo"];
+    const m = memory(two);
+    two.forEach((name, i) => m.prs.set(name, pull(10 + i, name)));
+    m.pushed.set("a-repo", "1969-12-30T00:00:00Z");
+    m.pushed.set("b-repo", "1969-12-31T00:00:00Z");
+    m.routes[`GET ${base}/b-repo/compare/main...sha11`] = () => [200, { behind_by: 33, files: [] }];
+    m.routes[`GET ${base}/b-repo/commits/sha11/check-runs`] = () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }];
+    const up = once();
+    const r = await apply({ owner: OWNER, plan: fan(two), gh: m.gh, updater: up, dryRun: false, maxPushes: 1, now: slot(0), candidatePolicy: { ...CANDIDATE_POLICY, mode: "strict" } });
+    expect(up.cloned).toEqual(["b-repo"]);
+    expect(r.results.find((x) => x.repo === "a-repo")).toMatchObject({ state: "waiting", paced: true });
+    // With no pace, the run reads no compare for the order.
+    const free = memory(two);
+    two.forEach((name, i) => free.prs.set(name, pull(10 + i, name)));
+    await apply({ owner: OWNER, plan: fan(two), gh: free.gh, updater: once(), dryRun: true, now: slot(0), candidatePolicy: { ...CANDIDATE_POLICY, mode: "strict" } });
+    expect(free.calls.filter((c) => c.path.includes("/compare/")).length).toBeLessThanOrEqual(two.length);
   });
 
   it("keeps the place of a pull request that gets a label or an edit with no push", async () => {

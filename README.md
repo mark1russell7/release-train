@@ -165,13 +165,15 @@ One new version of a package that most repositories use changes approximately 35
 - A branch that gets a new commit counts. A branch that has its changes on the current default branch needs no push. It does not wait, and the train merges or blocks its pull request.
 - At the limit, the train does not clone. A repository that waits has no cost, and an open pull request still merges on green or gets the blocked label. The next run reads the plan again, so it pushes the newest versions and skips the versions between.
 - The update pushes, the sync pushes and the merges into labeled pull requests are in one queue. The key of each item is the start of its wait, and the oldest key goes first.
+- A push that finishes work in flight goes before the keys. Its open pull request has green CI and is behind its base, so one push lets it merge.
+- A merge into a labeled pull request is always such an item. Without this rule, new work with an older key took the full limit, and a green branch waited for hours.
 - The key of an open pull request is the time of its last push. That time is the committer date of the head commit, because each push of the train makes a new commit. A label or a comment does not change that time. A pushed pull request goes to the end.
 - A repository with no open sync pull request waits from the date of the template commit that it needs.
 - An update with no pull request waits from the start of its need. That is the npm publish time of the first version above the version in the lockfile. A need with no publish time waits from the first run that saw it (see "The state of the train").
 - An item that another action waits for gets the oldest key of the open pull requests of those actions, direct or indirect. Each item of an update waits for no action, so the pace cannot put a later wave first.
 - Items with the same key take the order of a rotation, which moves one place every 30 minutes.
 - An urgent update goes before each other item, and it does not count in the limit.
-- Each run pushes a prefix of this order. An item with place Q at its arrival goes within floor((Q - 1 + M) / L) + 1 runs. M is the count of later items with an older key, and L is the limit. The tests check both rules with fast-check.
+- Each run pushes a prefix of this order. An item with place Q at its arrival goes within floor((Q - 1 + M) / L) + 1 runs. M is the count of later items that go first: a finishing item, or an item with an older key. L is the limit. The tests check both rules with fast-check.
 - `--max-pushes 0` lets a run only merge or block.
 
 At the default, 35 repositories need 7 runs, approximately 3.5 hours, when the sync takes no pushes. A `released` event adds a run.

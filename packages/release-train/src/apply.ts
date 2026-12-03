@@ -660,15 +660,24 @@ export interface QueueItem {
   at: number;
   /** The place of the item in the rotation of the run. It orders the items with the same key. */
   tie: number;
+  /**
+   * True when the item finishes work in flight: its open pull request has green CI and is behind its base, so one push (a
+   * new build, or a merge of the base) lets it merge. An urgent update is also a finishing item. Absent: false.
+   */
+  finish?: boolean;
 }
 
 /**
- * This function gives the order of the queue of a run: the oldest key first, then the place in the rotation. The run
- * pushes the items in this order up to its limit. So the pushed items are always a prefix of this order.
+ * This function gives the order of the queue of a run: the finishing items first, then the oldest key, then the place in
+ * the rotation. The run pushes the items in this order up to its limit. So the pushed items are always a prefix of this order.
+ *
+ * A push of a finishing item gives a merge, and a push of another item gives only a new CI run. Without this tier, new work
+ * with an older key took the full limit: on 12-03 the template sync took 5 of 5 pushes in two runs, and a green update
+ * that was 33 commits behind waited. The finishing items are few, and each one stops to finish after its push.
  */
 export function queueOrder<T extends QueueItem>(list: readonly T[]): T[] {
   // Two keys of minus infinity give NaN, so the tie orders them.
-  return [...list].sort((a, b) => a.at - b.at || a.tie - b.tie);
+  return [...list].sort((a, b) => Number(b.finish === true) - Number(a.finish === true) || a.at - b.at || a.tie - b.tie);
 }
 
 /**
@@ -2154,6 +2163,17 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const publicPackages = new Set(o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate).map((n) => n.name));
   const urgentNames = new Set((o.urgent ?? []).filter((n) => publicPackages.has(n)));
   const isUrgent = (u: RepoUpdate): boolean => u.items.some((i) => urgentNames.has(i.dep));
+  /**
+   * This function tells if the open pull request of a queue item finishes work in flight: its CI is green and it is behind
+   * its base (see `queueOrder`). It reads the compare first (one request), and the CI (three requests) only for a branch that
+   * is behind. With no pace, the run does not order the queue, so the function reads nothing.
+   */
+  const finishes = async (repo: string, pr: Pull | undefined): Promise<boolean> => {
+    if (!pacing || pr === undefined) return false;
+    const cmp = await compareOf(repo, pr.head.sha, pr.base.ref);
+    if (cmp === null || cmp.behind === 0) return false;
+    return (await ciOf(repo, pr.head.sha)) === "green";
+  };
 
   /**
    * This function merges each open pull request with the label MERGE_LABEL in a repository of the plan, through settle.
@@ -2304,6 +2324,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
    * the same facts as mergeLabeled, settle and catchUp. The branch is green and behind the default branch, and it is of
    * the same repository. It has no Renovate rebase box and no conflict, and no run of another branch is open. Its key is
    * the time of the last push of the head. It inherits the waits of the actions that wait for the release of its repository. An item that the run does not use (the facts changed) costs at most one push.
+   * Each item is green and behind, so it finishes work in flight and goes before the other items (see `queueOrder`).
    */
   const catchUps = async (tie0: number, inherit: (own: number, start: readonly string[]) => number): Promise<Turn[]> => {
     if (o.maxPushes === undefined || o.dryRun) return [];
@@ -2324,6 +2345,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       items.push({
         at: inherit(waitMs(await pushTime(repo, pr)), releases),
         tie: tie0 + items.length,
+        finish: true,
         run: async () => void caught.set(key, await catchUp(repo, pr, main)),
       });
     }
@@ -2359,7 +2381,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   // 3 and 4. The adoptions of the current wave, the template sync and the merges of main into labeled pull requests. One
   // limit covers all of them, so with a pace they are in one queue with one key: the effective wait (see `inheritedWait`).
   // The wait of an action is the time of the last push of the open pull request of the train in its repository. An urgent
-  // update goes first and does not count in the limit.
+  // update goes first and does not count in the limit. A push that finishes a green pull request goes before new work.
   const trainPushed = pacing ? await pushedAt(open) : new Map<string, string | undefined>();
   const dependentsOf = new Map<string, string[]>();
   for (const a of o.plan.actions) for (const d of a.dependsOn) dependentsOf.set(d, [...(dependentsOf.get(d) ?? []), a.id]);
@@ -2371,7 +2393,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     return Number.isNaN(ms) ? undefined : ms;
   };
   const inherit = (own: number, start: readonly string[]): number => inheritedWait(own, start, dependentsOf, waitOf);
-  const updates = updateQueue();
+  const updates = await updateQueue();
   const syncs = o.sync ? await syncQueue(o.sync, updates.length) : [];
   const merges = await catchUps(updates.length + syncs.length, inherit);
   const queue = [...updates, ...syncs, ...merges];
@@ -2382,11 +2404,12 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
    * repository. With a pace, a repository whose push must wait gets no clone. An open pull request still merges on green,
    * or gets the blocked label.
    */
-  function updateQueue(): Turn[] {
+  async function updateQueue(): Promise<Turn[]> {
     // A ready adoption waits for no action, so it is in wave 0, and the pace cannot put a later wave first. An adoption that
     // another action waits for inherits the wait of that action, so it goes first when the action waited long.
     // An update with no open pull request waits from the start of its need, so its key does not renew in each run.
     const list = pacing ? rotate(sel.ready, slot) : sel.ready;
+    const finishing = await pool(list, o.concurrency ?? 6, (u) => (isUrgent(u) ? Promise.resolve(true) : finishes(u.repo, open.get(u.repo))));
     return list.map((u, tie) => {
       const need = pacing ? o.needSince?.(u) : undefined;
       const pushed = trainPushed.get(u.repo);
@@ -2397,6 +2420,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       return {
         at: isUrgent(u) ? Number.NEGATIVE_INFINITY : inherit(waitMs(pushed ?? need ?? runStart), [u.actionId]),
         tie,
+        finish: finishing[tie] === true,
         run: () => updateOne(u),
       };
     });
@@ -2708,7 +2732,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       await syncOne(repo, record);
       pairOf(repo, privateOf.get(repo) ?? true, "sync", record, results.slice(before));
     };
-    return list.map((repo, i) => ({ at: waitMs(syncPushed.get(repo) ?? s.starts?.since(repo) ?? syncSince), tie: tie0 + i, run: () => syncPaired(repo) }));
+    const finishing = await pool(list, o.concurrency ?? 6, (repo) => finishes(repo, syncOpen.get(repo)));
+    return list.map((repo, i) => ({ at: waitMs(syncPushed.get(repo) ?? s.starts?.since(repo) ?? syncSince), tie: tie0 + i, finish: finishing[i] === true, run: () => syncPaired(repo) }));
   }
 
   // 5. The releases. A public package whose version on main is newer than npm is in flight: its release workflow publishes it.
