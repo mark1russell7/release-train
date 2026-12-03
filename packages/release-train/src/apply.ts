@@ -661,7 +661,7 @@ export interface QueueItem {
   /** The place of the item in the rotation of the run. It orders the items with the same key. */
   tie: number;
   /**
-   * True when the item finishes work in flight: its open pull request has green CI and is behind its base, so one push (a
+   * True when the item finishes work in flight. Its open pull request has green CI and is behind its base. Then one push (a
    * new build, or a merge of the base) lets it merge. An urgent update is also a finishing item. Absent: false.
    */
   finish?: boolean;
@@ -672,8 +672,8 @@ export interface QueueItem {
  * the rotation. The run pushes the items in this order up to its limit. So the pushed items are always a prefix of this order.
  *
  * A push of a finishing item gives a merge, and a push of another item gives only a new CI run. Without this tier, new work
- * with an older key took the full limit: on 12-03 the template sync took 5 of 5 pushes in two runs, and a green update
- * that was 33 commits behind waited. The finishing items are few, and each one stops to finish after its push.
+ * with an older key took the full limit. On 12-03 the template sync took 5 of 5 pushes in two runs. A green update that
+ * was 33 commits behind waited. The finishing items are few, and each one stops to finish after its push.
  */
 export function queueOrder<T extends QueueItem>(list: readonly T[]): T[] {
   // Two keys of minus infinity give NaN, so the tie orders them.
@@ -2164,9 +2164,9 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const urgentNames = new Set((o.urgent ?? []).filter((n) => publicPackages.has(n)));
   const isUrgent = (u: RepoUpdate): boolean => u.items.some((i) => urgentNames.has(i.dep));
   /**
-   * This function tells if the open pull request of a queue item finishes work in flight: its CI is green and it is behind
-   * its base (see `queueOrder`). It reads the compare first (one request), and the CI (three requests) only for a branch that
-   * is behind. With no pace, the run does not order the queue, so the function reads nothing.
+   * This function tells if the open pull request of a queue item finishes work in flight. Its CI is green and it is behind
+   * its base (refer to `queueOrder`). It reads the compare first (one request). It reads the CI (three requests) only for a
+   * branch that is behind. With no pace, the run does not order the queue, so the function reads nothing.
    */
   const finishes = async (repo: string, pr: Pull | undefined): Promise<boolean> => {
     if (!pacing || pr === undefined) return false;
@@ -2324,7 +2324,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
    * the same facts as mergeLabeled, settle and catchUp. The branch is green and behind the default branch, and it is of
    * the same repository. It has no Renovate rebase box and no conflict, and no run of another branch is open. Its key is
    * the time of the last push of the head. It inherits the waits of the actions that wait for the release of its repository. An item that the run does not use (the facts changed) costs at most one push.
-   * Each item is green and behind, so it finishes work in flight and goes before the other items (see `queueOrder`).
+   * Each item is green and behind, so it finishes work in flight and goes before the other items (refer to `queueOrder`).
    */
   const catchUps = async (tie0: number, inherit: (own: number, start: readonly string[]) => number): Promise<Turn[]> => {
     if (o.maxPushes === undefined || o.dryRun) return [];
