@@ -36,6 +36,7 @@ import {
   updateFilesLine,
 } from "./apply.ts";
 import type { CompareCommit, RepoUpdate, UpdateResult, Updater } from "./apply.ts";
+import { BACKSTOP_KIND, BEHIND_LABEL, REVERTED_LABEL } from "./behind-merge.ts";
 import { CANDIDATE_POLICY, shareOf } from "./candidate-policy.ts";
 import type { FetchFn } from "./collect.ts";
 import { gitHub } from "./github.ts";
@@ -538,6 +539,240 @@ describe("apply", () => {
     const unknown = await run(() => [404, { message: "Not Found" }]);
     expect(unknown.r.results[0]?.detail).toMatch(/did not compare the branch with main/);
     expect(unknown.calls.some((c) => c.method === "PUT")).toBe(false);
+  });
+
+  describe("a green branch of the train that is behind main (behind-merge.ts)", () => {
+    const R = "secret-repo";
+    /**
+     * This function runs the train on the open pull request 7 of `secret-repo`. Its head sha7 is green and `behind` commits
+     * behind the head main1 of main. `mergeable` gives the answers of the reads of the rule, in order: the last one again after
+     * the end. With `moved`, the first compare gives 0, so the branch keeps its build and only settle reads the rule. The mode
+     * is strict, so the candidate rules read no compare before the rebuild check. With `shadow`, the mode is shadow, as for alerts.
+     */
+    const run = async (o: { behind?: number; mainFiles?: string[]; mergeable?: (boolean | null)[]; testParent?: string; moved?: boolean; policy?: null; shadow?: boolean }) => {
+      let compares = 0;
+      let ruleReads = -1;
+      const answers = o.mergeable ?? [true];
+      const rebuilds: boolean[] = [];
+      const up: Updater = {
+        async update(_u, ctx) {
+          rebuilds.push(ctx.rebuild);
+          return ctx.rebuild ? { status: "pushed", sha: "newsha", changes: [], unresolved: [], young: [], tool: "pnpm 12.0.0", error: null } : { status: "same", sha: "sha7", changes: [], unresolved: [], young: [], tool: "pnpm 12.0.0", error: null };
+        },
+      };
+      const s = server({
+        ...green,
+        // The files of the branch itself change the lockfile: the rule reads only the files of the commits behind.
+        [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.moved && compares++ === 0 ? 0 : (o.behind ?? 3), files: [{ filename: "pnpm-lock.yaml" }], merge_base_commit: { sha: "base1" }, base_commit: { sha: "main1" } }],
+        [`GET ${base}/${R}/compare/base1...main1`]: () => {
+          ruleReads = 0;
+          return [200, { files: (o.mainFiles ?? ["src/a.ts"]).map((filename) => ({ filename })) }];
+        },
+        [`GET ${base}/${R}/pulls/7`]: () => {
+          if (ruleReads < 0) return [200, { ...pull(7, R), mergeable: true }];
+          return [200, { ...pull(7, R), mergeable: answers[Math.min(ruleReads++, answers.length - 1)], merge_commit_sha: "tm1" }];
+        },
+        [`GET ${base}/${R}/commits/tm1`]: () => [200, { parents: [{ sha: o.testParent ?? "main1" }, { sha: "sha7" }] }],
+        [`GET ${base}/${R}/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, R)] : []],
+        [`PATCH ${base}/${R}/pulls/7`]: (b) => [200, { ...pull(7, R), ...b }],
+        [`GET ${base}/${R}`]: meta,
+        [`POST ${base}/${R}/labels`]: () => [201, {}],
+        [`POST ${base}/${R}/issues/7/labels`]: () => [200, []],
+        [`PUT ${base}/${R}/pulls/7/update-branch`]: () => [202, { message: "Updating pull request branch." }],
+        [`PUT ${base}/${R}/pulls/7/merge`]: () => [200, { merged: true }],
+        [`DELETE ${base}/${R}/git/refs/heads/${TRAIN_BRANCH}`]: () => [204, null],
+      });
+      const sleeps: number[] = [];
+      const r = await apply({
+        owner: OWNER,
+        plan: fixture(),
+        gh: s.gh,
+        updater: up,
+        dryRun: false,
+        only: [R],
+        candidatePolicy: o.shadow ? SHADOW : { ...CANDIDATE_POLICY, mode: "strict" },
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        ...(o.policy === null ? { behindMerge: null } : {}),
+      });
+      const put = (end: string) => s.calls.some((c) => c.method === "PUT" && c.path.endsWith(end));
+      const labels = s.calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues/7/labels")).flatMap((c) => (c.body?.["labels"] as string[] | undefined) ?? []);
+      return { row: r.results.find((x) => x.repo === R), calls: s.calls, sleeps, rebuilds, merged: put("/pulls/7/merge"), updated: put("/pulls/7/update-branch"), labels, ruleReads: () => ruleReads };
+    };
+
+    it("merges a branch 3 commits behind with no rebuild when the commits behind change no install file, and labels it", async () => {
+      // The mode shadow, as for alerts: the strict rule acts, and the candidate rules only read their facts.
+      const x = await run({ shadow: true });
+      expect(x.rebuilds).toEqual([false]);
+      expect(x.row).toMatchObject({ state: "merged", ci: "green", mergedBehind: 3 });
+      expect(x.row?.detail).toContain("3 commit(s) behind main [behind-merge]");
+      expect(x.merged).toBe(true);
+      expect(x.updated).toBe(false);
+      expect(x.labels).toContain(BEHIND_LABEL);
+      expect(x.calls.find((c) => c.method === "PUT" && c.path.endsWith("/merge"))?.body).toEqual({ merge_method: "merge", sha: "sha7" });
+      // The check before the rebuild and settle share one read of the rule.
+      expect(x.calls.filter((c) => c.path === `${base}/${R}/compare/base1...main1`)).toHaveLength(1);
+    });
+
+    it("builds the branch again from main when the commits behind change the lockfile, and tells why", async () => {
+      const x = await run({ mainFiles: ["src/a.ts", "pnpm-lock.yaml"] });
+      expect(x.rebuilds).toEqual([true]);
+      expect(x.row).toMatchObject({ state: "updated" });
+      expect(x.row?.detail).toContain("[blocked-file]");
+      expect(x.row?.detail).toContain("pnpm-lock.yaml");
+      expect(x.merged).toBe(false);
+      expect(x.labels).not.toContain(BEHIND_LABEL);
+    });
+
+    it("merges main into a branch that fell behind during the run when the rule does not merge it", async () => {
+      const cases: [Parameters<typeof run>[0], string][] = [
+        [{ moved: true, mainFiles: ["packages/x/package.json"] }, "[blocked-file]"],
+        [{ moved: true, behind: 21 }, "[too-far]"],
+        [{ moved: true, mainFiles: [".github/workflows/ci.yml"] }, "[blocked-file]"],
+        [{ moved: true, testParent: "old-main" }, "[test-merge-stale]"],
+      ];
+      for (const [o, code] of cases) {
+        const x = await run(o);
+        expect(x.row).toMatchObject({ state: "unchanged", ci: "green" });
+        expect(x.row?.detail).toContain(code);
+        expect(x.updated).toBe(true);
+        expect(x.merged).toBe(false);
+      }
+      // A branch that GitHub cannot merge has a conflict: no merge, and no merge of main into it.
+      const conflict = await run({ moved: true, mergeable: [false] });
+      expect(conflict.row?.detail).toContain("[not-mergeable]");
+      expect(conflict.row?.detail).toContain("a conflict with main");
+      expect(conflict.updated).toBe(false);
+      expect(conflict.merged).toBe(false);
+    });
+
+    it("merges a branch that fell behind during the run when the rule holds", async () => {
+      const x = await run({ moved: true, behind: 2 });
+      expect(x.rebuilds).toEqual([false]);
+      expect(x.row).toMatchObject({ state: "merged", mergedBehind: 2 });
+      expect(x.updated).toBe(false);
+      expect(x.labels).toContain(BEHIND_LABEL);
+    });
+
+    it("reads a null mergeable state again: null, null, true merges after 2 waits of 10 s", async () => {
+      const x = await run({ moved: true, mergeable: [null, null, true] });
+      expect(x.row).toMatchObject({ state: "merged" });
+      expect(x.sleeps).toEqual([10_000, 10_000]);
+      expect(x.ruleReads()).toBe(3);
+    });
+
+    it("merges main into the branch after 5 null reads, with the record mergeable unknown", async () => {
+      const x = await run({ moved: true, mergeable: [null] });
+      expect(x.row).toMatchObject({ state: "unchanged", ci: "green" });
+      expect(x.row?.detail).toContain("mergeable unknown");
+      expect(x.sleeps).toHaveLength(4);
+      expect(x.updated).toBe(true);
+      expect(x.merged).toBe(false);
+    });
+
+    it("keeps the strict rule when the policy is null", async () => {
+      const x = await run({ policy: null });
+      expect(x.rebuilds).toEqual([true]);
+      expect(x.merged).toBe(false);
+      expect(x.calls.some((c) => c.path.includes("/compare/base1...main1"))).toBe(false);
+    });
+  });
+
+  describe("the backstop of a merge of a branch that was behind", () => {
+    const R = "stale-repo";
+    /**
+     * This function runs the train two times on a merged pull request 5 of `stale-repo` with the label BEHIND_LABEL. Its merge
+     * commit mc1 has the CI `merge`, and the first parent p1 of mc1 has the CI `parent`. The fake keeps the labels of the pull
+     * request, so the second run sees the writes of the first.
+     */
+    const runs = async (o: { merge: string; parent?: string; mergedAt?: string; dryRun?: boolean; revert?: Handler }) => {
+      const labels = new Set([BEHIND_LABEL]);
+      const check =
+        (conclusion: string): Handler =>
+        () => [200, { check_runs: [conclusion === "running" ? { status: "in_progress", conclusion: null } : { status: "completed", conclusion }] }];
+      const s = server({
+        "GET /search/issues": (_b, u) => {
+          const q = u.searchParams.get("q") ?? "";
+          const hit = q.includes(`label:${BEHIND_LABEL}`) && labels.has(BEHIND_LABEL) && !labels.has(REVERTED_LABEL);
+          return [200, { items: hit ? [{ number: 5, repository_url: `https://api.github.com/repos/${OWNER}/${R}` }] : [] }];
+        },
+        [`GET ${base}/${R}`]: meta,
+        [`GET ${base}/${R}/pulls/5`]: () => [200, { ...pull(5, R), state: "closed", merged_at: o.mergedAt ?? "2026-01-01T00:00:00Z", merge_commit_sha: "mc1", labels: [...labels].map((name) => ({ name })) }],
+        [`GET ${base}/${R}/commits/mc1/check-runs`]: check(o.merge),
+        [`GET ${base}/${R}/commits/mc1/status`]: () => [200, { state: "pending", total_count: 0 }],
+        [`GET ${base}/${R}/commits/mc1`]: () => [200, { parents: [{ sha: "p1" }, { sha: "sha5" }] }],
+        [`GET ${base}/${R}/commits/p1/check-runs`]: check(o.parent ?? "success"),
+        [`GET ${base}/${R}/commits/p1/status`]: () => [200, { state: "pending", total_count: 0 }],
+        [`POST ${base}/${R}/issues/5/labels`]: (b) => {
+          for (const l of (b?.["labels"] as string[] | undefined) ?? []) labels.add(l);
+          return [200, []];
+        },
+        [`DELETE ${base}/${R}/issues/5/labels/${encodeURIComponent(BEHIND_LABEL)}`]: () => {
+          labels.delete(BEHIND_LABEL);
+          return [200, []];
+        },
+        [`DELETE ${base}/${R}/issues/5/labels/${encodeURIComponent(REVERTED_LABEL)}`]: () => {
+          labels.delete(REVERTED_LABEL);
+          return [200, []];
+        },
+        [`POST ${base}/${R}/issues/5/comments`]: () => [201, {}],
+        "POST /graphql": o.revert ?? (() => [200, { data: { revertPullRequest: { revertPullRequest: { number: 12, url: `https://github.com/${OWNER}/${R}/pull/12` } } } }]),
+      });
+      const now = new Date("2026-01-02T00:00:00Z");
+      const once = () => apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: updater(), dryRun: o.dryRun ?? false, only: [R], now });
+      const first = (await once()).results.filter((x) => x.kind === BACKSTOP_KIND);
+      const second = (await once()).results.filter((x) => x.kind === BACKSTOP_KIND);
+      const reverts = s.calls.filter((c) => c.path === "/graphql" && String(c.body?.["query"]).includes("revertPullRequest"));
+      return { first, second, reverts, labels, calls: s.calls };
+    };
+
+    it("opens one revert for a red merge commit on a green parent, and no second revert in a later run", async () => {
+      const x = await runs({ merge: "failure" });
+      expect(x.first).toHaveLength(1);
+      expect(x.first[0]).toMatchObject({ repo: R, state: "opened", ci: "failed", pr: { number: 12 } });
+      expect(x.first[0]?.detail).toContain("mc1");
+      expect(x.second).toEqual([]);
+      expect(x.reverts).toHaveLength(1);
+      expect(x.reverts[0]?.body?.["variables"]).toMatchObject({ id: "PR_5" });
+      expect(x.labels.has(REVERTED_LABEL)).toBe(true);
+      expect(x.labels.has(BEHIND_LABEL)).toBe(false);
+      expect(x.calls.some((c) => c.method === "POST" && c.path.endsWith("/issues/5/comments"))).toBe(true);
+    });
+
+    it("takes the label off again when GitHub does not open the revert, so a later run tries again", async () => {
+      const x = await runs({ merge: "failure", revert: () => [200, { errors: [{ message: "example refusal" }] }] });
+      expect(x.first[0]).toMatchObject({ state: "error" });
+      expect(x.first[0]?.detail).toContain("example refusal");
+      expect(x.second).toHaveLength(1);
+      expect(x.reverts).toHaveLength(2);
+      expect(x.labels.has(REVERTED_LABEL)).toBe(false);
+    });
+
+    it("clears the label of a green merge commit and of a red one on a red parent, with no revert", async () => {
+      for (const o of [{ merge: "success" }, { merge: "failure", parent: "failure" }]) {
+        const x = await runs(o);
+        expect(x.reverts).toEqual([]);
+        expect(x.labels.has(BEHIND_LABEL)).toBe(false);
+        expect(x.first).toEqual([]);
+      }
+    });
+
+    it("waits for CI that runs, and clears the label after the window", async () => {
+      const young = await runs({ merge: "running" });
+      expect(young.labels.has(BEHIND_LABEL)).toBe(true);
+      expect(young.calls.some((c) => c.method !== "GET" && c.path.includes("/issues/5/"))).toBe(false);
+      expect(young.reverts).toEqual([]);
+      const old = await runs({ merge: "running", mergedAt: "2025-12-20T00:00:00Z" });
+      expect(old.labels.has(BEHIND_LABEL)).toBe(false);
+    });
+
+    it("plans the revert in a dry run and writes nothing", async () => {
+      const x = await runs({ merge: "failure", dryRun: true });
+      expect(x.first[0]).toMatchObject({ state: "planned" });
+      expect(x.reverts).toEqual([]);
+      expect(x.calls.some((c) => c.method !== "GET")).toBe(false);
+    });
   });
 
   it("waits with a green merge that changes workflow files while a release run of main is not done, so GitHub does not refuse the tag", async () => {

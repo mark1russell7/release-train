@@ -1,0 +1,195 @@
+/**
+ * The merge of a green pull request of the train that is behind its default branch (roadmap item RT26), and its backstop.
+ *
+ * Before, the strict rule merged the default branch into each green branch that was behind, and CI ran again. In a busy
+ * repository the default branch moved again during that CI, so a pull request stayed open for days. This module gives
+ * the rule that lets such a branch merge with no new build. It also gives the backstop: a merge that turns the default
+ * branch red gets a revert.
+ *
+ * The rule merges a branch that is behind only when each of these facts holds:
+ * - The checks of the head are green. The caller reads them before this module.
+ * - The branch is `maxBehind` commits behind or fewer.
+ * - The commits behind change no file that changes the install: a `package.json`, the lockfile, `.npmrc` or
+ *   `pnpm-workspace.yaml`, in any folder, and no workflow file. GitHub can cut a list of files short, and a cut list counts
+ *   as a change.
+ * - GitHub can merge the branch (`mergeable` is true), and the first parent of its test merge commit is the current head of
+ *   the default branch. So the merge read is of the current base, not of an old one.
+ *
+ * GitHub computes `mergeable` in the background, so a null is no answer. The reader reads it again, `mergeableReads`
+ * times with `mergeableWaitMs` between the reads. A null after the last read gives a new build, with the code
+ * `mergeable-unknown`.
+ */
+
+/** The policy of the merge of a branch that is behind its default branch. */
+export interface BehindMergePolicy {
+  /** The most commits of the default branch that a branch can miss at its merge. */
+  readonly maxBehind: number;
+  /** The names of the files that stop the merge when a commit behind changes one of them, in any folder. */
+  readonly blockedNames: readonly string[];
+  /** The folders whose files stop the merge when a commit behind changes one of them. */
+  readonly blockedFolders: readonly string[];
+  /** The count of the reads of the mergeable state of GitHub. */
+  readonly mergeableReads: number;
+  /** The wait between two reads of the mergeable state, in milliseconds. */
+  readonly mergeableWaitMs: number;
+  /** The days after a merge in which the backstop reads the CI of its merge commit. */
+  readonly backstopDays: number;
+}
+
+/** The policy of the train, with the values of 2026-12-02. */
+export const BEHIND_MERGE_POLICY: BehindMergePolicy = {
+  maxBehind: 20,
+  blockedNames: ["package.json", "pnpm-lock.yaml", ".npmrc", "pnpm-workspace.yaml"],
+  blockedFolders: [".github/workflows/"],
+  mergeableReads: 5,
+  mergeableWaitMs: 10_000,
+  backstopDays: 7,
+};
+
+/** The label of a pull request that the train merged while it was behind. The backstop reads the CI of its merge commit. */
+export const BEHIND_LABEL = "release-train:merged-behind";
+/** The label of a pull request whose merge commit turned the default branch red, after the train opened its revert. */
+export const REVERTED_LABEL = "release-train:reverted";
+/** The kind of the result of the backstop. */
+export const BACKSTOP_KIND = "behind-revert";
+
+/** The facts of the rule. The reader gives them in this order, and it stops at the first fact that stops the merge. */
+export interface BehindMergeFacts {
+  /** The count of the commits of the default branch that are not in the branch. */
+  behind: number;
+  /** The files that the default branch changed since the merge base. Null: the read failed. Undefined: not read. */
+  mainFiles?: readonly string[] | null;
+  /** True when GitHub cut the list of files short. */
+  mainFilesCut?: boolean;
+  /** The mergeable state after the reads. Null: GitHub gave no answer in the reads. Undefined: not read. */
+  mergeable?: boolean | null;
+  /** True when the first parent of the test merge commit is the head of the default branch. Null: no read. Undefined: not read. */
+  testMergeCurrent?: boolean | null;
+}
+
+/** The code of a decision of the rule. Only `behind-merge` merges. */
+export type BehindMergeCode =
+  | "behind-merge"
+  | "too-far"
+  | "main-files-no-read"
+  | "main-files-cut"
+  | "blocked-file"
+  | "mergeable-unknown"
+  | "not-mergeable"
+  | "test-merge-no-read"
+  | "test-merge-stale";
+
+/** A decision of the rule. `files` names the blocked files of the commits behind, at most 5. */
+export interface BehindMergeVerdict {
+  merge: boolean;
+  code: BehindMergeCode;
+  reason: string;
+  files?: string[];
+}
+
+/** This function gives the files of a list that stop the merge: a blocked name in any folder, or a file in a blocked folder. */
+export function blockedFiles(p: BehindMergePolicy, files: readonly string[]): string[] {
+  const names = new Set(p.blockedNames);
+  return files.filter((f) => names.has(f.slice(f.lastIndexOf("/") + 1)) || p.blockedFolders.some((d) => f.startsWith(d)));
+}
+
+/**
+ * This function gives the decision of the rule for a branch that is behind. A fact that is not read yet gives no decision
+ * (null), so the reader reads the next fact. The facts go in the order of the reader: the count, the files, the mergeable
+ * state, the test merge.
+ */
+export function behindMerge(p: BehindMergePolicy, f: BehindMergeFacts): BehindMergeVerdict | null {
+  const no = (code: BehindMergeCode, reason: string, files?: string[]): BehindMergeVerdict => ({ merge: false, code, reason, ...(files ? { files } : {}) });
+  if (f.behind > p.maxBehind) return no("too-far", `it is ${f.behind} commits behind, more than ${p.maxBehind}`);
+  if (f.mainFiles === undefined) return null;
+  if (f.mainFiles === null) return no("main-files-no-read", "GitHub did not list the files of the commits behind");
+  if (f.mainFilesCut) return no("main-files-cut", "GitHub cut the list of the files of the commits behind short, so it can hide a blocked file");
+  const blocked = blockedFiles(p, f.mainFiles);
+  if (blocked.length > 0) return no("blocked-file", `the commits behind change ${blocked.slice(0, 5).join(", ")}${blocked.length > 5 ? ` and ${blocked.length - 5} more` : ""}`, blocked.slice(0, 5));
+  if (f.mergeable === undefined) return null;
+  if (f.mergeable === null) return no("mergeable-unknown", `GitHub did not give the mergeable state in ${p.mergeableReads} reads (mergeable unknown)`);
+  if (!f.mergeable) return no("not-mergeable", "GitHub cannot merge the branch");
+  if (f.testMergeCurrent === undefined) return null;
+  if (f.testMergeCurrent === null) return no("test-merge-no-read", "GitHub gave no test merge commit to read");
+  if (!f.testMergeCurrent) return no("test-merge-stale", "the test merge of GitHub is of an old head of the default branch");
+  return { merge: true, code: "behind-merge", reason: `it is ${f.behind} commit(s) behind, the commits behind change no install or workflow file, and the merge read of GitHub is clean on the current head` };
+}
+
+/** The reads of the reader: one GET of the API of GitHub, and a wait. */
+export interface BehindMergeIo {
+  get<T>(path: string): Promise<{ ok: boolean; data: T | null }>;
+  sleep(ms: number): Promise<void>;
+}
+
+/** The facts of a branch that the reader needs from the compare of the default branch with the head of the branch. */
+export interface BehindMergeTarget {
+  /** The path of the repository in the API, for example `/repos/owner/name`. */
+  repoPath: string;
+  number: number;
+  behind: number;
+  /** The merge base of the branch and the default branch. Null: the compare gave none. */
+  mergeBase: string | null;
+  /** The head of the default branch at the compare. Null: the compare gave none. */
+  mainHead: string | null;
+  /** The most files that one compare lists. A list of this length can leave out files. */
+  filesMax: number;
+}
+
+/** This function reads the facts of the rule in order, and it gives the decision. It stops at the first fact that stops the merge. */
+export async function readBehindMerge(p: BehindMergePolicy, io: BehindMergeIo, t: BehindMergeTarget): Promise<BehindMergeVerdict> {
+  const f: BehindMergeFacts = { behind: t.behind };
+  let v = behindMerge(p, f);
+  if (v) return v;
+  if (t.mergeBase === null || t.mainHead === null) {
+    f.mainFiles = null;
+  } else {
+    const res = await io.get<{ files?: { filename: string }[] }>(`${t.repoPath}/compare/${t.mergeBase}...${t.mainHead}`);
+    const files = res.ok && res.data ? (res.data.files ?? []).map((x) => x.filename) : null;
+    f.mainFiles = files;
+    f.mainFilesCut = files !== null && files.length >= t.filesMax;
+  }
+  v = behindMerge(p, f);
+  if (v) return v;
+  let pull: { mergeable?: boolean | null; merge_commit_sha?: string | null } | null = null;
+  f.mergeable = null;
+  for (let i = 0; i < p.mergeableReads; i++) {
+    if (i > 0) await io.sleep(p.mergeableWaitMs);
+    const res = await io.get<{ mergeable?: boolean | null; merge_commit_sha?: string | null }>(`${t.repoPath}/pulls/${t.number}`);
+    pull = res.ok ? res.data : null;
+    if (typeof pull?.mergeable === "boolean") {
+      f.mergeable = pull.mergeable;
+      break;
+    }
+  }
+  v = behindMerge(p, f);
+  if (v) return v;
+  const sha = pull?.merge_commit_sha ?? null;
+  if (sha === null || t.mainHead === null) {
+    f.testMergeCurrent = null;
+  } else {
+    const res = await io.get<{ parents?: { sha: string }[] }>(`${t.repoPath}/commits/${sha}`);
+    const first = res.ok ? res.data?.parents?.[0]?.sha : undefined;
+    f.testMergeCurrent = first === undefined ? null : first === t.mainHead;
+  }
+  return behindMerge(p, f) ?? { merge: false, code: "test-merge-no-read", reason: "the rule gave no decision" };
+}
+
+/** The CI state of a commit, as the train reads it for a pull request. */
+export type CommitCi = "none" | "running" | "failed" | "green" | "unread";
+
+/** The action of the backstop for one merge of a branch that was behind. */
+export type BackstopAction = "revert" | "clear-green" | "clear-main-red" | "clear-window" | "wait";
+
+/**
+ * This function gives the action of the backstop for one merge commit. A red merge commit whose first parent was green
+ * gets a revert. A red merge commit on a red parent did not make the red, so the label goes. A green merge commit also
+ * loses its label. A merge commit with CI that runs, or with no read, waits, but only for `backstopDays` after the merge.
+ */
+export function backstopAction(p: BehindMergePolicy, merge: CommitCi, parent: CommitCi, ageDays: number): BackstopAction {
+  if (merge === "green") return "clear-green";
+  if (merge === "failed") {
+    if (parent === "green") return "revert";
+    if (parent === "failed") return "clear-main-red";
+  }
+  return ageDays > p.backstopDays ? "clear-window" : "wait";
+}
