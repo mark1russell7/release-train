@@ -192,11 +192,11 @@ importers:
         specifier: ^0.62.3
         version: 0.62.3
       '@mark1russell7/cue':
-        specifier: github:mark1russell7/cue#9005ddbd0aac6d10992f638506b14e16b1eb2de8
-        version: https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8
+        specifier: ^2.1.5
+        version: 2.1.5
       '@mark1russell7/ste-lint':
-        specifier: github:mark1russell7/ste-lint#aa06c2c28b1c6b2b2e913443bfdf9fa170524905
-        version: https://codeload.github.com/mark1russell7/ste-lint/tar.gz/aa06c2c28b1c6b2b2e913443bfdf9fa170524905
+        specifier: ^0.9.0
+        version: 0.9.0
       '@mark1russell7/template-cli':
         specifier: ^0.1.0
         version: 0.1.15
@@ -241,8 +241,8 @@ importers:
         version: 2.9.1
     devDependencies:
       '@mark1russell7/cue':
-        specifier: github:mark1russell7/cue#9005ddbd0aac6d10992f638506b14e16b1eb2de8
-        version: https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8
+        specifier: ^2.1.5
+        version: 2.1.5
       '@types/node':
         specifier: ^26.6.4
         version: 26.6.11
@@ -269,8 +269,8 @@ importers:
         version: link:../release-train
     devDependencies:
       '@mark1russell7/cue':
-        specifier: github:mark1russell7/cue#9005ddbd0aac6d10992f638506b14e16b1eb2de8
-        version: https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8
+        specifier: ^2.1.5
+        version: 2.1.5
       '@types/node':
         specifier: ^26.6.4
         version: 26.6.11
@@ -527,14 +527,17 @@ packages:
     engines: {node: '>=22'}
     hasBin: true
 
-  '@mark1russell7/cue@https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8':
-    resolution: {gitHosted: true, integrity: sha512-T7pECDOwMETOvAIZGwsv8Cldx4NBjtZUP9MXFseAAmuGzxKKREE4y8n6JYsUtdDHyVRSizYxzO+ZPedPXwWwWA==, tarball: https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8}
-    version: 1.0.2
+  '@mark1russell7/cue@2.1.5':
+    resolution: {integrity: sha512-mmlHp9mw0YL7NCwF0bZclVclRkycDL7+hPTPyOqvKDjLz5U1ebSKlxb5VMKm5RMZyjGxwzEQdyJ+I15XaP63kQ==}
     engines: {node: '>=22'}
     hasBin: true
 
   '@mark1russell7/files@0.0.3':
     resolution: {integrity: sha512-FiiKK/sAbp39ypGv+2XzYRc+s911pdCtu97UQ4LiKmQKHjqPiyocGO48r2YObucxUkQhnm9mCdkiQxW6rFjiAg==}
+    engines: {node: '>=22'}
+
+  '@mark1russell7/files@0.0.9':
+    resolution: {integrity: sha512-oW5FtKnNhK9DrpraHSkeFr2XQkGFOihc2smAkoyrFbee8gJUgObmv6DxYSvq1fn8HRjFrbBQl710PrUWLdyojQ==}
     engines: {node: '>=22'}
 
   '@mark1russell7/optional@1.6.0':
@@ -648,9 +651,8 @@ packages:
     resolution: {integrity: sha512-LANgtuaGCvL1VGbU61F51sgd3ytmqrgMN3pSihPs5EdD1xq93te7rPllmyPV9mH7QetUabHlcVVUZsf+Ju98cA==}
     engines: {node: '>=22.13'}
 
-  '@mark1russell7/ste-lint@https://codeload.github.com/mark1russell7/ste-lint/tar.gz/aa06c2c28b1c6b2b2e913443bfdf9fa170524905':
-    resolution: {gitHosted: true, integrity: sha512-VWKTHvPQEnTV/nbBzNaFmm/yzfZxqiakZwlroonxX2S8kchU1xssZi5gTgO+Wm5o+Lnhyk7mwLdnq3Sh5gkp4w==, tarball: https://codeload.github.com/mark1russell7/ste-lint/tar.gz/aa06c2c28b1c6b2b2e913443bfdf9fa170524905}
-    version: 0.1.1
+  '@mark1russell7/ste-lint@0.9.0':
+    resolution: {integrity: sha512-6ramsnvDmNTcfxOkmUCLb831Of46huDqH8z33Rk1mhiaWaBP9AE5/U0W+8Os0ozuY5RybKzEIjb5ouxvlyEHyg==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -1587,9 +1589,11 @@ snapshots:
       '@mark1russell7/text': 0.0.30
       yaml: 2.9.1
 
-  '@mark1russell7/cue@https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8': {}
+  '@mark1russell7/cue@2.1.5': {}
 
   '@mark1russell7/files@0.0.3': {}
+
+  '@mark1russell7/files@0.0.9': {}
 
   '@mark1russell7/optional@1.6.0': {}
 
@@ -1652,8 +1656,9 @@ snapshots:
 
   '@mark1russell7/sqlite@0.3.12': {}
 
-  '@mark1russell7/ste-lint@https://codeload.github.com/mark1russell7/ste-lint/tar.gz/aa06c2c28b1c6b2b2e913443bfdf9fa170524905':
+  '@mark1russell7/ste-lint@0.9.0':
     dependencies:
+      '@mark1russell7/files': 0.0.9
       typescript: 6.0.3
 
   '@mark1russell7/template-cli@0.1.15':
