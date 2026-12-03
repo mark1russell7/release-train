@@ -1,6 +1,6 @@
 // The check texts in the first tests have the form of real check texts (11-13), with made-up names.
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -114,6 +114,24 @@ describe("readCheck", () => {
     expect(readCheck({ name: "ci", annotations: [GENERIC], log: SYSTEMS_CI_LOG })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
   });
 
+  it("reads a job that the summary job names as skipped as an aggregate, with no other error", () => {
+    expect(readCheck({ name: "CI / CI OK", annotations: [GENERIC, "site was skipped, and ALLOW_SKIP does not name it"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
+    expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure", "site was skipped, and ALLOW_SKIP does not name it"] }).other).toEqual([]);
+    // Only the exact form of the summary job counts. Another text about a skip is another error.
+    expect(readCheck({ name: "CI OK", annotations: [GENERIC, "site was skipped"] }).other).toEqual(["site was skipped"]);
+  });
+
+  it("reads each result form of the summary job of the template as an aggregate", () => {
+    // This repository has the summary job of the template (ci.yml, made from the template). Each repository of the template has the same job.
+    const ciYml = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
+    const forms = [...ciYml.matchAll(/echo "::error::(\$job[^"]*)"/g)].map((m) => m[1] ?? "");
+    expect(forms.length).toBeGreaterThanOrEqual(2);
+    for (const form of forms) {
+      const line = form.replaceAll("$job", "site").replaceAll("$result", "failure");
+      expect(readCheck({ name: "CI OK", annotations: [GENERIC, line] }), form).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
+    }
+  });
+
   it("reads the message from the log when the annotations hold only the last line", () => {
     const r = readCheck({ name: "pack", annotations: [GENERIC], log: SYSTEMS_PACK_LOG });
     expect(r.unshipped.map((x) => x.name)).toEqual(["@acme/bench", "@acme/cluster"]);
@@ -177,6 +195,9 @@ describe("decideFix", () => {
     expect(decideFix("renovate", systems, [])).toMatchObject({ act: true, needs: [{ name: "@acme/bench", version: "0.15.6" }, { name: "@acme/cluster", version: "0.14.3" }] });
     const changesets = failed({ name: "CI OK", annotations: [GENERIC, "changesets: failure", "ci: failure"] }, { name: "CI / changesets", annotations: [GENERIC, CLIENT_CHANGESETS] }, { name: "Changesets", annotations: [GENERIC, CLIENT_CHANGESETS] });
     expect(decideFix("renovate", changesets, [])).toMatchObject({ act: true, needs: [{ name: "@procedures/s3", version: null }] });
+    // A lock file refresh (metrograph-labs/capacity#68): the release check failed, so the job site was skipped.
+    const skippedSite = failed({ name: "CI / CI OK", annotations: [GENERIC, "site was skipped, and ALLOW_SKIP does not name it"] }, { name: "CI / ci / release-check", annotations: [GENERIC, LAG_HUD] });
+    expect(decideFix("renovate", skippedSite, [])).toEqual({ act: true, source: "renovate", needs: [{ name: "@acme/meter", version: "0.3.0" }] });
   });
 
   it("skips a head that runs, has no CI, is green, or has a failed commit status", () => {
