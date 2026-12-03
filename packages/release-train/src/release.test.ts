@@ -555,6 +555,66 @@ describe("release dispatch", () => {
     const r = await apply({ owner: OWNER, plan: relPlan(), gh, updater: noUpdate, dryRun: false });
     expect(r.inFlight).toEqual([]);
   });
+
+  // On 12-03, the version pull requests of two repositories whose release starts on a push were green for 10 to 20 hours, and
+  // nothing merged them. The lag gate failed on both packages.
+  describe("a version pull request of a release that starts on a push", () => {
+    const vplan = () =>
+      plan(buildGraph({ owner: OWNER, repos: [snap("rel-repo", { "": { name: "@ex/rel", version: "1.0.0" } }, { pendingChangesets: 2 })], npm: { "@ex/rel": npm("1.0.0") }, now: new Date("2026-01-01T00:00:00Z") }));
+    const vpr = { number: 7, html_url: "https://github.com/o/rel-repo/pull/7", head: { sha: "v1", ref: "changeset-release/main" }, created_at: "2020-01-01T00:00:00Z", labels: [], body: "" };
+    /** The count of the reads of the version branch: each list of pull requests with the parameter `head` of that branch. */
+    const versionReads = (calls: readonly string[]): number => calls.filter((c) => c === "version-branch").length;
+    const vroutes = (pulls: unknown[], releaseCheck = "success", reads?: string[]): Record<string, Handler> => ({
+      ...routes([204, null], "on:\n  push:\n    branches: [main]\n"),
+      [`GET ${b}/pulls`]: (_body, u) => {
+        if (!(u.searchParams.get("head") ?? "").endsWith(":changeset-release/main")) return [200, []];
+        reads?.push("version-branch");
+        return [200, pulls];
+      },
+      [`GET ${b}/commits/v1/check-runs`]: () => [
+        200,
+        { check_runs: [{ name: "ci / checks", status: "completed", conclusion: "success" }, { name: "ci / release-check", status: "completed", conclusion: releaseCheck }] },
+      ],
+      [`GET ${b}/commits/v1/status`]: () => [200, { state: "pending", total_count: 0 }],
+      [`GET ${b}/compare/main...v1`]: () => [200, { behind_by: 0, files: [{ filename: ".changeset/a.md" }, { filename: "CHANGELOG.md" }, { filename: "package.json" }] }],
+      [`PUT ${b}/pulls/7/merge`]: () => [200, { merged: true }],
+      [`DELETE ${b}/git/refs/heads/changeset-release/main`]: () => [204, null],
+    });
+
+    it("merges a green version pull request, and starts no workflow", async () => {
+      const { gh, calls } = server(vroutes([vpr]));
+      const r = await apply({ owner: OWNER, plan: vplan(), gh, updater: noUpdate, dryRun: false, releaseDispatch: true });
+      const x = r.results.find((y) => y.actionId === "release:rel-repo");
+      expect([x?.state, x?.pr?.number]).toEqual(["merged", 7]);
+      expect(calls).toContain(`PUT ${b}/pulls/7/merge`);
+      expect(calls.some((c) => c.includes("dispatches"))).toBe(false);
+    });
+
+    it("keeps a version pull request whose release check failed, and merges nothing without the option", async () => {
+      const red = server(vroutes([vpr], "failure"));
+      const r = await apply({ owner: OWNER, plan: vplan(), gh: red.gh, updater: noUpdate, dryRun: false, releaseDispatch: true });
+      expect(r.results.find((y) => y.actionId === "release:rel-repo")?.state).not.toBe("merged");
+      expect(red.calls.some((c) => c.startsWith("PUT"))).toBe(false);
+      const reads: string[] = [];
+      const off = server(vroutes([vpr], "success", reads));
+      await apply({ owner: OWNER, plan: vplan(), gh: off.gh, updater: noUpdate, dryRun: false });
+      expect(off.calls.some((c) => c.startsWith("PUT"))).toBe(false);
+      expect(versionReads(reads)).toBe(0);
+    });
+
+    it("reads no version pull request of a repository with no changeset, and gives no result when none is open", async () => {
+      const reads: string[] = [];
+      const none = server(vroutes([], "success", reads));
+      const r = await apply({ owner: OWNER, plan: vplan(), gh: none.gh, updater: noUpdate, dryRun: false, releaseDispatch: true });
+      expect(r.results.some((y) => y.actionId === "release:rel-repo")).toBe(false);
+      expect(versionReads(reads)).toBe(1);
+      const reads2: string[] = [];
+      const versions = server(vroutes([vpr], "success", reads2));
+      const r2 = await apply({ owner: OWNER, plan: relPlan(), gh: versions.gh, updater: noUpdate, dryRun: false, releaseDispatch: true });
+      expect(versionReads(reads2)).toBe(0);
+      expect(r2.inFlight).toEqual([{ name: "@ex/rel", version: "1.1.0" }]);
+    });
+  });
 });
 
 describe("cascade switch", () => {
