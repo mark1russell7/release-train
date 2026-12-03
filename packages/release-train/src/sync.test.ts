@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { addSummaryJob, withOneJob } from "@mark1russell7/conventions";
-import { BUSY_LIMIT, RUN_MS, TRAIN_LABEL, apply, applySummary, bodyFingerprint, busyRunners, publicReport, syncPrBody } from "./apply.ts";
+import { BUSY_LIMIT, RUN_MS, TRAIN_LABEL, apply, applySummary, bodyFingerprint, busyRunners, publicReport, syncKeepsBuild, syncPrBody } from "./apply.ts";
 import type { Updater } from "./apply.ts";
 import { CANDIDATE_POLICY } from "./candidate-policy.ts";
 import type { FetchFn } from "./collect.ts";
@@ -817,6 +817,77 @@ describe("apply with the template sync", () => {
     const posted = calls.filter((c) => c.method === "POST" && c.path === `${base}/demo-repo/issues/6/comments`);
     expect(String(posted[0]?.body?.["body"])).toContain("<!-- release-train:other-commits s6 -->");
     expect(posted).toHaveLength(1);
+  });
+
+  describe("a sync branch whose plan changed (RT32)", () => {
+    // The pull request has the fingerprint of an older template commit, so the plan of this run is a change.
+    const pr = { number: 6, html_url: "u6", node_id: "PR_6", title: "t", body: "x <!-- release-train:fingerprint=0123456789ab -->", state: "open", auto_merge: null, head: { sha: "s6", ref: SYNC_BRANCH }, base: { ref: "main" }, labels: [{ name: TRAIN_LABEL }] };
+    const runs: Record<string, { status: string; conclusion: string | null }> = {
+      green: { status: "completed", conclusion: "success" },
+      running: { status: "in_progress", conclusion: null },
+      red: { status: "completed", conclusion: "failure" },
+    };
+    const run = async (ci: keyof typeof runs, maxPushes?: number) => {
+      const { gh, calls } = server(
+        repoRoutes("demo-repo", {
+          [`GET ${base}/demo-repo/pulls`]: (_b, u) => [200, u.searchParams.get("head")?.endsWith(SYNC_BRANCH) && u.searchParams.get("state") === "open" ? [pr] : []],
+          [`GET ${base}/demo-repo/pulls/6`]: () => [200, { ...pr, mergeable: true }],
+          [`GET ${base}/demo-repo/commits/s6/check-runs`]: () => [200, { check_runs: [runs[ci]] }],
+          [`GET ${base}/demo-repo/commits/s6/status`]: () => [200, { state: "pending", total_count: 0 }],
+          [`POST /graphql`]: () => [200, { errors: [{ message: "Auto merge is not allowed for this repository" }] }],
+          [`GET ${base}/demo-repo/compare/main...s6`]: () => [200, { behind_by: 0, ahead_by: 1, commits: [] }],
+          [`PATCH ${base}/demo-repo/pulls/6`]: () => [200, pr],
+          [`POST ${base}/demo-repo/issues/6/labels`]: () => [200, []],
+          [`PUT ${base}/demo-repo/pulls/6/merge`]: () => [200, { merged: true }],
+          [`DELETE ${base}/demo-repo/git/refs/heads/${SYNC_BRANCH}`]: () => [204, null],
+        }),
+      );
+      const up = syncer([]);
+      const r = await apply({ owner: OWNER, plan: onePlan("demo-repo"), gh, updater: noUpdates, dryRun: false, sync: { updater: up, facts: runFacts(), workflows: "no" }, ...(maxPushes === undefined ? {} : { maxPushes }) });
+      const merged = calls.some((c) => c.method === "PUT" && c.path === `${base}/demo-repo/pulls/6/merge`);
+      return { result: r.results[0], pushed: up.jobs.map((j) => j.repo), merged };
+    };
+
+    it("merges a green branch before a push of the newer plan, also when the limit of the run holds the push", async () => {
+      for (const limit of [undefined, 0]) {
+        const { result, pushed, merged } = await run("green", limit);
+        expect(pushed).toEqual([]);
+        expect(merged).toBe(true);
+        expect(result).toMatchObject({ kind: SYNC_KIND, state: "merged", ci: "green" });
+        expect(result?.detail).toContain("A later run syncs the newer template commits.");
+      }
+    });
+
+    it("keeps a build that runs, and pushes the newer plan to a red branch", async () => {
+      const running = await run("running");
+      expect(running.pushed).toEqual([]);
+      expect(running.merged).toBe(false);
+      expect(running.result).toMatchObject({ state: "unchanged", ci: "running" });
+      expect(running.result?.detail).toContain("The newer template commits wait for this build");
+      const red = await run("red");
+      expect(red.pushed).toEqual(["demo-repo"]);
+      expect(red.merged).toBe(false);
+      expect(red.result).toMatchObject({ state: "updated" });
+    });
+
+    it("holds a red branch with no merge when the limit of the run holds its push", async () => {
+      const { result, pushed, merged } = await run("red", 0);
+      expect(pushed).toEqual([]);
+      expect(merged).toBe(false);
+      expect(result).toMatchObject({ state: "waiting", paced: true });
+    });
+
+    it("gives the rule of syncKeepsBuild for each state", () => {
+      expect(syncKeepsBuild({ state: "merged", ci: "green" })).toBe(true);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "running" })).toBe(true);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "green" })).toBe(true);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "green", held: "release-run" })).toBe(true);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "green", held: "release-check" })).toBe(false);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "green", held: "merge-gate" })).toBe(false);
+      expect(syncKeepsBuild({ state: "blocked", ci: "failed" })).toBe(false);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "none" })).toBe(false);
+      expect(syncKeepsBuild({ state: "unchanged", ci: "unread" })).toBe(false);
+    });
   });
 
   it("compares the candidate rules on the sync branch in the mode shadow, and merges a candidate that is behind in the mode one-candidate", async () => {

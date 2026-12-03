@@ -529,6 +529,18 @@ interface DecisionRecord {
   caughtUp: boolean;
 }
 
+/**
+ * This function tells if a sync branch keeps its build when the plan of the template changed (RT32). Three branches
+ * get no push of the newer plan: a merged branch, a green branch with a short hold, and a branch whose CI runs. The
+ * other branches get the push, so the newer template commits can correct them. They are a red CI, no CI, no read, and
+ * a green branch with a hold of the release check or of a merge gate.
+ */
+export function syncKeepsBuild(s: { readonly state: RepoState; readonly ci: CiState; readonly held?: HeldCause }): boolean {
+  if (s.state === "merged") return true;
+  if (s.ci === "running") return true;
+  return s.ci === "green" && s.held !== "release-check" && s.held !== "merge-gate";
+}
+
 /** This function gives an empty record of a decision. */
 function decisionRecord(): DecisionRecord {
   return { mode: null, d: null, facts: null, cause: null, caughtUp: false };
@@ -2698,7 +2710,22 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         const same = act === null && existing !== null && !rebuild && bodyFingerprint(existing.body) === planned.fingerprint;
         const held = same ? { wait: null, cause: null } : (early ?? (await waitOf()));
         const wait = held.wait;
+        // RT32: the strict rule merges a green sync branch before it pushes a newer plan, and keeps a build that runs. The
+        // template moves several times a day. So each push of a newer plan started CI again, and the limit held the rest
+        // with no merge. On 12-03, 18 sync pull requests were open, the oldest since 11-17.
+        const firstMerge = act === null && existing !== null && !rebuild && !same && !o.dryRun;
+        const keepBuild = async (pr: Pull): Promise<boolean> => {
+          const s = await settle(repo, pr, meta, SYNC_BRANCH);
+          if (!syncKeepsBuild(s)) return false;
+          record.caughtUp = s.caughtUp === true;
+          record.cause = s.held ?? null;
+          const autoMerge = await disableAutoMerge(pr, repo);
+          const next = s.state === "merged" ? "A later run syncs the newer template commits." : "The newer template commits wait for this build, so the run does not start its CI again.";
+          result({ ...commonOf(planned), state: s.state, pr: prRef(pr), autoMerge, ci: s.ci, detail: `${s.detail} ${next}`, ...mergedOf(s) });
+          return true;
+        };
         if (wait !== null) {
+          if (firstMerge && existing && (await keepBuild(existing))) return;
           record.cause = held.cause;
           result({ ...commonOf(planned), state: "waiting", paced: true, pr: prRef(existing), autoMerge: null, ci: null, detail: act ? `${act.reason}. ${wait}` : wait });
           return;
@@ -2709,6 +2736,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
           result({ ...commonOf(planned), pr: prRef(existing), ...(await keepBranch(repo, existing, meta, SYNC_BRANCH, others, record)) });
           return;
         }
+        if (firstMerge && existing && (await keepBuild(existing))) return;
         if (o.dryRun) {
           const what = existing ? `The run updates PR #${existing.number}` : "The run opens a pull request";
           if (!same) pushes += 1;
