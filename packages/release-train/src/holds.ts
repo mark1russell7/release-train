@@ -4,7 +4,8 @@ export const HOLDS_FILE = "lag-holds.json";
 /** The most days from the run to the date of a hold. */
 export const HOLD_MAX_DAYS = 14;
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+/** The length of one day in milliseconds. */
+export const DAY_MS: number = 24 * 60 * 60 * 1000;
 
 /**
  * One decision that a package waits. With no field `repo`, the package stays with no release. A row over its limit with
@@ -30,7 +31,7 @@ export interface HoldReading {
 }
 
 /** This function gives the start of the day of a date as a time in milliseconds, or null for a wrong date. */
-function dayStart(date: string): number | null {
+export function dayStart(date: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
   const time = Date.parse(`${date}T00:00:00Z`);
   return Number.isNaN(time) || new Date(time).toISOString().slice(0, 10) !== date ? null : time;

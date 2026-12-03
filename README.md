@@ -129,6 +129,7 @@ node packages/release-train/src/bin.ts apply --only <repo> --report apply.json
 - `--release-dispatch` starts the release workflows that start only by hand. Refer to "Releases".
 - `--max-pushes <n>` is the most branches that one run pushes (default 5). The update branches and the sync branches share this limit. The other repositories get `waiting`, and a later run pushes them.
 - `--urgent <packages>` names public packages with a security fix (comma-separated). Refer to "An urgent update".
+- `--first <file>` names the file of the first list. Refer to "The first list".
 - `--rate-need <n>` is a fixed count of GitHub requests that a run needs at its start. With no value, the need comes from the last full applies. `0` turns off the gate. Refer to "The rate budget".
 - `--rate-part <part>` is the part of the hourly limit of each token that the train uses, above 0 and at most 1 (default 0.5). Refer to "The rate budget".
 - `--rate-wait <minutes>` is the longest wait for the reset of the rate limit (default 20). Refer to "The rate budget".
@@ -165,6 +166,7 @@ One new version of a package that most repositories use changes approximately 35
 - A branch that gets a new commit counts. A branch that has its changes on the current default branch needs no push. It does not wait, and the train merges or blocks its pull request.
 - At the limit, the train does not clone. A repository that waits has no cost, and an open pull request still merges on green or gets the blocked label. The next run reads the plan again, so it pushes the newest versions and skips the versions between.
 - The update pushes, the sync pushes and the merges into labeled pull requests are in one queue. The key of each item is the start of its wait, and the oldest key goes first.
+- An item of a repository on the first list goes before all other items. An urgent update is the exception. Refer to "The first list".
 - A push that finishes work in flight goes before the keys. Its open pull request has green CI and is behind its base, so one push lets it merge.
 - A merge into a labeled pull request is always such an item. Without this rule, new work with an older key took the full limit, and a green branch waited for hours.
 - The key of an open pull request is the time of its last push. That time is the committer date of the head commit, because each push of the train makes a new commit. A label or a comment does not change that time. A pushed pull request goes to the end.
@@ -173,7 +175,7 @@ One new version of a package that most repositories use changes approximately 35
 - An item that another action waits for gets the oldest key of the open pull requests of those actions, direct or indirect. Each item of an update waits for no action, so the pace cannot put a later wave first.
 - Items with the same key take the order of a rotation, which moves one place every 30 minutes.
 - An urgent update goes before each other item, and it does not count in the limit.
-- Each run pushes a prefix of this order. An item with place Q at its arrival goes within floor((Q - 1 + M) / L) + 1 runs. M is the count of later items that go first: a finishing item, or an item with an older key. L is the limit. The tests check both rules with fast-check.
+- Each run pushes a prefix of this order. An item with place Q at its arrival goes within floor((Q - 1 + M) / L) + 1 runs. M is the count of later items that go first. Such an item is on the first list, is a finishing item, or has an older key. L is the limit. The tests check both rules with fast-check.
 - `--max-pushes 0` lets a run only merge or block.
 
 At the default, 35 repositories need 7 runs, approximately 3.5 hours, when the sync takes no pushes. A `released` event adds a run.
@@ -279,6 +281,22 @@ The workflow keeps a state file from one run to the next in the Actions cache (`
 - The state has the first run that saw each need with no publish time. The key of such a need is a hash with the secret key, so the state has no private name.
 - A missing or broken state does not stop a run. The run writes a note in the log and starts the state again.
 - With no state, a need with no publish time waits from the start of the run. The log has a line for each such update, and the summary has their count.
+
+### The first list
+
+The other tiers of the queue do not know the value of the work. Many green branches are behind, so the finishing tier is large. On 12-03, a green update of the repository with the top priority waited 4 hours.
+
+The file `train-first.json` in the root of this repository holds the first list. The workflow `Train` gives it with `--first`.
+
+```json
+{ "first": [{ "repo": "account/name", "reason": "The reason in plain words.", "until": "2026-12-07" }] }
+```
+
+- Each item of a repository on the list goes before the finishing items and the keys. The order in the list has no effect.
+- The items of the list still wait for `--max-pushes` and for all other checks.
+- Only a public repository of the plan counts, because the log of a run is public. A private name has no effect, and the log gives only the count.
+- `until` is the last day of the entry in UTC, at most 14 days after the run. The owner sets the list again from the current priority, so an old priority does not stay.
+- An entry with a fault has no effect, and the log of the run gives the fault. A fault is a missing or wrong field, or a second entry of a repository. A date in the past or too far ahead is also a fault.
 
 ### An urgent update
 

@@ -574,6 +574,12 @@ export interface ApplyOptions {
    */
   urgent?: readonly string[] | null;
   /**
+   * The repositories whose items go first in the queue of a run, as `account/name` (first.ts). The owner sets this list
+   * from the priority of the work. An item of the list still waits for `maxPushes` and for all other checks. Only a public
+   * repository of the plan counts. Absent or empty: no item goes first by value.
+   */
+  first?: readonly string[];
+  /**
    * This function gives the time when the need of an update started (see `needStarts`). An update with no open pull
    * request waits from this time. Absent, or undefined: the update waits from the start of the run, and the report counts it.
    */
@@ -665,19 +671,26 @@ export interface QueueItem {
    * new build, or a merge of the base) lets it merge. An urgent update is also a finishing item. Absent: false.
    */
   finish?: boolean;
+  /** True when the repository of the item is on the first list of the owner (`first`). Absent: false. */
+  first?: boolean;
 }
 
 /**
- * This function gives the order of the queue of a run: the finishing items first, then the oldest key, then the place in
- * the rotation. The run pushes the items in this order up to its limit. So the pushed items are always a prefix of this order.
+ * This function gives the order of the queue of a run. The items of the first list go first, then the finishing items.
+ * Then the oldest key goes first, and then the place in the rotation. The run pushes the items in this order up to its limit. So the pushed items are
+ * always a prefix of this order.
  *
- * A push of a finishing item gives a merge, and a push of another item gives only a new CI run. Without this tier, new work
- * with an older key took the full limit. On 12-03 the template sync took 5 of 5 pushes in two runs. A green update that
- * was 33 commits behind waited. The finishing items are few, and each one stops to finish after its push.
+ * A push of a finishing item can give a merge, and a push of another item gives only a new CI run. Without this tier, new
+ * work with an older key took the full limit. On 12-03 the template sync took 5 of 5 pushes in two runs.
+ *
+ * The first list gives the value of the work, and the other tiers do not know it. Many open pull requests are green and
+ * behind, also each sync branch with a conflict, so the finishing tier is large. On 12-03 a green update of the repository
+ * with the top priority waited 4 hours behind items with an older key.
  */
 export function queueOrder<T extends QueueItem>(list: readonly T[]): T[] {
   // Two keys of minus infinity give NaN, so the tie orders them.
-  return [...list].sort((a, b) => Number(b.finish === true) - Number(a.finish === true) || a.at - b.at || a.tie - b.tie);
+  const tier = (x: QueueItem): number => (x.first === true ? 0 : x.finish === true ? 1 : 2);
+  return [...list].sort((a, b) => tier(a) - tier(b) || a.at - b.at || a.tie - b.tie);
 }
 
 /**
@@ -2163,6 +2176,15 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const publicPackages = new Set(o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate).map((n) => n.name));
   const urgentNames = new Set((o.urgent ?? []).filter((n) => publicPackages.has(n)));
   const isUrgent = (u: RepoUpdate): boolean => u.items.some((i) => urgentNames.has(i.dep));
+  // The same rule for the first list: the log of a run is public, so a private name must not change what a run does.
+  const fullName = (repo: string): string => `${accountOf(repo)}/${repo}`;
+  const firstRepos = new Set(o.plan.repos.filter((r) => !r.private && (o.first ?? []).includes(fullName(r.name))).map((r) => r.name));
+  const isFirst = (repo: string): boolean => firstRepos.has(repo);
+  if (pacing && (o.first ?? []).length > 0) {
+    const names = [...firstRepos].map(fullName).sort();
+    const other = (o.first ?? []).length - names.length;
+    log(`The first list puts ${names.length === 0 ? "no repository" : names.join(", ")} first in the queue.${other > 0 ? ` The names of the list that are not a public repository of the plan have no effect: ${other}.` : ""}`);
+  }
   /**
    * This function tells if the open pull request of a queue item finishes work in flight. Its CI is green and it is behind
    * its base (refer to `queueOrder`). It reads the compare first (one request). It reads the CI (three requests) only for a
@@ -2346,6 +2368,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         at: inherit(waitMs(await pushTime(repo, pr)), releases),
         tie: tie0 + items.length,
         finish: true,
+        first: isFirst(repo),
         run: async () => void caught.set(key, await catchUp(repo, pr, main)),
       });
     }
@@ -2421,6 +2444,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         at: isUrgent(u) ? Number.NEGATIVE_INFINITY : inherit(waitMs(pushed ?? need ?? runStart), [u.actionId]),
         tie,
         finish: finishing[tie] === true,
+        first: isFirst(u.repo),
         run: () => updateOne(u),
       };
     });
@@ -2733,7 +2757,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       pairOf(repo, privateOf.get(repo) ?? true, "sync", record, results.slice(before));
     };
     const finishing = await pool(list, o.concurrency ?? 6, (repo) => finishes(repo, syncOpen.get(repo)));
-    return list.map((repo, i) => ({ at: waitMs(syncPushed.get(repo) ?? s.starts?.since(repo) ?? syncSince), tie: tie0 + i, finish: finishing[i] === true, run: () => syncPaired(repo) }));
+    return list.map((repo, i) => ({ at: waitMs(syncPushed.get(repo) ?? s.starts?.since(repo) ?? syncSince), tie: tie0 + i, finish: finishing[i] === true, first: isFirst(repo), run: () => syncPaired(repo) }));
   }
 
   // 5. The releases. A public package whose version on main is newer than npm is in flight: its release workflow publishes it.

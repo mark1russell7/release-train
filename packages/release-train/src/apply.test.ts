@@ -1350,6 +1350,57 @@ describe("the pace of the update pushes", () => {
     expect(free.calls.filter((c) => c.path.includes("/compare/")).length).toBeLessThanOrEqual(two.length);
   });
 
+  it("puts the items of the first list before all other tiers", () => {
+    const list = [
+      { at: 1, tie: 0 },
+      { at: 5, tie: 1, finish: true },
+      { at: 3, tie: 2, finish: true },
+      { at: 0, tie: 3, finish: false },
+      { at: Number.NEGATIVE_INFINITY, tie: 4 },
+      { at: 3, tie: 5, finish: true },
+      { at: 9, tie: 6, first: true },
+      { at: 2, tie: 7, first: true, finish: true },
+    ];
+    expect(queueOrder(list).map((x) => x.tie)).toEqual([7, 6, 2, 5, 1, 4, 3, 0]);
+  });
+
+  it("gives the one push to a repository of the first list, before 4 finishing items that waited longer", async () => {
+    // f1 to f4 are green and 30 commits behind, so each finishes work in flight, and each had its last push before t-repo.
+    // t-repo is not behind and has the newest push. Only the first list puts it first.
+    const five = ["f1-repo", "f2-repo", "f3-repo", "f4-repo", "t-repo"];
+    const setUp = () => {
+      const m = memory(five);
+      five.forEach((name, i) => {
+        m.prs.set(name, pull(10 + i, name));
+        m.pushed.set(name, `1969-12-2${i + 1}T00:00:00Z`);
+        if (name !== "t-repo") {
+          m.routes[`GET ${base}/${name}/compare/main...sha${10 + i}`] = () => [200, { behind_by: 30, files: [] }];
+          m.routes[`GET ${base}/${name}/commits/sha${10 + i}/check-runs`] = () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }];
+        }
+      });
+      return m;
+    };
+    const strict = { ...CANDIDATE_POLICY, mode: "strict" as const };
+    const run = async (first: readonly string[], priv: readonly string[] = []) => {
+      const up = once();
+      const lines: string[] = [];
+      const r = await apply({ owner: OWNER, plan: fan(five, priv), gh: setUp().gh, updater: up, dryRun: false, maxPushes: 1, now: slot(0), candidatePolicy: strict, first, log: (l) => lines.push(l) });
+      return { up, r, lines };
+    };
+    const listed = await run([`${OWNER}/t-repo`, "other-owner/none"]);
+    expect(listed.up.cloned).toEqual(["t-repo"]);
+    expect(listed.r.results.find((x) => x.repo === "f1-repo")).toMatchObject({ state: "waiting", paced: true });
+    expect(listed.lines).toContain(`The first list puts ${OWNER}/t-repo first in the queue. The names of the list that are not a public repository of the plan have no effect: 1.`);
+    // With no first list, the finishing item with the oldest push goes first.
+    expect((await run([])).up.cloned).toEqual(["f1-repo"]);
+    // A private repository on the list has no effect, and the log does not name it.
+    const hidden = await run([`${OWNER}/t-repo`], ["t-repo"]);
+    expect(hidden.up.cloned).toEqual(["f1-repo"]);
+    expect(hidden.lines.filter((l) => l.startsWith("The first list puts"))).toEqual([
+      "The first list puts no repository first in the queue. The names of the list that are not a public repository of the plan have no effect: 1.",
+    ]);
+  });
+
   it("keeps the place of a pull request that gets a label or an edit with no push", async () => {
     const m = memory(names);
     // e-repo has the oldest push. An edit with no push (a label, the auto-merge switch) gave it the newest updated_at.
