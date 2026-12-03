@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { readFirst } from "./first.ts";
 import { extensionFaults, holdsOfFile, readHolds } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
 import { applyHolds, lagOver, lagReport, lagSummary } from "./lag.ts";
@@ -91,6 +92,8 @@ export interface CliOptions {
   gate: boolean;
   /** `lag`, `holds` and `apply`: the file of the holds. */
   holds?: string;
+  /** `apply`: the file of the first list (first.ts). The items of its repositories go first in the push queue. */
+  first?: string;
   /** `apply`: the state file of the train. The run reads it at the start and writes it at the end. */
   state?: string;
   /**
@@ -178,6 +181,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     else if (a === "--write") o.write = true;
     else if (a === "--gate") o.gate = true;
     else if (a === "--holds") o.holds = value();
+    else if (a === "--first") o.first = value();
     else if (a === "--state") o.state = value();
     else if (a === "--kept") o.kept = value();
     else if (a === "--from-report") o.fromReport = value();
@@ -676,6 +680,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       releaseDispatch: o.releaseDispatch,
       cascade: o.cascade,
       holds: applyHolding(o, log),
+      first: applyFirst(o, log),
       log,
       label: (repo, priv) => (priv && !o.showPrivate ? hashName(repo, key) : repo),
       ...(starts ? { needSince: (u) => starts.since(u.repo, u.items) } : {}),
@@ -742,6 +747,24 @@ export function applyHolding(o: Pick<CliOptions, "holds" | "now">, log: (line: s
   const reading = holdsFromFile(o.holds, o.now ?? new Date());
   for (const fault of reading.faults) log(`A fault of the holds: ${fault}`);
   return reading.holds;
+}
+
+/**
+ * This function gives the repositories of the first list for the command `apply`. An entry with a fault has no effect, and
+ * the run writes the fault. A file that the command cannot read is a fault, and the run goes on with no first list.
+ */
+export function applyFirst(o: Pick<CliOptions, "first" | "now">, log: (line: string) => void): string[] {
+  if (o.first === undefined) return [];
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(o.first, "utf8"));
+  } catch (error) {
+    log(`A fault of the first list: the file ${o.first} gives this error: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }
+  const reading = readFirst(value, o.now ?? new Date());
+  for (const fault of reading.faults) log(`A fault of the first list: ${fault}`);
+  return reading.repos.map((r) => r.repo);
 }
 
 /** This function reads the file of the holds. A file that the command cannot read is a fault, so it does not hide a row. */

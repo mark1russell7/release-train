@@ -1,0 +1,9 @@
+{
+  "first": [
+    {
+      "repo": "metrograph-labs/alerts",
+      "reason": "The owner puts the alerts work first until 2026-12-07. On 2026-12-03 its green update waited 4 hours behind about 50 items with an older key.",
+      "until": "2026-12-07"
+    }
+  ]
+}
