@@ -60,12 +60,15 @@ interface WorkflowRun extends RunHealth {
 
 const HOUR_MS = 3_600_000;
 
+/** A workflow run of a commit as `latestRuns` reads it. The strict rule of apply.ts has no id for each run, so the id is optional. */
+type CommitRun = Parameters<typeof latestRuns>[1][number];
+
 /**
  * This function gives the CI state of a candidate and tells if the state is stuck. Stuck: the state is `running` only
  * because of workflow jobs that are queued or in progress for more than `stuckHours`. `unread`: a read of the check runs
  * or of the commit status failed (refer to `ciState`).
  */
-export function stuckCi(runs: readonly CheckRun[], status: { state: string; total_count: number } | null, workflowRuns: readonly WorkflowRun[], now: number, stuckHours: number, unread = false): CandidateCi {
+export function stuckCi(runs: readonly CheckRun[], status: { state: string; total_count: number } | null, workflowRuns: readonly CommitRun[], now: number, stuckHours: number, unread = false): CandidateCi {
   const latest = latestRuns(runs, workflowRuns);
   const state = ciState(latest, status, unread);
   if (state !== "running") return { state, stuck: false };
