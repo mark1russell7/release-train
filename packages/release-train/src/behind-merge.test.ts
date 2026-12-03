@@ -1,29 +1,32 @@
 // All repository names in these tests are made up.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { BEHIND_MERGE_POLICY, backstopAction, behindMerge, behindMergeNoRead, blockedFiles, readBehindMerge } from "./behind-merge.ts";
+import { BEHIND_MERGE_POLICY, backstopAction, baseAgeHours, behindMerge, behindMergeNoRead, blockedFiles, readBehindMerge } from "./behind-merge.ts";
 import type { BehindMergeFacts, BehindMergeIo, BehindMergeTarget, CommitCi } from "./behind-merge.ts";
 
 const P = BEHIND_MERGE_POLICY;
-/** The facts of a branch that the rule merges: 3 behind, no blocked file, a clean merge read on the current head. */
-const good: BehindMergeFacts = { behind: 3, mainFiles: ["src/a.ts", "README.md"], mainFilesCut: false, mergeable: true, testMergeCurrent: true };
+/** The facts of a branch that the rule merges: 3 behind on a base 2 hours old, no blocked file, a clean merge read on the current head. */
+const good: BehindMergeFacts = { behind: 3, baseAgeHours: 2, mainFiles: ["src/a.ts", "README.md"], mainFilesCut: false, mergeable: true, testMergeCurrent: true };
 
 describe("behindMerge", () => {
-  it("merges a branch 1 to 20 commits behind when each fact holds", () => {
+  it("merges a branch at any count of commits behind when its merge base is 24 hours old or newer and each fact holds", () => {
     expect(behindMerge(P, good)).toMatchObject({ merge: true, code: "behind-merge" });
-    expect(behindMerge(P, { ...good, behind: 20 })).toMatchObject({ merge: true });
-    expect(behindMerge(P, good)?.reason).toContain("3 commit(s) behind");
+    expect(behindMerge(P, good)?.reason).toContain("3 commit(s) behind on a merge base 2.0 hours old");
+    // A busy default branch: 500 commits in 5 hours. A limit of 20 commits gave a new build at each run of the train (RT30).
+    expect(behindMerge(P, { ...good, behind: 500, baseAgeHours: 5 })).toMatchObject({ merge: true });
+    expect(behindMerge(P, { ...good, baseAgeHours: 24 })).toMatchObject({ merge: true });
   });
 
-  it("does not merge a branch more than 20 commits behind, and reads no other fact for it", () => {
-    expect(behindMerge(P, { behind: 21 })).toMatchObject({ merge: false, code: "too-far" });
-    expect(behindMerge(P, { ...good, behind: 21 })?.reason).toContain("21 commits behind, more than 20");
+  it("does not merge a branch whose merge base is more than 24 hours old, or has no time, and reads no other fact for it", () => {
+    expect(behindMerge(P, { behind: 1, baseAgeHours: 24.5 })).toMatchObject({ merge: false, code: "too-old" });
+    expect(behindMerge(P, { ...good, baseAgeHours: 30 })?.reason).toContain("30.0 hours old, more than 24");
+    expect(behindMerge(P, { behind: 1, baseAgeHours: null })).toMatchObject({ merge: false, code: "base-age-no-read" });
   });
 
   it("gives no decision for a fact that is not read yet, so the reader reads the next fact", () => {
-    expect(behindMerge(P, { behind: 3 })).toBeNull();
-    expect(behindMerge(P, { behind: 3, mainFiles: [] })).toBeNull();
-    expect(behindMerge(P, { behind: 3, mainFiles: [], mergeable: true })).toBeNull();
+    expect(behindMerge(P, { behind: 3, baseAgeHours: 1 })).toBeNull();
+    expect(behindMerge(P, { behind: 3, baseAgeHours: 1, mainFiles: [] })).toBeNull();
+    expect(behindMerge(P, { behind: 3, baseAgeHours: 1, mainFiles: [], mergeable: true })).toBeNull();
   });
 
   it("stops at a list of files that it did not read, or that GitHub cut short", () => {
@@ -57,7 +60,8 @@ describe("behindMerge", () => {
   it("merges only when each fact holds (property over all facts)", () => {
     const fileArb = fc.oneof(fc.constantFrom("src/a.ts", "README.md", "package.json", "x/pnpm-lock.yaml", ".npmrc", ".github/workflows/ci.yml", "docs/b.md"), fc.string());
     const factsArb = fc.record({
-      behind: fc.integer({ min: 1, max: 40 }),
+      behind: fc.integer({ min: 1, max: 1000 }),
+      baseAgeHours: fc.option(fc.double({ min: 0, max: 48, noNaN: true }), { nil: null }),
       mainFiles: fc.option(fc.array(fileArb, { maxLength: 8 }), { nil: null }),
       mainFilesCut: fc.boolean(),
       mergeable: fc.option(fc.boolean(), { nil: null }),
@@ -67,7 +71,7 @@ describe("behindMerge", () => {
       fc.property(factsArb, (f) => {
         const v = behindMerge(P, f);
         expect(v).not.toBeNull();
-        const holds = f.behind <= P.maxBehind && f.mainFiles !== null && !f.mainFilesCut && blockedFiles(P, f.mainFiles).length === 0 && f.mergeable === true && f.testMergeCurrent === true;
+        const holds = f.baseAgeHours !== null && f.baseAgeHours <= P.maxBaseAgeHours && f.mainFiles !== null && !f.mainFilesCut && blockedFiles(P, f.mainFiles).length === 0 && f.mergeable === true && f.testMergeCurrent === true;
         expect(v?.merge).toBe(holds);
         expect(v?.code === "behind-merge").toBe(holds);
       }),
@@ -96,22 +100,37 @@ function io(routes: Record<string, { ok: boolean; data: unknown }[]>) {
   return { r, reads, sleeps };
 }
 
-describe("behindMergeNoRead", () => {
-  it("decides with no read for a branch too far behind, or a compare with no merge base or no head of main", () => {
-    expect(behindMergeNoRead(P, { behind: 21, mergeBase: "base1", mainHead: "main1" })).toMatchObject({ merge: false, code: "too-far" });
-    expect(behindMergeNoRead(P, { behind: 3, mergeBase: null, mainHead: "main1" })).toMatchObject({ merge: false, code: "main-files-no-read" });
-    expect(behindMergeNoRead(P, { behind: 3, mergeBase: "base1", mainHead: null })).toMatchObject({ merge: false, code: "main-files-no-read" });
+describe("baseAgeHours", () => {
+  const now = Date.parse("2026-12-03T05:00:00Z");
+  it("gives the hours from the commit time of the merge base to the read", () => {
+    expect(baseAgeHours("2026-12-03T03:00:00Z", now)).toBe(2);
+    expect(baseAgeHours("2026-12-02T04:30:00Z", now)).toBe(24.5);
   });
 
-  it("gives null when the rule must read GitHub", () => {
-    expect(behindMergeNoRead(P, { behind: 3, mergeBase: "base1", mainHead: "main1" })).toBeNull();
-    expect(behindMergeNoRead(P, { behind: 20, mergeBase: "base1", mainHead: "main1" })).toBeNull();
+  it("gives null for no time or a bad time, and 0 for a time after the read", () => {
+    expect(baseAgeHours(null, now)).toBeNull();
+    expect(baseAgeHours("not a date", now)).toBeNull();
+    expect(baseAgeHours("2026-12-03T05:10:00Z", now)).toBe(0);
+  });
+});
+
+describe("behindMergeNoRead", () => {
+  it("decides with no read for an old merge base, no time of the merge base, or a compare with no merge base or no head of main", () => {
+    expect(behindMergeNoRead(P, { behind: 3, baseAgeHours: 25, mergeBase: "base1", mainHead: "main1" })).toMatchObject({ merge: false, code: "too-old" });
+    expect(behindMergeNoRead(P, { behind: 3, baseAgeHours: null, mergeBase: "base1", mainHead: "main1" })).toMatchObject({ merge: false, code: "base-age-no-read" });
+    expect(behindMergeNoRead(P, { behind: 3, baseAgeHours: 1, mergeBase: null, mainHead: "main1" })).toMatchObject({ merge: false, code: "main-files-no-read" });
+    expect(behindMergeNoRead(P, { behind: 3, baseAgeHours: 1, mergeBase: "base1", mainHead: null })).toMatchObject({ merge: false, code: "main-files-no-read" });
+  });
+
+  it("gives null when the rule must read GitHub, at any count of commits behind", () => {
+    expect(behindMergeNoRead(P, { behind: 3, baseAgeHours: 1, mergeBase: "base1", mainHead: "main1" })).toBeNull();
+    expect(behindMergeNoRead(P, { behind: 300, baseAgeHours: 24, mergeBase: "base1", mainHead: "main1" })).toBeNull();
   });
 });
 
 describe("readBehindMerge", () => {
   const repoPath = "/repos/example-owner/busy-repo";
-  const t: BehindMergeTarget = { repoPath, number: 7, behind: 3, mergeBase: "base1", mainHead: "main1", filesMax: 300 };
+  const t: BehindMergeTarget = { repoPath, number: 7, behind: 3, baseAgeHours: 2, mergeBase: "base1", mainHead: "main1", filesMax: 300 };
   const cmp = `${repoPath}/compare/base1...main1`;
   const pr = `${repoPath}/pulls/7`;
   const testMerge = `${repoPath}/commits/tm1`;
@@ -146,10 +165,13 @@ describe("readBehindMerge", () => {
     expect(f.reads).not.toContain(testMerge);
   });
 
-  it("stops before any read for a branch that is too far behind", async () => {
-    const f = io(clean([true]));
-    expect(await readBehindMerge(P, f.r, { ...t, behind: 21 })).toMatchObject({ merge: false, code: "too-far" });
-    expect(f.reads).toEqual([]);
+  it("stops before any read for a branch whose merge base is too old or has no time", async () => {
+    const old = io(clean([true]));
+    expect(await readBehindMerge(P, old.r, { ...t, baseAgeHours: 30 })).toMatchObject({ merge: false, code: "too-old" });
+    expect(old.reads).toEqual([]);
+    const unread = io(clean([true]));
+    expect(await readBehindMerge(P, unread.r, { ...t, baseAgeHours: null })).toMatchObject({ merge: false, code: "base-age-no-read" });
+    expect(unread.reads).toEqual([]);
   });
 
   it("stops at the files: a blocked file, a cut list, a failed read, or no merge base", async () => {

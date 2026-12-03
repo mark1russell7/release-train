@@ -88,7 +88,7 @@ The site at <https://mark1russell7.github.io/release-train/> is a plan explorer.
 - Only the train merges its pull requests. It turns off the native auto-merge of GitHub, and it merges a green pull request in a later run.
 - Before a merge, the train compares the branch with the default branch. Under the strict rule, a branch that is behind gets a new build from the default branch, with a new install, and CI runs again. A merge of two lockfile changes can give a lockfile with no entry for a version, with no git conflict. The candidate rules build a branch again only when the default branch changed a file of its surface. Refer to "The candidate rules".
 - A green branch of the train or of the template sync can merge while it is behind, with no new build (`behind-merge.ts`). Each of these facts must hold:
-  - The branch is 20 commits behind or fewer.
+  - The commit of the merge base is 24 hours old or newer. The count of the commits behind is no limit. A busy default branch can take 100 commits in one hour.
   - The commits behind change no `package.json`, lockfile, `.npmrc` or `pnpm-workspace.yaml` in any folder, and no file in `.github/workflows/`. A list of files that GitHub cut counts as a change.
   - GitHub can merge the branch, and the first parent of its test merge commit is the current head of the default branch.
 - GitHub computes the mergeable state in the background, so a null state is no answer. The train reads it again, up to 5 times, 10 seconds apart. After 5 null reads, the branch gets a new build, and the detail gives the code `mergeable-unknown`.
