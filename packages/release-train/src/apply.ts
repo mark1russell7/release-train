@@ -530,10 +530,10 @@ interface DecisionRecord {
 }
 
 /**
- * This function tells if a sync branch keeps its build when the plan of the template changed (RT32). A branch that
- * merged, a green branch that waits for a short hold, and a branch whose CI runs get no push of the newer plan. A
- * failed CI, no CI, no read, and a green branch with a hold of the release check or of a merge gate get the push, so the
- * newer template commits can correct them.
+ * This function tells if a sync branch keeps its build when the plan of the template changed (RT32). Three branches
+ * get no push of the newer plan: a merged branch, a green branch with a short hold, and a branch whose CI runs. The
+ * other branches get the push, so the newer template commits can correct them. They are a red CI, no CI, no read, and
+ * a green branch with a hold of the release check or of a merge gate.
  */
 export function syncKeepsBuild(s: { readonly state: RepoState; readonly ci: CiState; readonly held?: HeldCause }): boolean {
   if (s.state === "merged") return true;
