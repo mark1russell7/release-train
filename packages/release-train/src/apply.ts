@@ -559,7 +559,7 @@ export interface ApplyOptions {
   label?: (repo: string, isPrivate: boolean) => string;
   concurrency?: number;
   now?: Date;
-  /** Start the release workflow of a repository whose release starts only by hand, and merge its green version pull request. */
+  /** Start the release workflows that start only by hand, and merge each green version pull request. */
   releaseDispatch?: boolean;
   /** The repositories whose breaking adoptions carry a cascade release, or "all". The adoptions of other repositories with a release wait. Default: "all". */
   cascade?: readonly string[] | "all";
@@ -2802,6 +2802,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
 
   // 5. The releases. A public package whose version on main is newer than npm is in flight: its release workflow publishes it.
   // A repository whose release workflow starts only by hand (for example with changesets) needs a dispatch after green CI on main.
+  // A version pull request of changesets needs a merge in each release mode.
   // Only a version that a release workflow publishes soon is in flight: a workflow that starts on a push, a workflow that runs,
   // or a workflow that this run started. A version of a workflow that waits for a start by hand is not in flight.
   const inFlight = sofar.inFlight;
@@ -2818,17 +2819,30 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const wf = await gh.request<{ content?: string }>("GET", `${at(repo)}/contents/.github/workflows/release.yml`);
       const text = wf.data?.content ? Buffer.from(wf.data.content, "base64").toString("utf8") : "";
       if (!text) continue;
-      if (!dispatchOnly(text)) {
-        // A last release run that failed does not publish again by itself, so its versions are not in flight.
+      const onPush = !dispatchOnly(text);
+      // A last release run that failed does not publish again by itself, so its versions are not in flight.
+      const flyOnPush = async (): Promise<void> => {
         if (await lastReleaseFlies(repo)) fly(repo);
+      };
+      if (!o.releaseDispatch) {
+        if (onPush) await flyOnPush();
         continue;
       }
-      if (!o.releaseDispatch) continue;
+      // A release that starts on a push opens a version pull request for its changesets. It publishes only after that pull
+      // request merges. On 12-03, the version pull requests of docker-sqlite and highways were green for 10 to 20 hours with no merge.
+      if (onPush && changesets === 0) {
+        await flyOnPush();
+        continue;
+      }
       const metaRes = await gh.request<RepoMeta>("GET", `${at(repo)}`);
       const meta = metaRes.data;
       if (!meta) throw new Error(`The repository is not readable (HTTP ${metaRes.status}).`);
-      // A version pull request of changesets merges on green. Its merge makes the version on main newer than npm.
+      // A version pull request of changesets merges on green, in each release mode. Its merge makes the version on main newer than npm.
       const vpr = (await gh.request<Pull[]>("GET", `${at(repo)}/pulls?state=open&head=${accountOf(repo)}:${encodeURIComponent(VERSION_BRANCH)}&per_page=5`)).data?.[0];
+      if (onPush && !vpr) {
+        await flyOnPush();
+        continue;
+      }
       if (vpr) {
         if (o.dryRun) {
           result({ ...base0, state: "planned", pr: { number: vpr.number, url: vpr.html_url }, ci: null, detail: "The run merges the version pull request when CI is green." });
