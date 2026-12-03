@@ -32,7 +32,7 @@ jobs:
       security-events: write
       actions: read
     steps:
-      - uses: mark1russell7/template/.github/actions/security-scan@ac9d3d3dbda4bb4832c63829a564b2ccc5feafab # main
+      - uses: mark1russell7/template/.github/actions/security-scan@70eeda93984c781d36e52e10d9a26dd1213babf0 # main
 
   # The one check of this file that the ruleset of main names, next to CI OK (CI.md of
   # mark1russell7/template, "The check of the ruleset"). The scans stay out of ci.yml, because
