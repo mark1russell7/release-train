@@ -239,6 +239,53 @@ describe("pins", () => {
   });
 });
 
+describe("retired", () => {
+  const caller = `on: pull_request\njobs:\n  review:\n    uses: ${T}/.github/workflows/reusable-ai-review.yml@${OLD} # main\n`;
+
+  it("deletes each retired file of the template, before a later rule moves its pins", async () => {
+    const r = await syncRepo(mem({ ".github/workflows/ai-review.yml": caller, "AI-REVIEW.md": "# The AI review\n", "README.md": "# demo\n" }), facts());
+    expect(outcome(r, "retired")?.state).toBe("applied");
+    expect(outcome(r, "retired")?.changes).toEqual([
+      "`.github/workflows/ai-review.yml` is deleted: the template retired it on 2026-12-03.",
+      "`AI-REVIEW.md` is deleted: the template retired it on 2026-12-03.",
+    ]);
+    expect(r.removes).toEqual([".github/workflows/ai-review.yml", "AI-REVIEW.md"]);
+    expect(outcome(r, "pins")).toBeUndefined();
+  });
+
+  it("waits for the Workflows permission when a retired file is a workflow", async () => {
+    const r = await syncRepo(mem({ ".github/workflows/codex-review.yml": caller, "CODEX-REVIEW.md": "# The second review\n" }), facts(), undefined, false);
+    expect(outcome(r, "retired")).toMatchObject({ state: "held" });
+    expect(outcome(r, "retired")?.waits).toContain(WORKFLOWS_WAIT);
+    expect(r.removes).toEqual([]);
+  });
+
+  it("deletes a retired doc without the Workflows permission", async () => {
+    const r = await syncRepo(mem({ "AI-REVIEW.md": "# The AI review\n" }), facts(), undefined, false);
+    expect(outcome(r, "retired")?.state).toBe("applied");
+    expect(r.removes).toEqual(["AI-REVIEW.md"]);
+  });
+
+  it("keeps a retired file that a workflow line names, asks for a hand, and deletes the others", async () => {
+    const ci = "on: push\njobs:\n  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cat AI-REVIEW.md\n";
+    const r = await syncRepo(mem({ ".github/workflows/ci.yml": ci, "AI-REVIEW.md": "x\n", "CODEX-REVIEW.md": "x\n" }), facts());
+    expect(outcome(r, "retired")?.state).toBe("applied");
+    expect(outcome(r, "retired")?.needs).toEqual(["`AI-REVIEW.md` stays, because `.github/workflows/ci.yml` refers to it."]);
+    expect(r.removes).toEqual(["CODEX-REVIEW.md"]);
+  });
+
+  it("does not count a retired file that names another retired file", async () => {
+    const r = await syncRepo(mem({ ".github/workflows/ai-review.yml": `${caller}      # AI-REVIEW.md\n    with:\n      doc: AI-REVIEW.md\n`, "AI-REVIEW.md": "x\n" }), facts());
+    expect(outcome(r, "retired")?.needs).toEqual([]);
+    expect(r.removes).toEqual([".github/workflows/ai-review.yml", "AI-REVIEW.md"]);
+  });
+
+  it("changes nothing in a repository with no retired file, nor in the template", async () => {
+    expect(outcome(await syncRepo(mem({ "README.md": "# demo\n", "docs/AI-REVIEW.md": "x\n" }), facts()), "retired")).toBeUndefined();
+    expect(outcome(await syncRepo(mem({ "AI-REVIEW.md": "x\n" }), facts({ repo: "template" })), "retired")).toBeUndefined();
+  });
+});
+
 describe("release-scripts", () => {
   it("deletes scripts/release/ after the pins move to a template commit with the change", async () => {
     const r = await syncRepo(mem({ ".github/workflows/release.yml": release(OLD), ...scripts }), facts());

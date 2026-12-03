@@ -4,7 +4,7 @@ import type { FetchFn } from "./collect.ts";
 import type { GitHub } from "./github.ts";
 import { matchWorkspaces, parsePnpmWorkspace } from "./parse.ts";
 import { escapeRegExp as escapeRe } from "@mark1russell7/text";
-import { addSummaryJob, hasSummaryJob, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
+import { addSummaryJob, hasSummaryJob, RETIRED_FILES, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
 import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
 import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
@@ -487,6 +487,39 @@ const pinsRule: SyncRule = {
   },
 };
 
+/**
+ * Rule 0: a repository keeps no retired file of the template (`RETIRED_FILES` of conventions). The template gives these
+ * files to no new repository, and the rule `retired-files` of conventions breaks on each one. The conventions check has
+ * no fix for it, so this rule deletes the files. A retired file that a workflow line or a script of `package.json` names
+ * stays, and the rule asks for a hand. The rule comes first, so that no later rule changes a file that it deletes.
+ */
+const retiredRule: SyncRule = {
+  id: "retired",
+  why: "The template gives a retired file to no repository, and the rule `retired-files` of conventions breaks on each one that a repository keeps.",
+  except: [TEMPLATE_REPO],
+  async check(files) {
+    const present = new Set(files.paths);
+    const found = RETIRED_FILES.filter((file) => present.has(file.path));
+    if (found.length === 0) return null;
+    const gone = new Set(found.map((file) => file.path));
+    // A retired file can name another retired file, so the references come from the files that stay.
+    const rest: RepoFiles = { paths: files.paths.filter((p) => !gone.has(p)), read: (p) => files.read(p) };
+    const changes: string[] = [];
+    const needs: string[] = [];
+    const remove: string[] = [];
+    for (const file of found) {
+      const refs = await references(rest, [file.path]);
+      if (refs.length > 0) {
+        for (const r of refs) needs.push(`\`${file.path}\` stays, because ${r} refers to it.`);
+        continue;
+      }
+      remove.push(file.path);
+      changes.push(`\`${file.path}\` is deleted: the template retired it on ${file.since}.`);
+    }
+    return { changes, ...(remove.length > 0 ? { edit: { remove } } : {}), ...(needs.length > 0 ? { needs } : {}) };
+  },
+};
+
 /** Rule 2: a repository whose release build starts the scripts of its template commit does not need `scripts/release/`. */
 const releaseScriptsRule: SyncRule = {
   id: "release-scripts",
@@ -763,7 +796,7 @@ const summaryJobRule: SyncRule = {
 };
 
 /** The sync rules, in the sequence of their application. A later rule reads the files after the changes of the earlier rules. */
-export const SYNC_RULES: readonly SyncRule[] = [pinsRule, releaseScriptsRule, templateCliRule, coverageRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
+export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, releaseScriptsRule, templateCliRule, coverageRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
 
 /** This function gives the file of a `uses:` value for the job count. The file is a local workflow or a shared workflow of the template. */
 function usesReader(files: RepoFiles, f: RunFacts): (uses: string) => Promise<string | null> {
