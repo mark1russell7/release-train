@@ -50,6 +50,13 @@ const RESULT_LINE = new RegExp(`^[\\w./() -]{1,100}: ${RESULT}(?:, [\\w./() -]{1
 /** A log line of a summary job gives two or more results, for example `checks: failure, pack: failure, site: success`. */
 const RESULT_LIST = new RegExp(`^[\\w./() -]{1,100}: ${RESULT}(?:, [\\w./() -]{1,100}: ${RESULT})+$`);
 
+/**
+ * The summary job `CI OK` of the template gives a skipped job in this form (`ci.yml` of the template). GitHub skips a job
+ * when a job that it needs fails. Thus the line is a result of another job, as `ci: failure` is. Without this form, the
+ * version fix skipped a lock file refresh whose only fault was the release check (metrograph-labs/capacity#68).
+ */
+const SKIPPED_LINE = /^[\w./() -]{1,100} was skipped, and ALLOW_SKIP does not name it$/;
+
 /** The form of a package name on npm. */
 const NPM_NAME = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
@@ -163,7 +170,7 @@ export function readCheck(c: FailedCheck): CheckReading {
     const t = message.trim();
     if (GENERIC_EXIT.test(t)) continue;
     if (known(t)) add(t);
-    else if (RESULT_LINE.test(t)) reading.aggregate = true;
+    else if (RESULT_LINE.test(t) || SKIPPED_LINE.test(t)) reading.aggregate = true;
     else reading.other.push(t);
   }
   if (c.log) {
