@@ -9,6 +9,7 @@ import type { RepoUpdate } from "./apply.ts";
 import type { FetchFn } from "./collect.ts";
 import { gitHub } from "./github.ts";
 import {
+  CRASH_REASONS,
   FIX_TEXT,
   FIX_TRAILER,
   decideFix,
@@ -109,13 +110,13 @@ describe("parseMissingChangesets", () => {
 
 describe("readCheck", () => {
   it("reads a summary job as an aggregate, and the last line of a job as no reason", () => {
-    expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
+    expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "changesets: failure", "ci: failure"] }).aggregate).toBe(true);
-    expect(readCheck({ name: "ci", annotations: [GENERIC], log: SYSTEMS_CI_LOG })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
+    expect(readCheck({ name: "ci", annotations: [GENERIC], log: SYSTEMS_CI_LOG })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
   });
 
   it("reads a job that the summary job names as skipped as an aggregate, with no other error", () => {
-    expect(readCheck({ name: "CI / CI OK", annotations: [GENERIC, "site was skipped, and ALLOW_SKIP does not name it"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
+    expect(readCheck({ name: "CI / CI OK", annotations: [GENERIC, "site was skipped, and ALLOW_SKIP does not name it"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure", "site was skipped, and ALLOW_SKIP does not name it"] }).other).toEqual([]);
     // Only the exact form of the summary job counts. Another text about a skip is another error.
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "site was skipped"] }).other).toEqual(["site was skipped"]);
@@ -128,7 +129,7 @@ describe("readCheck", () => {
     expect(forms.length).toBeGreaterThanOrEqual(2);
     for (const form of forms) {
       const line = form.replaceAll("$job", "site").replaceAll("$result", "failure");
-      expect(readCheck({ name: "CI OK", annotations: [GENERIC, line] }), form).toEqual({ unshipped: [], missing: [], aggregate: true, other: [] });
+      expect(readCheck({ name: "CI OK", annotations: [GENERIC, line] }), form).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
     }
   });
 
@@ -214,6 +215,35 @@ describe("decideFix", () => {
     const silent = failed({ name: "ci / release-check", annotations: [GENERIC, LAG_HUD] }, { name: "ci / build", annotations: [GENERIC] });
     expect(decideFix("renovate", silent, [])).toEqual({ act: false, reason: "a check failed with no known message", detail: "ci / build" });
     expect(decideFix("renovate", failed({ name: "CI OK", annotations: [GENERIC, "ci: failure"] }), [])).toEqual({ act: false, reason: "no failed check names a package" });
+  });
+
+  it("names a crash of a job as its own class, before another error and before a known message", () => {
+    // The lines of a real heap abort (AsyncBrowserContext#89, 12-03), with the time stamps of a job log.
+    const heapLog = [
+      "2026-12-03T16:48:09.5901503Z [2510:0x3d6cd000]    84273 ms: Mark-Compact 4068.2 (4113.9) -> 4042.7 (4114.6) MB, allocation failure; scavenge might not succeed",
+      "2026-12-03T16:48:09.5902724Z FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory",
+      "2026-12-03T16:48:38.7445720Z Aborted (core dumped)",
+      "2026-12-03T16:48:38.7615029Z  ELIFECYCLE  Command failed with exit code 134.",
+      "2026-12-03T16:48:38.7804380Z ##[error]Process completed with exit code 134.",
+    ].join("\n");
+    const exit = (code: number): string => `Process completed with exit code ${code}.`;
+    expect(readCheck({ name: "Build", annotations: [exit(134)], log: heapLog }).crash).toBe("heap");
+    expect(readCheck({ name: "Build", annotations: [exit(134)] }).crash).toBe("abort");
+    expect(readCheck({ name: "Build", annotations: [exit(137)] }).crash).toBe("kill");
+    expect(readCheck({ name: "Build", annotations: [exit(139)] }).crash).toBe("segfault");
+    expect(readCheck({ name: "Build", annotations: [exit(1)] }).crash).toBeNull();
+    // The heap line alone tells the kind, also when the annotations have no exit code.
+    expect(readCheck({ name: "Build", annotations: [], log: heapLog }).crash).toBe("heap");
+    // A heap line in the log explains the exit code 134 of the annotations, in either order of the reads.
+    expect(readCheck({ name: "Build", annotations: [exit(134), exit(1)], log: `${exit(1)}\n${heapLog}` }).crash).toBe("heap");
+
+    const heap = failed({ name: "ci / release-check", annotations: [GENERIC, LAG_HUD] }, { name: "Build", annotations: [exit(134)], log: heapLog });
+    expect(decideFix("renovate", heap, [])).toEqual({ act: false, reason: CRASH_REASONS.heap, detail: "Build" });
+    const killed = failed({ name: "ci / test", annotations: [exit(137), "expected 2 to be 3"] });
+    expect(decideFix("renovate", killed, [])).toEqual({ act: false, reason: CRASH_REASONS.kill, detail: "ci / test" });
+    // Each kind has its own reason, and no reason names a repository or a package.
+    expect(new Set(Object.values(CRASH_REASONS)).size).toBe(4);
+    for (const reason of Object.values(CRASH_REASONS)) expect(reason).toMatch(/^a check crashed: /);
   });
 
   it("never raises a version two times: a mark of the package on the head stops the fix", () => {
