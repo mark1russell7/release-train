@@ -1,5 +1,5 @@
 # The release lag. This workflow compares the source on the default branch of each public package with its latest version on
-# npm, and it reads the red pull requests of the train. It changes no repository. The run fails when a row is over its limit
+# npm, and it reads the red pull requests of the train and the pins of the template. It changes no repository. The run fails when a row is over its limit
 # with no valid hold in lag-holds.json, or when that file has a fault.
 # It uses only the default token, so it sees only public repositories. --public-only also removes each private one.
 name: Lag

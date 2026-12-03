@@ -727,7 +727,8 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
  * Its output gives each private repository and package only as a hash. `--dry-run` wins over `--write`.
  */
 /**
- * The lag command: it reports each change with no release, and each red pull request of the train. It makes no write.
+ * The lag command: it reports each change with no release and each red pull request of the train. It also reports each
+ * pin of the template that misses a change. It makes no write.
  * With `--gate`, a row over its limit with no hold, or a fault of the holds, gives the exit code 1.
  */
 async function runLag(o: CliOptions): Promise<number> {
@@ -806,6 +807,7 @@ async function readLag(o: CliOptions): Promise<LagReport> {
     packages: graph.packages,
     branches: new Map(data.repos.map((r) => [r.name, r.defaultBranch])),
     publicOnly: o.publicOnly,
+    repos: data.repos.map((r) => ({ name: r.name, private: r.private })),
     log,
   });
   return noRead.length > 0 ? { ...report, noRead } : report;
