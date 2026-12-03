@@ -184,8 +184,8 @@ describe("the gate with holds", () => {
 });
 
 describe("the flip test", () => {
-  it("has three cases that fail and one that passes", () => {
-    expect(FLIP_CASES.map((item) => item.code)).toEqual([1, 1, 1, 0]);
+  it("has four cases that fail and one that passes", () => {
+    expect(FLIP_CASES.map((item) => item.code)).toEqual([1, 1, 1, 1, 0]);
   });
 
   it("passes on the real gate", () => {

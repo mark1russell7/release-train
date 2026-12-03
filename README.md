@@ -396,6 +396,7 @@ The command makes no write. It reports these items:
 | A pending changeset | 2 days | A kept version, and a changeset on the default branch raises it. The release waits for the release workflow of the repository. |
 | A missing release | 2 days | The default branch has a new version, and npm does not have it. |
 | A red train pull request | 1 day | An open pull request of the train has a failed check. |
+| A pin of the template that misses a change | 2 days | A workflow file pins a template commit, and a later commit of the template changes a file that the pin reads. |
 
 The `files` list of the package tells which changes count. The source of a package that lists a build folder also counts. A list with a wildcard, or no list, gives a read of the file names only. A commit of the type `docs` or `style` does not start the clock. The run reads the commits of the folder of the package, so a busy repository does not hide the first change.
 
@@ -407,6 +408,8 @@ The `files` list of the package tells which changes count. The source of a packa
 - A changeset raises a package when its front matter names the package, or names a package of the same `fixed` group of `.changeset/config.json`. The row then names the changeset files. A `linked` group does not count, because it raises only the packages that a changeset names. A failed read of the changesets keeps the reason "a kept version". The reason does not change the gate.
 - A row under its limit is in the report too, so a kept version shows on its first day.
 - `--gate` gives the exit code 1 when a row is over its limit with no hold. The workflow `lag.yml` uses this option once each day, so a lag makes the workflow red.
+- A pin reads its surface, as the template sync does: the shared workflow, its `sparse-checkout` paths, or the folder of an action. A change of the docs of the template gives no row. The age starts at the first commit after the pin that changes the surface. The command reads at most 60 commits after each pin.
+- The command reads the workflow files of each repository with one GraphQL read. A failed read goes to the list "Not read". The command reads no pin of the template itself.
 - `--public-only`, `--json` and `--out <file>` work as in the other commands. Without `--public-only`, the output has private names. So a run without it stays on a local computer.
 
 ### Holds

@@ -4,6 +4,8 @@ import type { FetchFn } from "./collect.ts";
 import { BLOCKED_LABEL, TRAIN_BRANCH, latestRuns } from "./apply.ts";
 import type { GitHub } from "./github.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
+import { PIN_LIMIT_MS, pinRows } from "./pin-lag.ts";
+import type { PinRow, PinUnread } from "./pin-lag.ts";
 import { SYNC_BRANCH } from "./sync.ts";
 import { provenanceCommit } from "./tags.ts";
 import type { PackageNode } from "./types.ts";
@@ -97,6 +99,10 @@ export interface LagReport {
   repoHolds?: LagHold[];
   /** The accounts that the run did not read, because they have no token. Their packages are not in the rows. */
   noRead?: string[];
+  /** The pins of the template that miss a change of their surface. Absent: the run read no pin. */
+  pins?: PinRow[];
+  /** The repositories and pins that the run could not read. */
+  pinsUnread?: PinUnread[];
 }
 
 /** The input of `lagReport`. */
@@ -114,6 +120,8 @@ export interface LagInput {
   branches: ReadonlyMap<string, string>;
   /** When this option is true, the run reads no private pull request. */
   publicOnly?: boolean;
+  /** The repositories whose pins of the template the run reads. Absent: the run reads no pin. */
+  repos?: readonly { name: string; private: boolean }[];
   fetch?: FetchFn;
   registryBase?: string;
   now?: Date;
@@ -499,6 +507,10 @@ export async function lagReport(i: LagInput): Promise<LagReport> {
     }
   });
   const red = await redRows(i, now, log);
+  const pinned =
+    i.repos === undefined
+      ? null
+      : await pinRows({ owner: i.owner, gh: i.gh, ...(i.accountOf ? { accountOf: i.accountOf } : {}), repos: i.repos, branches: i.branches, now, concurrency: i.concurrency ?? 6 });
   return {
     owner: i.owner,
     generatedAt: new Date(now).toISOString(),
@@ -506,6 +518,7 @@ export async function lagReport(i: LagInput): Promise<LagReport> {
     rows: rows.filter((r): r is LagRow => r !== null).sort((a, b) => b.ageDays - a.ageDays || a.package.localeCompare(b.package)),
     red: red.sort((a, b) => b.ageDays - a.ageDays),
     unread: unread.sort((a, b) => a.package.localeCompare(b.package)),
+    ...(pinned === null ? {} : { pins: pinned.rows, pinsUnread: pinned.unread }),
   };
 }
 
@@ -593,14 +606,19 @@ export function applyHolds(report: LagReport, reading: HoldReading): LagReport {
   return { ...report, rows, holdFaults: reading.faults, idleHolds, repoHolds: reading.holds.filter((item) => item.repo !== undefined) };
 }
 
-/** This function tells if the gate fails: a row over its limit with no hold, or a fault of the hold list. */
+/** This function tells if the gate fails: a row with no hold or a pin over its limit, or a fault of the hold list. */
 export function lagOver(report: LagReport): boolean {
-  return report.rows.some((r) => r.over && r.held === undefined) || report.red.some((r) => r.over) || (report.holdFaults ?? []).length > 0;
+  return (
+    report.rows.some((r) => r.over && r.held === undefined) ||
+    report.red.some((r) => r.over) ||
+    (report.pins ?? []).some((r) => r.over) ||
+    (report.holdFaults ?? []).length > 0
+  );
 }
 
 /** This function gives the sentence of the gate. A run with held rows does not read as a pass. */
 function gateLine(r: LagReport): string {
-  const open = r.rows.filter((x) => x.over && x.held === undefined).length + r.red.filter((x) => x.over).length;
+  const open = r.rows.filter((x) => x.over && x.held === undefined).length + r.red.filter((x) => x.over).length + (r.pins ?? []).filter((x) => x.over).length;
   const faults = (r.holdFaults ?? []).length;
   if (open > 0 || faults > 0) return `The gate fails: ${open} row${open === 1 ? "" : "s"} over its limit with no hold, ${faults} fault${faults === 1 ? "" : "s"} of the holds.`;
   const held = r.rows.filter((x) => x.held !== undefined).length;
@@ -632,6 +650,9 @@ export function lagSummary(r: LagReport): string {
     gateLine(r),
     "",
     `${r.packages} published packages: ${over.length} over the limit of ${days(LAG_LIMIT_MS)} days, ${held.length} held over it, ${watch.length} under it, ${r.unread.length} not read. ${r.red.filter((x) => x.over).length} of ${r.red.length} red train pull requests are over ${days(RED_LIMIT_MS)} day.`,
+    ...(r.pins === undefined
+      ? []
+      : ["", `${r.pins.filter((x) => x.over).length} of ${r.pins.length} pins of the template that miss a change are over ${days(PIN_LIMIT_MS)} days.`]),
   ];
   const table = (title: string, rows: readonly LagRow[]): void => {
     if (rows.length === 0) return;
@@ -659,9 +680,18 @@ export function lagSummary(r: LagReport): string {
     lines.push("", "## Red pull requests of the train", "", "| Pull request | Days | Failed checks |", "| --- | --- | --- |");
     for (const x of r.red) lines.push(`| [${x.repo} #${x.number}](${x.url}) | ${x.ageDays} | ${x.checks.join(", ")} |`);
   }
-  if (r.unread.length > 0) {
+  if ((r.pins ?? []).length > 0) {
+    lines.push("", "## Pins of the template that miss a change", "", "| Repository | File | Pin | Behind | Days | First change |", "| --- | --- | --- | --- | --- | --- |");
+    for (const x of r.pins ?? []) {
+      const age = `${x.partial ? "over " : ""}${x.ageDays}${x.over ? " (over)" : ""}`;
+      lines.push(`| ${x.repo} | ${x.file} | ${x.sha.slice(0, 7)} | ${x.behind} | ${age} | ${x.firstChange.sha.slice(0, 7)} ${x.firstChange.title.replaceAll("|", "\\|")} |`);
+    }
+  }
+  const pinsUnread = r.pinsUnread ?? [];
+  if (r.unread.length > 0 || pinsUnread.length > 0) {
     lines.push("", "## Not read", "");
     for (const x of r.unread) lines.push(`- ${x.package}: ${x.detail}`);
+    for (const x of pinsUnread) lines.push(`- ${x.repo} (pins): ${x.detail}`);
   }
   return lines.join("\n");
 }

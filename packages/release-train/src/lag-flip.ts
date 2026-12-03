@@ -1,5 +1,5 @@
 // The flip test of the lag gate. This script starts the command `lag` on a saved report, with no network, and each case
-// gives a hold list. The gate has to fail on the first three cases and pass on the last, in the same job. So a gate that
+// gives a hold list. The gate has to fail on each case with the code 1 and pass on the last, in the same job. So a gate that
 // cannot fail makes this script fail.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LagHold } from "./holds.ts";
 import type { LagReport, LagRow } from "./lag.ts";
+import type { PinRow } from "./pin-lag.ts";
 
 const NOW = "2026-11-05T12:00:00.000Z";
 const BIN = fileURLToPath(new URL("./bin.ts", import.meta.url));
@@ -29,6 +30,19 @@ const row = (name: string): LagRow => ({
 
 const report = (names: readonly string[]): LagReport => ({ owner: "o", generatedAt: NOW, packages: names.length, rows: names.map(row), red: [], unread: [] });
 
+const pin: PinRow = {
+  repo: "r",
+  private: false,
+  file: ".github/workflows/ci.yml",
+  sha: "c".repeat(40),
+  paths: [".github/workflows/reusable-ci.yml"],
+  behind: 9,
+  firstChange: { sha: "d".repeat(40), title: "A change of the template", at: "2026-11-01T00:00:00.000Z" },
+  partial: false,
+  ageDays: 4.5,
+  over: true,
+};
+
 const hold = (name: string, until: string): LagHold => ({ package: name, reason: "The owner holds the release.", ruling: "https://example.test/ruling", until });
 
 /** One case of the flip: a report, a hold list, the exit code of the gate, and a text that the output has. */
@@ -45,6 +59,7 @@ export const FLIP_CASES: readonly FlipCase[] = [
   { name: "a new package over the limit fails while another package is held", report: report(["held", "new"]), holds: [hold("held", "2026-11-07")], code: 1, says: "The gate fails" },
   { name: "a date in the past fails", report: report(["held"]), holds: [hold("held", "2026-11-04")], code: 1, says: "is in the past" },
   { name: "a hold of an update in one repository does not hold the release of the package", report: report(["held"]), holds: [{ ...hold("held", "2026-11-07"), repo: "other" }], code: 1, says: "The gate fails" },
+  { name: "a pin of the template over the limit fails while each release row is held", report: { ...report(["held"]), pins: [pin] }, holds: [hold("held", "2026-11-07")], code: 1, says: "The gate fails: 1 row" },
   { name: "a held row alone passes, and it reads as held", report: report(["held"]), holds: [hold("held", "2026-11-07")], code: 0, says: "The gate holds 1 row" },
 ];
 
