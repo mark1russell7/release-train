@@ -514,6 +514,37 @@ describe("apply", () => {
     expect(r2.results[0]).toMatchObject({ state: "merged", ci: "green" });
   });
 
+  it("waits for a branch that is behind while its CI runs, and builds it again when its CI is red or stuck (RT31)", async () => {
+    const now = new Date("2026-12-03T05:00:00Z");
+    const rebuildOf = async (checks: unknown[], workflowRuns: unknown[], behind = 2): Promise<boolean[]> => {
+      const s = server({
+        [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: checks }],
+        [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
+        [`GET ${base}/secret-repo/actions/runs`]: () => [200, { workflow_runs: workflowRuns }],
+        [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: behind, merge_base_commit: { sha: "base1" }, base_commit: { sha: "main1" } }],
+        [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
+        [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
+        [`PATCH ${base}/secret-repo/pulls/7`]: (b) => [200, { ...pull(7, "secret-repo"), ...b }],
+        [`GET ${base}/secret-repo`]: meta,
+        [`POST ${base}/secret-repo/labels`]: () => [201, {}],
+      });
+      const seen: boolean[] = [];
+      const up: Updater = { async update(_u, ctx) { seen.push(ctx.rebuild); return { status: "same", sha: "sha7", changes: [], unresolved: [], young: [], tool: "pnpm 12.0.0", error: null }; } };
+      await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: false, only: ["secret-repo"], candidatePolicy: SHADOW, now });
+      expect(s.calls.some((c) => c.method === "PUT")).toBe(false);
+      return seen;
+    };
+    const running = [{ status: "in_progress", conclusion: null, check_suite: { id: 1 } }];
+    // The labs started 1 hour ago: the branch waits for its CI, with no rebuild.
+    expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-03T04:00:00Z" }])).toEqual([false]);
+    // The run started 7 hours ago, more than stuckCiHours (6): the CI is stuck, so the branch gets the rebuild.
+    expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-02T22:00:00Z" }])).toEqual([true]);
+    // A red CI gets the rebuild.
+    expect(await rebuildOf([{ status: "completed", conclusion: "failure", check_suite: { id: 1 } }], [])).toEqual([true]);
+    // Too far behind (the limit of behind-merge.ts): the rebuild comes also while the CI runs.
+    expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-03T04:00:00Z" }], 21)).toEqual([true]);
+  });
+
   it("does not merge a green branch that fell behind main during the run, and does not merge when GitHub does not compare", async () => {
     const run = async (compare: Handler) => {
       const s = server({

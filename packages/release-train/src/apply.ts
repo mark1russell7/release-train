@@ -1,7 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import semver from "semver";
 import { accountFn, accountOfRepos, type AccountOf } from "./accounts.ts";
-import { candidateReader } from "./candidate-facts.ts";
+import { candidateReader, stuckCi } from "./candidate-facts.ts";
 import type { CandidateTarget } from "./candidate-facts.ts";
 import { CANDIDATE_POLICY, bodyAttempt, bodyFiles, bodyItems, candidateItems, decide, decideWith, markLines, modeFor, nextAttempt, syncItems } from "./candidate-policy.ts";
 import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateKind, CandidateMode, CandidatePolicy, CandidateRule, DecideResult } from "./candidate-policy.ts";
@@ -1484,13 +1484,20 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     return (res.data.workflow_runs ?? []).filter((r) => r.status !== "completed").length;
   };
 
-  /** The CI state of a commit, and its release check, from one read of its check runs. */
-  const checksOf = async (repo: string, sha: string): Promise<{ ci: CiState; release: ReleaseCheck }> => {
+  /**
+   * The CI state of a commit, and its release check, from one read of its check runs. `stuck` is true when only runs that
+   * are older than `stuckCiHours` of the candidate policy keep the state at `running` (`stuckCi`, as in R1).
+   */
+  const checksOf = async (repo: string, sha: string): Promise<{ ci: CiState; release: ReleaseCheck; stuck: boolean }> => {
     const runs = await gh.request<{ check_runs: CheckRun[] }>("GET", `${at(repo)}/commits/${sha}/check-runs?per_page=100`);
     const status = await gh.request<{ state: string; total_count: number }>("GET", `${at(repo)}/commits/${sha}/status`);
     const workflows = await gh.request<{ workflow_runs: WorkflowRun[] }>("GET", `${at(repo)}/actions/runs?head_sha=${sha}&per_page=100`);
     const latest = latestRuns(runs.data?.check_runs ?? [], workflows.data?.workflow_runs ?? []);
-    return { ci: ciState(latest, status.data, !runs.ok || !status.ok), release: releaseCheckOf(latest) };
+    const unread = !runs.ok || !status.ok;
+    const ci = ciState(latest, status.data, unread);
+    const hours = (o.candidatePolicy ?? CANDIDATE_POLICY).stuckCiHours;
+    const stuck = ci === "running" && stuckCi(runs.data?.check_runs ?? [], status.data, workflows.data?.workflow_runs ?? [], (o.now ?? new Date()).getTime(), hours, unread).stuck;
+    return { ci, release: releaseCheckOf(latest), stuck };
   };
   const ciOf = async (repo: string, sha: string): Promise<CiState> => (await checksOf(repo, sha)).ci;
 
@@ -1751,7 +1758,12 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       why(early);
       return true;
     }
-    if ((await ciOf(repo, existing.head.sha)) !== "green") return true;
+    // A branch whose CI runs waits for its end, as R1 of the candidate rules: a rebuild throws the running CI away. On a
+    // repository with long CI (labs) and a default branch that moves, each run of the train threw away the CI again (RT31).
+    // A red or stuck CI gets the rebuild. The limit of behind-merge.ts (above) still rebuilds a branch that is too far behind.
+    const ci = await checksOf(repo, existing.head.sha);
+    if (ci.ci === "running" && !ci.stuck) return false;
+    if (ci.ci !== "green") return true;
     const v = await behindVerdict(repo, existing, branch, cmp);
     if (v?.merge) return false;
     if (v) why(v);
