@@ -497,7 +497,7 @@ The workflow also keeps the answers of the GitHub API from one run to the next i
 
 The rules do not change the repository `template`. Each repository gets one branch `release-train/template` and one pull request with the label `release-train`, apart from the update pull request. The body tells each change and its reason, the changes that wait, and the problems that need a hand. The fingerprint in the body stops a push when the changes are the same. It covers the text of each change, the content of each written file and each removed path. Thus a new content, for example from a fix of the train, gives a new build of the open pull request. CI, the label `release-train:blocked`, the merge on green and the close follow the rules of the update pull request.
 
-GitHub refuses a change to a workflow file from an App without the permission Workflows: write. Until the App has this permission, the rules `pins` and `release-scripts` wait, and the rule `retired` waits when it deletes a workflow, and the pull request and the summary tell "The change waits for the Workflows permission of the App." The other rules work. The run does not fail.
+GitHub refuses a change to a workflow file from an App without the permission Workflows: write. Until the App has this permission, the rules `pins` and `release-scripts` wait. The rule `retired` also waits when it deletes a workflow. The pull request and the summary tell "The change waits for the Workflows permission of the App." The other rules work. The run does not fail.
 
 - `--no-sync` turns off the template sync.
 - `--state <file>` reads the state of the train at the start of the run and writes it at the end.
