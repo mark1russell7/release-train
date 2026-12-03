@@ -187,10 +187,10 @@ importers:
     devDependencies:
       '@mark1russell7/api-report':
         specifier: ^0.5.3
-        version: 0.5.29
+        version: 0.5.31
       '@mark1russell7/conventions':
-        specifier: ^0.60.0
-        version: 0.60.0
+        specifier: ^0.62.3
+        version: 0.62.3
       '@mark1russell7/cue':
         specifier: github:mark1russell7/cue#9005ddbd0aac6d10992f638506b14e16b1eb2de8
         version: https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8
@@ -213,8 +213,8 @@ importers:
   packages/release-train:
     dependencies:
       '@mark1russell7/conventions':
-        specifier: ^0.60.0
-        version: 0.60.0
+        specifier: ^0.62.3
+        version: 0.62.3
       '@mark1russell7/optional':
         specifier: ^1.5.1
         version: 1.6.0
@@ -223,10 +223,10 @@ importers:
         version: 0.9.4(@opentelemetry/api@1.10.0)(ws@8.23.1)(zod@4.6.7)
       '@mark1russell7/site-pages':
         specifier: ^0.8.0
-        version: 0.8.11
+        version: 0.8.14
       '@mark1russell7/text':
-        specifier: ^0.0.28
-        version: 0.0.28
+        specifier: ^0.0.30
+        version: 0.0.30
       '@procedures/shell':
         specifier: ^0.60.0
         version: 0.60.1
@@ -502,8 +502,8 @@ packages:
       zod:
         optional: true
 
-  '@mark1russell7/api-report@0.5.29':
-    resolution: {integrity: sha512-sBPLqnUFfzSTt4+i6ggqibYvoAyOY3HCp9vOrnijX/sOlc8Zn8jFhGGeAlWQlfBk+wt1L0xwbbzHxz5j//3Cow==}
+  '@mark1russell7/api-report@0.5.31':
+    resolution: {integrity: sha512-0PA+Hv3y+N72l+cc1o4iuw4onL7jNd6XPEgj3pZLQDzrAW6aP/9IHEdEiky4X3OojRQLizAl6T/bZpizffBzRQ==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -522,8 +522,8 @@ packages:
     resolution: {integrity: sha512-7vYnlTkNTuPia5GXimxVildlFreRrbpZBqNEq92sNzd9e4pNRQ1r+BbAAH8x/uLzBLA3nr5oNJNp64tDs5zA8A==}
     engines: {node: '>=22.12'}
 
-  '@mark1russell7/conventions@0.60.0':
-    resolution: {integrity: sha512-737tvELBXguXTBb+yhLZ9YNfeH+rEbHgi3qawBbhWC5aeQ4HvN5bDBVzl+Fy28kjwmjH70zMF0OzQ2kh/yBSOA==}
+  '@mark1russell7/conventions@0.62.3':
+    resolution: {integrity: sha512-DAC+cWqZ3PEOQnCLEEjSvWNV9bNJgg/2ZUreYPOpf5ar9kZxAIuQNVZRAHXHuqdmBUYpBDlqnfY1qBOXkgEVWg==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -639,8 +639,8 @@ packages:
       zod:
         optional: true
 
-  '@mark1russell7/site-pages@0.8.11':
-    resolution: {integrity: sha512-luVTPitir51SIA0h/nwtepofwaRH+ZCKUP0GGcHvh1pcTMiHZeB42iYA935iYUp0/hHqdf2Y3q1I/ndBpVzPoQ==}
+  '@mark1russell7/site-pages@0.8.14':
+    resolution: {integrity: sha512-anPTKTWBR/jkgwkZnXGSEPkMyy+fEzKnridy4ztaRR4M2TOdFmpC35VZc4xQSVbVuFSjztDCkpt9HE7ltoevNw==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -659,8 +659,8 @@ packages:
     engines: {node: '>=22.12'}
     hasBin: true
 
-  '@mark1russell7/text@0.0.28':
-    resolution: {integrity: sha512-U8yHa7xHpvb//aLjTyowHF4hksms/VKGyDKsyj+2sQcmFZWEUfluUilbhVsj7TxruMb/yv8tp65TtU8ZFAWgbw==}
+  '@mark1russell7/text@0.0.30':
+    resolution: {integrity: sha512-QGryxFTutzBexpnOS/rZFs0fDpTH3XB+Vv+DbN6p87ftvnfNU4NZ/SPY0FXKUYRnoXtvq1mxgYiaCZ7faQaJgA==}
     engines: {node: '>=22.12'}
 
   '@mark1russell7/text@0.0.6':
@@ -1552,9 +1552,9 @@ snapshots:
     optionalDependencies:
       zod: 4.6.7
 
-  '@mark1russell7/api-report@0.5.29':
+  '@mark1russell7/api-report@0.5.31':
     dependencies:
-      '@mark1russell7/conventions': 0.60.0
+      '@mark1russell7/conventions': 0.62.3
 
   '@mark1russell7/code-shape@0.0.2': {}
 
@@ -1581,10 +1581,10 @@ snapshots:
     transitivePeerDependencies:
       - zod
 
-  '@mark1russell7/conventions@0.60.0':
+  '@mark1russell7/conventions@0.62.3':
     dependencies:
       '@mark1russell7/code-shape': 0.0.2
-      '@mark1russell7/text': 0.0.28
+      '@mark1russell7/text': 0.0.30
       yaml: 2.9.1
 
   '@mark1russell7/cue@https://codeload.github.com/mark1russell7/cue/tar.gz/9005ddbd0aac6d10992f638506b14e16b1eb2de8': {}
@@ -1646,7 +1646,7 @@ snapshots:
       ws: 8.23.1
       zod: 4.6.7
 
-  '@mark1russell7/site-pages@0.8.11':
+  '@mark1russell7/site-pages@0.8.14':
     dependencies:
       '@mark1russell7/rigor-statistics': 0.2.36
 
@@ -1660,7 +1660,7 @@ snapshots:
     dependencies:
       '@clack/prompts': 1.9.0
 
-  '@mark1russell7/text@0.0.28': {}
+  '@mark1russell7/text@0.0.30': {}
 
   '@mark1russell7/text@0.0.6': {}
 
