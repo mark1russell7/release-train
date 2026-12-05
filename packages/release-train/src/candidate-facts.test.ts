@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import { candidateReader, stuckCi } from "./candidate-facts.ts";
 import type { CandidateTarget } from "./candidate-facts.ts";
 import { COMPARE_FILES_MAX } from "./apply.ts";
-import { CANDIDATE_POLICY } from "./candidate-policy.ts";
-import type { CandidatePolicy } from "./candidate-policy.ts";
+import { CANDIDATE_POLICY, decideWith } from "./candidate-policy.ts";
+import type { CandidateFacts, CandidatePolicy } from "./candidate-policy.ts";
 import type { FetchFn } from "./collect.ts";
 import { gitHub } from "./github.ts";
 
@@ -61,6 +61,28 @@ describe("stuckCi", () => {
   it("gives no read when a read of the CI failed, and never stuck", () => {
     expect(stuckCi([check(2, "completed", "success")], null, [run(2, 1, "completed")], NOW, 6, true)).toEqual({ state: "unread", stuck: false });
     expect(stuckCi([check(1), check(2, "completed", "success")], null, [run(1, 7), run(2, 1, "completed")], NOW, 6, true)).toEqual({ state: "unread", stuck: false });
+  });
+
+  // On 2026-12-05, GitHub kept one job of a complete workflow run in progress for 5 to 7 days. R1 waited for it.
+  const dangling = (hoursOld: number) => ({ status: "in_progress", conclusion: null, started_at: iso(NOW - hoursOld * H), check_suite: { id: 1 } });
+
+  it("tells stuck for a check run in progress for more than stuckHours whose workflow run is complete", () => {
+    expect(stuckCi([dangling(120), check(1, "completed", "success")], null, [{ ...run(1, 120, "completed"), conclusion: "success" }], NOW, 6)).toEqual({ state: "running", stuck: true });
+  });
+
+  it("tells stuck by the start of the check run alone, with no workflow run in the read", () => {
+    expect(stuckCi([dangling(7)], null, [], NOW, 6)).toEqual({ state: "running", stuck: true });
+  });
+
+  it("does not tell stuck for a check run that started less than stuckHours ago", () => {
+    expect(stuckCi([dangling(1)], null, [run(1, 1)], NOW, 6)).toEqual({ state: "running", stuck: false });
+    expect(stuckCi([dangling(1)], null, [], NOW, 6)).toEqual({ state: "running", stuck: false });
+    expect(stuckCi([{ ...dangling(1), started_at: null }], null, [], NOW, 6)).toEqual({ state: "running", stuck: false });
+  });
+
+  it("does not tell stuck when a young check run also keeps the state at running", () => {
+    const young = { ...dangling(1), check_suite: { id: 2 } };
+    expect(stuckCi([dangling(120), young], null, [run(1, 120, "completed"), { ...run(2, 1), workflow_id: 2 }], NOW, 6)).toEqual({ state: "running", stuck: false });
   });
 });
 
@@ -204,6 +226,48 @@ describe("candidateReader", () => {
     expect(await reader(routes).r.read("cost", target({ private: true }))).toEqual({ costMinutes: 4 });
     const failed = reader({ ...routes, [`GET ${base}/data-repo/actions/runs/12/jobs`]: () => [500, { message: "error" }] });
     expect(await failed.r.read("cost", target())).toEqual({ costMinutes: null });
+  });
+});
+
+describe("a check run that GitHub keeps in progress after its workflow run ended", () => {
+  const DAY = 24 * H;
+  const start = (): CandidateFacts => ({
+    kind: "update",
+    private: false,
+    now: NOW,
+    urgent: false,
+    only: false,
+    yieldMaxHours: 24,
+    plan: { fingerprint: "fp1", items: null },
+    open: { fingerprint: "fp1", attempt: 1, items: null, createdAt: NOW - 6 * DAY, retryLabel: false },
+  });
+  const decideFor = async (ageHours: number, runStatus: string) => {
+    const { r } = reader({
+      [`GET ${base}/data-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [
+        { name: "ci / build", status: "completed", conclusion: "success", started_at: iso(NOW - ageHours * H), check_suite: { id: 1 } },
+        { name: "ci / release-window", status: "in_progress", conclusion: null, started_at: iso(NOW - ageHours * H), check_suite: { id: 1 } },
+      ] }],
+      [`GET ${base}/data-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
+      [`GET ${base}/data-repo/actions/runs`]: () => [200, { workflow_runs: [{ id: 1, workflow_id: 10, check_suite_id: 1, created_at: iso(NOW - ageHours * H), status: runStatus, conclusion: runStatus === "completed" ? "success" : null }] }],
+      [`GET ${base}/data-repo/actions/runs/1/jobs`]: () => [200, { jobs: [] }],
+      [`GET ${base}/data-repo/pulls/7`]: () => [200, { mergeable: false }],
+      [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 3, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1" } }],
+      [`GET ${base}/data-repo/commits/sha7`]: () => [200, { commit: { committer: { date: iso(NOW - ageHours * H) } } }],
+    });
+    const t = target({ pr: { number: 7, body: "", created_at: iso(NOW - 6 * DAY), head: { sha: "sha7" } } });
+    return decideWith(CANDIDATE_POLICY, start(), (need) => r.read(need, t));
+  };
+
+  it("gives a new build, not R1 building, for an open candidate that is not mergeable", async () => {
+    const r = await decideFor(5 * 24, "completed");
+    expect(r.facts.ci).toEqual({ state: "running", stuck: true });
+    expect(r.decision).toMatchObject({ action: "push", rule: "R5", rebuild: true });
+  });
+
+  it("still waits under R1 for a check run that started 1 hour ago", async () => {
+    const r = await decideFor(1, "in_progress");
+    expect(r.facts.ci).toEqual({ state: "running", stuck: false });
+    expect(r.decision).toMatchObject({ action: "wait", rule: "R1", code: "building" });
   });
 });
 

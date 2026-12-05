@@ -543,6 +543,9 @@ describe("apply", () => {
     expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-03T04:00:00Z" }])).toEqual([false]);
     // The run started 7 hours ago, more than stuckCiHours (6): the CI is stuck, so the branch gets the rebuild.
     expect(await rebuildOf(running, [{ workflow_id: 10, check_suite_id: 1, status: "in_progress", created_at: "2026-12-02T22:00:00Z" }])).toEqual([true]);
+    // A job that stays in progress for 2 days after its workflow run ended is stuck, so the branch gets the rebuild.
+    const dangling = [{ status: "in_progress", conclusion: null, started_at: "2026-12-01T05:00:00Z", check_suite: { id: 1 } }];
+    expect(await rebuildOf(dangling, [{ workflow_id: 10, check_suite_id: 1, status: "completed", conclusion: "success", created_at: "2026-12-01T04:59:00Z" }])).toEqual([true]);
     // A red CI gets the rebuild.
     expect(await rebuildOf([{ status: "completed", conclusion: "failure", check_suite: { id: 1 } }], [])).toEqual([true]);
     // A merge base 25 hours old (the limit of behind-merge.ts is 24): the rebuild comes also while the CI runs.
