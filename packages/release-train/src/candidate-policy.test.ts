@@ -424,6 +424,12 @@ describe("R5, a red candidate waits for a reason", () => {
     expect(decision(facts({ ...stuck, behind: 5, open: { ...facts().open!, attempt: 3 }, lastPushAt: NOW - 5 * H }))).toMatchObject({ action: "push", rule: "R5", attempt: 1 });
   });
 
+  it("R5: stuck CI on a candidate that is not mergeable gives a new build, not R1 building", () => {
+    const stuck = { ci: { state: "running" as const, stuck: true }, mergeable: false, behind: 3, lastPushAt: NOW - 120 * H };
+    expect(decision(facts(stuck))).toMatchObject({ action: "push", rule: "R5", code: "red-retry", rebuild: true });
+    expect(decision(facts({ ...stuck, ci: { state: "running", stuck: false } }))).toMatchObject({ action: "wait", rule: "R1", code: "building" });
+  });
+
   it("R5: the pace of R3 holds a retry, and the wait tells the time", () => {
     const d = decision(facts({ ...red, behind: 5, lastPushAt: NOW - 2 * H, costMinutes: 30 }));
     expect(d).toMatchObject({ action: "wait", rule: "R5", until: NOW + 4 * H });

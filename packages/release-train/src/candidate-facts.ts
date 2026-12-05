@@ -49,6 +49,8 @@ export interface CandidateReader {
 interface CheckRun {
   status: string;
   conclusion: string | null;
+  /** The start of the check run. GitHub gives it also for a check run that is queued. */
+  started_at?: string | null;
   check_suite?: { id: number } | null;
 }
 
@@ -65,16 +67,21 @@ type CommitRun = Parameters<typeof latestRuns>[1][number];
 
 /**
  * This function gives the CI state of a candidate and tells if the state is stuck. Stuck: the state is `running` only
- * because of workflow jobs that are queued or in progress for more than `stuckHours`. `unread`: a read of the check runs
- * or of the commit status failed (refer to `ciState`).
+ * because of jobs that are stuck. A check run that is queued or in progress is stuck when it started more than
+ * `stuckHours` ago, or when its workflow run did. The workflow run can be complete: on 2026-12-05, GitHub kept a job
+ * of a complete run in progress for 5 days. `unread`: a read of the check runs or of the commit status failed (refer
+ * to `ciState`).
  */
 export function stuckCi(runs: readonly CheckRun[], status: { state: string; total_count: number } | null, workflowRuns: readonly CommitRun[], now: number, stuckHours: number, unread = false): CandidateCi {
   const latest = latestRuns(runs, workflowRuns);
   const state = ciState(latest, status, unread);
   if (state !== "running") return { state, stuck: false };
-  const old = new Set(workflowRuns.filter((w) => w.status !== "completed" && now - Date.parse(w.created_at) > stuckHours * HOUR_MS).map((w) => w.check_suite_id));
-  if (old.size === 0) return { state, stuck: false };
-  const rest = latest.filter((r) => !(r.check_suite && old.has(r.check_suite.id)));
+  // A time that is not readable gives NaN, and NaN is not old.
+  const old = (at: string | null | undefined): boolean => now - Date.parse(at ?? "") > stuckHours * HOUR_MS;
+  const oldSuites = new Set(workflowRuns.filter((w) => old(w.created_at)).map((w) => w.check_suite_id));
+  const stuck = (r: CheckRun): boolean => r.status !== "completed" && (old(r.started_at) || (r.check_suite != null && oldSuites.has(r.check_suite.id)));
+  const rest = latest.filter((r) => !stuck(r));
+  if (rest.length === latest.length) return { state, stuck: false };
   return { state, stuck: ciState(rest, status) !== "running" };
 }
 

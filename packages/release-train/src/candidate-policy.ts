@@ -31,7 +31,10 @@ export interface CandidatePolicy {
   readonly backoffBaseHours: number;
   /** The longest wait before a new build of a red candidate, in hours. */
   readonly backoffCeilHours: number;
-  /** A workflow run that is queued or in progress for more hours than this is stuck. A stuck run is not "building". */
+  /**
+   * A check run that is queued or in progress is stuck when it or its workflow run started more hours ago than this.
+   * A stuck run is not "building".
+   */
   readonly stuckCiHours: number;
   /** The cost of the last candidate when the train cannot read it, in minutes. */
   readonly costWhenNoReadMinutes: number;
@@ -78,7 +81,7 @@ export interface CandidateItem {
   to: string;
 }
 
-/** The CI state of a candidate. `stuck` is true when only runs older than `stuckCiHours` keep the state at `running`. */
+/** The CI state of a candidate. `stuck` is true when only check runs older than `stuckCiHours` keep the state at `running`. */
 export interface CandidateCi {
   state: CiState;
   stuck: boolean;
