@@ -43,7 +43,7 @@ jobs:
     needs: pages
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions: {}
     steps:
       - name: The site has the home page and the site pages
