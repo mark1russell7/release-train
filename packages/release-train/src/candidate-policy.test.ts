@@ -84,6 +84,8 @@ describe("the policy data", () => {
       ratePrivate: 1,
       paceFloorHours: 1,
       paceCeilHours: 24,
+      privatePaceFloorHours: 24,
+      privateOneCandidate: true,
       backoffBaseHours: 1,
       backoffCeilHours: 24,
       stuckCiHours: 6,
@@ -100,7 +102,10 @@ describe("paceHours and backoffHours", () => {
     expect(paceHours(P, 30, false)).toBe(6);
     expect(paceHours(P, 2, false)).toBe(1);
     expect(paceHours(P, 500, false)).toBe(24);
-    expect(paceHours(P, 3, true)).toBe(3);
+    expect(paceHours({ ...P, privatePaceFloorHours: 1 }, 3, true)).toBe(3);
+    // A private repository has a floor of 24 h, so its pace is 24 h at each cost.
+    expect(paceHours(P, 3, true)).toBe(24);
+    expect(paceHours(P, 500, true)).toBe(24);
     expect(paceHours(P, null, false)).toBe(2);
   });
 
@@ -309,7 +314,24 @@ describe("R3, the pace as a budget", () => {
   });
 
   it("R3: a private repository pays in billed minutes at 1 an hour", () => {
-    expect(decision(facts({ open: null, private: true, lastPushAt: NOW - 3 * H, costMinutes: 10 }))).toMatchObject({ action: "wait", until: NOW + 7 * H });
+    const p = { ...P, privatePaceFloorHours: 1 };
+    expect(decide(p, facts({ open: null, private: true, lastPushAt: NOW - 3 * H, costMinutes: 10 }))).toMatchObject({ decision: { action: "wait", until: NOW + 7 * H } });
+  });
+
+  it("R3: a private repository pushes each branch one time a day at most", async () => {
+    // Before the floor of 24 h, the run reads no cost.
+    const r = await lazy(facts({ open: null, private: true, lastPushAt: NOW - 3 * H, costMinutes: 1 }));
+    expect(r.decision).toMatchObject({ action: "wait", rule: "R3", code: "pace-wait", until: NOW + 21 * H });
+    expect(r.needs).toEqual(["lastPush"]);
+    expect(decision(facts({ open: null, private: true, lastPushAt: NOW - 24 * H, costMinutes: 10_000 }))).toMatchObject({ action: "push" });
+    // The same floor holds for a new build of a green candidate that is behind and for a red candidate.
+    expect(decision(facts({ private: true, lastPushAt: NOW - 3 * H, ci: { state: "green", stuck: false }, mergeable: false }))).toMatchObject({ action: "wait", rule: "R3", until: NOW + 21 * H });
+  });
+
+  it("R3: urgent and only pass the daily floor of a private repository", () => {
+    for (const over of [{ urgent: true }, { only: true }]) {
+      expect(decision(facts({ open: null, private: true, lastPushAt: NOW - 60_000, ...over }))).toMatchObject({ action: "push" });
+    }
   });
 
   it("R3: a cost that is not known uses costWhenNoReadMinutes", () => {
@@ -680,6 +702,13 @@ describe("the share", () => {
     expect(modeFor({ ...P, mode: "shadow" }, "acme/x")).toBe("shadow");
     expect(modeFor({ ...P, share: 0 }, "acme/x")).toBe("shadow");
     expect(modeFor({ ...P, share: 1 }, "acme/x")).toBe("one-candidate");
+  });
+
+  it("gives a private repository the mode one-candidate outside the share, so that its pace acts", () => {
+    expect(modeFor({ ...P, share: 0 }, "private-3f2a", true)).toBe("one-candidate");
+    expect(modeFor({ ...P, share: 0, privateOneCandidate: false }, "private-3f2a", true)).toBe("shadow");
+    expect(modeFor({ ...P, share: 0 }, "acme/x", false)).toBe("shadow");
+    expect(modeFor({ ...P, mode: "strict" }, "private-3f2a", true)).toBe("strict");
   });
 });
 
