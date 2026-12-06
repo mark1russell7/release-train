@@ -1883,8 +1883,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const pairs = new Map<string, CandidatePair>();
   const heldPairs = new Map<string, CandidateHeld>();
   const actedCounts = new Map<string, CandidateActed>();
-  /** This function gives the mode of the candidate rules for a repository. The share uses the label of the log, so it reads no private name. */
-  const modeOf = (repo: string, isPrivate: boolean): CandidateMode => modeFor(policy, label(repo, isPrivate));
+  /** This function gives the mode of the candidate rules for a repository. The share uses the label of the log, so it reads no private name. A private repository can get the mode `one-candidate` outside the share. */
+  const modeOf = (repo: string, isPrivate: boolean): CandidateMode => modeFor(policy, label(repo, isPrivate), isPrivate);
   /** This function gives the marks of the candidate rules for the body of a pull request, or null in the mode `strict`. */
   const marksOf = (mode: CandidateMode, attempt: number, items: readonly CandidateItem[] | null, files: readonly CandidateItem[] | null = null): TrailerMarks | null => {
     if (mode === "strict") return null;

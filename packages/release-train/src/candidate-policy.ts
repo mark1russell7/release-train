@@ -27,6 +27,13 @@ export interface CandidatePolicy {
   readonly paceFloorHours: number;
   /** The longest time between two pushes of one branch, in hours. */
   readonly paceCeilHours: number;
+  /**
+   * The shortest time between two pushes of one branch of a private repository, in hours. A private repository pays for
+   * each minute of CI. Thus the train pushes each of its branches one time a day at most. One push holds all updates.
+   */
+  readonly privatePaceFloorHours: number;
+  /** True: each private repository gets the mode `one-candidate`, outside the share, so that the pace acts on it. */
+  readonly privateOneCandidate: boolean;
   /** The wait before the first new build of a red candidate, in hours. The wait doubles on each try. */
   readonly backoffBaseHours: number;
   /** The longest wait before a new build of a red candidate, in hours. */
@@ -62,6 +69,8 @@ export const CANDIDATE_POLICY: CandidatePolicy = {
   ratePrivate: 1,
   paceFloorHours: 1,
   paceCeilHours: 24,
+  privatePaceFloorHours: 24,
+  privateOneCandidate: true,
   backoffBaseHours: 1,
   backoffCeilHours: 24,
   stuckCiHours: 6,
@@ -236,11 +245,18 @@ function at(ms: number): string {
   return new Date(ms).toISOString();
 }
 
+/** This function gives the floor and the ceiling of the pace of a branch, in hours. A private repository has a floor of its own. */
+export function paceBounds(p: CandidatePolicy, isPrivate: boolean): { floor: number; ceil: number } {
+  const floor = isPrivate ? Math.max(p.paceFloorHours, p.privatePaceFloorHours) : p.paceFloorHours;
+  return { floor, ceil: Math.max(floor, p.paceCeilHours) };
+}
+
 /** This function gives the pace of a branch in hours: `clamp(cost / rate, floor, ceil)`. A cost that is not known uses the policy value. */
 export function paceHours(p: CandidatePolicy, costMinutes: number | null, isPrivate: boolean): number {
   const cost = costMinutes ?? p.costWhenNoReadMinutes;
   const rate = isPrivate ? p.ratePrivate : p.ratePublic;
-  return clamp(cost / rate, p.paceFloorHours, p.paceCeilHours);
+  const { floor, ceil } = paceBounds(p, isPrivate);
+  return clamp(cost / rate, floor, ceil);
 }
 
 /** This function gives the wait before a new build of a red candidate, in hours: `clamp(base * 2^(attempt - 1), base, ceil)`. */
@@ -258,8 +274,9 @@ function paceCheck(p: CandidatePolicy, f: CandidateFacts): PaceCheck {
   if (f.lastPushAt === undefined) return { need: "lastPush" };
   if (f.lastPushAt === null) return { ok: true };
   const since = f.now - f.lastPushAt;
-  if (since >= p.paceCeilHours * HOUR_MS) return { ok: true };
-  if (since < p.paceFloorHours * HOUR_MS) return { ok: false, until: f.lastPushAt + p.paceFloorHours * HOUR_MS };
+  const { floor, ceil } = paceBounds(p, f.private);
+  if (since >= ceil * HOUR_MS) return { ok: true };
+  if (since < floor * HOUR_MS) return { ok: false, until: f.lastPushAt + floor * HOUR_MS };
   if (f.costMinutes === undefined) return { need: "cost" };
   const next = f.lastPushAt + paceHours(p, f.costMinutes, f.private) * HOUR_MS;
   return f.now >= next ? { ok: true } : { ok: false, until: next };
@@ -468,9 +485,13 @@ export function shareOf(label: string): number {
   return Number.parseInt(createHash("sha256").update(label).digest("hex").slice(0, 8), 16) / 2 ** 32;
 }
 
-/** This function gives the mode of the candidate rules for a repository, from the policy and the label of the repository. */
-export function modeFor(p: CandidatePolicy, label: string): CandidateMode {
+/**
+ * This function gives the mode of the candidate rules for a repository, from the policy and the label of the repository.
+ * A private repository gets the mode `one-candidate` when the policy says so, so that its pace acts.
+ */
+export function modeFor(p: CandidatePolicy, label: string, isPrivate = false): CandidateMode {
   if (p.mode !== "one-candidate") return p.mode;
+  if (isPrivate && p.privateOneCandidate) return "one-candidate";
   return shareOf(label) < p.share ? "one-candidate" : "shadow";
 }
 

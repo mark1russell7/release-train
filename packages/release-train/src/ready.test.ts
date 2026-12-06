@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { TRAIN_BRANCH, TRAIN_LABEL, apply, applySummary, fingerprint, prBody, publicReport, selectUpdates } from "./apply.ts";
 import type { RepoUpdate, Updater } from "./apply.ts";
 import type { FetchFn } from "./collect.ts";
+import { CANDIDATE_POLICY } from "./candidate-policy.ts";
 import { gitHub } from "./github.ts";
 import { buildGraph } from "./graph.ts";
 import { plan } from "./plan.ts";
@@ -370,7 +371,8 @@ function branch(): Updater & { seen: number[] } {
 describe("apply with a partial update", () => {
   const now = new Date("2026-01-01T00:00:00Z");
   const run = (p: ReturnType<typeof mixed>, gh: ReturnType<typeof memory>["gh"], updater: Updater, log?: (l: string) => void) =>
-    apply({ owner: OWNER, plan: p, gh, updater, dryRun: false, only: ["big-repo"], now, ...(log ? { log } : {}) });
+    // These tests read the partial update, not the candidate rules, so the private repository keeps the share of the policy.
+    apply({ owner: OWNER, plan: p, gh, updater, dryRun: false, only: ["big-repo"], now, candidatePolicy: { ...CANDIDATE_POLICY, privateOneCandidate: false }, ...(log ? { log } : {}) });
 
   it("opens one pull request, keeps it in the next run, and extends it when the release comes, with no close", async () => {
     const { gh, calls } = memory("big-repo");
