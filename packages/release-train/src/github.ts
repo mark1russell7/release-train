@@ -30,6 +30,22 @@ export interface GitHub {
   text?(path: string): Promise<GhResponse<string>>;
 }
 
+/** The answer of `TREE_QUERY`. */
+export interface TreeAnswer {
+  repository: {
+    object: { entries?: { name: string; type: string; object?: { text?: string | null; isBinary?: boolean | null } | null }[] } | null;
+  } | null;
+}
+
+/** The GraphQL query of the files of one folder at a ref: one read gives the name and the text of each file. */
+export const TREE_QUERY = `query($owner: String!, $name: String!, $expr: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $expr) {
+      ... on Tree { entries { name type object { ... on Blob { text isBinary } } } }
+    }
+  }
+}`;
+
 /** This function makes a GitHub client that uses the given `fetch` function and token. */
 export function gitHub(opts: { token: string | null; fetch?: FetchFn; apiBase?: string }): GitHub {
   const f: FetchFn = opts.fetch ?? ((u, i) => fetch(u, i));

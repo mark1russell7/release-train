@@ -1,6 +1,6 @@
 // The check texts in the first tests have the form of real check texts (11-13), with made-up names.
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -122,15 +122,23 @@ describe("readCheck", () => {
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "site was skipped"] }).other).toEqual(["site was skipped"]);
   });
 
-  it("reads each result form of the summary job of the template as an aggregate", () => {
-    // This repository has the summary job of the template (ci.yml, made from the template). Each repository of the template has the same job.
-    const ciYml = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
-    const forms = [...ciYml.matchAll(/echo "::error::(\$job[^"]*)"/g)].map((m) => m[1] ?? "");
-    expect(forms.length).toBeGreaterThanOrEqual(2);
-    for (const form of forms) {
-      const line = form.replaceAll("$job", "site").replaceAll("$result", "failure");
-      expect(readCheck({ name: "CI OK", annotations: [GENERIC, line] }), form).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+  it("reads each result line of the action gate-summary of the template as an aggregate, and each fault of the gate as an error", () => {
+    // The summary job that the conventions check writes uses the action gate-summary: its summary.jq gives "FAIL <line>", and the action writes each one as an error.
+    for (const line of ["site: failure", 'site: skipped, and the last result of "test" on abc1234 is failure (run 42)', 'mutate: skipped, and the last result of "Mutation (shard 1)" on 0f3e9a1 is timed_out (run 4242)']) {
+      expect(readCheck({ name: "Mutation OK", annotations: [GENERIC, line] }), line).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
     }
+    // A summary job that cannot read a job tells a fault of the gate, not a result of another job.
+    for (const line of ["site: skipped, and the check runs of abc1234 cannot be read: HTTP 403", "changes: no output match (none)", "needs: the summary job has no job in needs", "no job in needs"]) {
+      expect(readCheck({ name: "Mutation OK", annotations: [GENERIC, line] }).other, line).toEqual([line]);
+    }
+    const lastResult = failed({ name: "Mutation / Mutation OK", annotations: [GENERIC, 'site: skipped, and the last result of "test" on abc1234 is failure (run 42)'] }, { name: "CI / ci / release-check", annotations: [GENERIC, LAG_HUD] });
+    expect(decideFix("renovate", lastResult, [])).toEqual({ act: true, source: "renovate", needs: [{ name: "@acme/meter", version: "0.3.0" }] });
+  });
+
+  it("reads a result line in the log of a summary job as in an annotation", () => {
+    const log = '2026-12-10T01:02:03.4Z ##[error]site: skipped, and the last result of "test" on abc1234 is failure (run 42)\n2026-12-10T01:02:03.5Z ##[error]Process completed with exit code 1.';
+    expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log: "##[error]no job in needs" }).other).toEqual(["no job in needs"]);
   });
 
   it("reads the message from the log when the annotations hold only the last line", () => {

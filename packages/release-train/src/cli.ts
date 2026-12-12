@@ -28,6 +28,7 @@ import { needStarts, readState } from "./state.ts";
 import { SYNC_RULES, apiFiles, releaseInFlight, renovateDays, syncFacts, syncRepo, syncSummary } from "./sync.ts";
 import type { SyncPlanItem, WorkflowsMode } from "./sync.ts";
 import { backfillTags, checkWriteWindow, defaultSince, ghCommand, tagRepos, tagsSummary, validDate } from "./tags.ts";
+import { formsOver, formsSummary, readTemplateForms } from "./summary-forms.ts";
 import { versionFixRun, versionFixSummary } from "./version-fix.ts";
 import { gitUpdater } from "./workspace.ts";
 import { RateStop, requestMeter } from "./meter.ts";
@@ -368,11 +369,24 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (o.command === "holds") return runHolds(o);
   if (o.command === "move-check") return runMoveCheck(o);
   if (o.command === "version-fix") return runVersionFix(o);
+  if (o.command === "summary-forms") return runSummaryForms(o);
   if (o.command !== "plan" && o.command !== "apply") {
-    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "holds", "move-check" and "version-fix".\n`);
+    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "holds", "move-check", "version-fix" and "summary-forms".\n`);
     return 2;
   }
   return o.command === "apply" ? runApply(o) : runPlan(o);
+}
+
+/**
+ * The summary-forms command: it reads the error forms of the summary jobs of the template from GitHub. It gives each form
+ * with no row in `SUMMARY_FORMS`. With `--gate`, a form with no row, a part that it cannot read, or no form gives the exit
+ * code 1.
+ */
+export async function runSummaryForms(o: Pick<CliOptions, "owner" | "gate" | "json" | "out">, gh: GitHub = gitHub({ token: token() })): Promise<number> {
+  const read = await readTemplateForms(gh, o.owner);
+  if (o.out) writeFileSync(o.out, `${JSON.stringify(read, null, 2)}\n`);
+  process.stdout.write(o.json ? `${JSON.stringify(read, null, 2)}\n` : `${formsSummary(read)}\n`);
+  return o.gate && formsOver(read) ? 1 : 0;
 }
 
 /**

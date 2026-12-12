@@ -520,6 +520,24 @@ node packages/release-train/src/bin.ts version-fix --owner <owner> --author "<na
 - When the train builds its branch again, the update keeps each fix of the head commit. It keeps a version while the default branch has the old version and npm does not have the new one. Thus the next run does not push the branch back without the fix. The body of the pull request shows the fix under "Version fix".
 - The command writes one log line for each open pull request. It gives a private repository only as a hash, with no package name and no detail.
 
+### The summary forms
+
+A summary job of the template (a job with a name that ends in " OK") writes one error line for each job that did not pass. The version fix reads such a line as the result of another job. The table `SUMMARY_FORMS` (`src/summary-forms.ts`) has one row for each error form of a summary job, with its kind:
+
+- `result`: the result of another job. The version fix continues.
+- `fault`: a fault of the summary job. The version fix stops.
+
+The template is the one source of the forms. The command `summary-forms` reads the forms from GitHub, at one commit of `main` of the template:
+
+```sh
+node packages/release-train/src/bin.ts summary-forms --owner <owner> --gate
+```
+
+- It reads each workflow with `parseWorkflow` of `@mark1russell7/conventions`, and the summary job that `summaryJob` of the conventions check writes.
+- It reads each action of the template that a summary job uses, and the jq files of the action.
+- With `--gate`, it fails on a form with no row, on a part that it cannot read, and on a read with no form.
+- The job `summary-forms` of `lag.yml` runs it each day. When it fails, add a row for the new form to `SUMMARY_FORMS`.
+
 ## The train workflow
 
 `train.yml` starts every 30 minutes, on a manual start and on the `released` event of `repository_dispatch`. It makes a token of the GitHub App `mark1russell7-release-train` with `actions/create-github-app-token`. Pull requests with that token start CI in the repositories.

@@ -1,6 +1,7 @@
 import type { AccountOf } from "./accounts.ts";
 import { pool } from "./collect.ts";
-import type { GitHub } from "./github.ts";
+import { TREE_QUERY } from "./github.ts";
+import type { GitHub, TreeAnswer } from "./github.ts";
 import { TEMPLATE_REPO, inSurface, pinSurface, pinsOf } from "./sync.ts";
 
 /** The most age of a change of the template that a pin misses, in milliseconds. It is the limit of the release lag. */
@@ -65,21 +66,6 @@ interface CompareAnswer {
   files?: { filename: string; previous_filename?: string }[];
 }
 
-interface TreeAnswer {
-  repository: {
-    object: { entries?: { name: string; type: string; object?: { text?: string | null; isBinary?: boolean | null } | null }[] } | null;
-  } | null;
-}
-
-/** The query of the workflow files of a repository: one read gives the name and the text of each file. */
-const WORKFLOWS_QUERY = `query($owner: String!, $name: String!, $expr: String!) {
-  repository(owner: $owner, name: $name) {
-    object(expression: $expr) {
-      ... on Tree { entries { name type object { ... on Blob { text isBinary } } } }
-    }
-  }
-}`;
-
 /** A workflow file is a YAML file directly in `.github/workflows`. */
 const WORKFLOW_NAME = /^[^/]+\.ya?ml$/;
 
@@ -133,7 +119,7 @@ export async function pinRows(i: PinInput): Promise<{ rows: PinRow[]; unread: Pi
       return null;
     }
     const account = (i.accountOf ?? (() => i.owner))(repo.name);
-    const answer = await i.gh.graphql<TreeAnswer>(WORKFLOWS_QUERY, { owner: account, name: repo.name, expr: `${branch}:.github/workflows` }, account);
+    const answer = await i.gh.graphql<TreeAnswer>(TREE_QUERY, { owner: account, name: repo.name, expr: `${branch}:.github/workflows` }, account);
     if (answer.data?.repository == null) {
       unread.push({ repo: repo.name, private: repo.private, detail: `GitHub did not give the workflow files: ${answer.errors.join("; ") || "no data"}.` });
       return null;
