@@ -133,6 +133,25 @@ describe("readCheck", () => {
     }
   });
 
+  it("reads each result line of the action gate-summary of the template as an aggregate, and each fault of the gate as an error", () => {
+    // The summary job that the conventions check writes uses the action gate-summary: its summary.jq gives "FAIL <line>", and the action writes each one as an error.
+    for (const line of ["site: failure", 'site: skipped, and the last result of "test" on abc1234 is failure (run 42)', 'mutate: skipped, and the last result of "Mutation (shard 1)" on 0f3e9a1 is timed_out (run 4242)']) {
+      expect(readCheck({ name: "Mutation OK", annotations: [GENERIC, line] }), line).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    }
+    // A summary job that cannot read a job tells a fault of the gate, not a result of another job.
+    for (const line of ["site: skipped, and the check runs of abc1234 cannot be read: HTTP 403", "changes: no output match (none)", "needs: the summary job has no job in needs", "no job in needs"]) {
+      expect(readCheck({ name: "Mutation OK", annotations: [GENERIC, line] }).other, line).toEqual([line]);
+    }
+    const lastResult = failed({ name: "Mutation / Mutation OK", annotations: [GENERIC, 'site: skipped, and the last result of "test" on abc1234 is failure (run 42)'] }, { name: "CI / ci / release-check", annotations: [GENERIC, LAG_HUD] });
+    expect(decideFix("renovate", lastResult, [])).toEqual({ act: true, source: "renovate", needs: [{ name: "@acme/meter", version: "0.3.0" }] });
+  });
+
+  it("reads a result line in the log of a summary job as in an annotation", () => {
+    const log = '2026-12-10T01:02:03.4Z ##[error]site: skipped, and the last result of "test" on abc1234 is failure (run 42)\n2026-12-10T01:02:03.5Z ##[error]Process completed with exit code 1.';
+    expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log: "##[error]no job in needs" }).other).toEqual(["no job in needs"]);
+  });
+
   it("reads the message from the log when the annotations hold only the last line", () => {
     const r = readCheck({ name: "pack", annotations: [GENERIC], log: SYSTEMS_PACK_LOG });
     expect(r.unshipped.map((x) => x.name)).toEqual(["@acme/bench", "@acme/cluster"]);
