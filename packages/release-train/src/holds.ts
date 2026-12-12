@@ -8,7 +8,7 @@ export const HOLD_MAX_DAYS = 14;
  * The days before the date of a hold when the check starts to warn. The check fails only after the date. So each pull request
  * and each daily run shows the end of a hold before the check turns red.
  */
-export const HOLD_WARN_DAYS = 0;
+export const HOLD_WARN_DAYS = 3;
 
 /** The length of one day in milliseconds. */
 export const DAY_MS: number = 24 * 60 * 60 * 1000;
