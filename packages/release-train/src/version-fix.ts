@@ -4,6 +4,7 @@ import semver from "semver";
 import { TRAIN_BRANCH, ciState, latestRuns } from "./apply.ts";
 import { pool } from "./collect.ts";
 import type { GhResponse, GitHub } from "./github.ts";
+import { RESULT, summaryResult } from "./summary-forms.ts";
 import { SYNC_BRANCH } from "./sync.ts";
 
 /**
@@ -81,18 +82,13 @@ function moreExact(a: CrashKind | null, b: CrashKind | null): CrashKind | null {
   return a ?? b;
 }
 
-/** The results of other jobs in a summary job. An annotation gives one result, for example `ci: failure`. */
-const RESULT = "(?:success|failure|cancelled|skipped|timed_out|action_required|startup_failure)";
+/**
+ * The results of other jobs in a summary job that the template does not write. An annotation gives one or more results,
+ * for example `ci: failure`. The forms of the template are in `SUMMARY_FORMS` (summary-forms.ts).
+ */
 const RESULT_LINE = new RegExp(`^[\\w./() -]{1,100}: ${RESULT}(?:, [\\w./() -]{1,100}: ${RESULT})*$`);
 /** A log line of a summary job gives two or more results, for example `checks: failure, pack: failure, site: success`. */
 const RESULT_LIST = new RegExp(`^[\\w./() -]{1,100}: ${RESULT}(?:, [\\w./() -]{1,100}: ${RESULT})+$`);
-
-/**
- * The summary job `CI OK` of the template gives a skipped job in this form (`ci.yml` of the template). GitHub skips a job
- * when a job that it needs fails. Thus the line is a result of another job, as `ci: failure` is. Without this form, the
- * version fix skipped a lock file refresh whose only fault was the release check (metrograph-labs/capacity#68).
- */
-const SKIPPED_LINE = /^[\w./() -]{1,100} was skipped, and ALLOW_SKIP does not name it$/;
 
 /** The form of a package name on npm. */
 const NPM_NAME = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
@@ -195,9 +191,15 @@ function known(text: string): boolean {
   return parseUnshipped(text).length > 0 || parseMissingChangesets(text).length > 0;
 }
 
+/** This function tells if a line gives only the results of other jobs: a result form of the template, or a list of results. */
+function resultLine(line: string): boolean {
+  return RESULT_LINE.test(line) || summaryResult(line);
+}
+
 /**
  * This function reads one failed check. Each annotation is a known message, a result line of a summary job, the last line
- * of a failed job, or another error. In a job log, only the error lines (`##[error]`) can be another error.
+ * of a failed job, or another error. In a job log, only the error lines (`##[error]`) can be another error. An error line
+ * of a log with a result form is a result, as in an annotation.
  */
 export function readCheck(c: FailedCheck): CheckReading {
   const reading: CheckReading = { unshipped: [], missing: [], aggregate: false, other: [], crash: null };
@@ -210,7 +212,7 @@ export function readCheck(c: FailedCheck): CheckReading {
     reading.crash = moreExact(reading.crash, crashOf(t));
     if (GENERIC_EXIT.test(t)) continue;
     if (known(t)) add(t);
-    else if (RESULT_LINE.test(t) || SKIPPED_LINE.test(t)) reading.aggregate = true;
+    else if (resultLine(t)) reading.aggregate = true;
     else reading.other.push(t);
   }
   if (c.log) {
@@ -220,7 +222,9 @@ export function readCheck(c: FailedCheck): CheckReading {
       const at = raw.indexOf("##[error]");
       if (at < 0) continue;
       const t = (checkLines(raw.slice(at))[0] ?? "").trim();
-      if (!GENERIC_EXIT.test(t) && !known(t)) reading.other.push(t);
+      if (GENERIC_EXIT.test(t) || known(t)) continue;
+      if (resultLine(t)) reading.aggregate = true;
+      else reading.other.push(t);
     }
     if (checkLines(c.log).some((line) => RESULT_LIST.test(line.trim()) && line.includes(": failure"))) reading.aggregate = true;
   }
