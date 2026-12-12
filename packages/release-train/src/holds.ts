@@ -4,6 +4,12 @@ export const HOLDS_FILE = "lag-holds.json";
 /** The most days from the run to the date of a hold. */
 export const HOLD_MAX_DAYS = 14;
 
+/**
+ * The days before the date of a hold when the check starts to warn. The check fails only after the date. So each pull request
+ * and each daily run shows the end of a hold before the check turns red.
+ */
+export const HOLD_WARN_DAYS = 3;
+
 /** The length of one day in milliseconds. */
 export const DAY_MS: number = 24 * 60 * 60 * 1000;
 
@@ -57,6 +63,12 @@ export function holdsUpdate(holds: readonly LagHold[], repo: string, dep: string
   return holds.some((hold) => hold.repo === repo && hold.package === dep);
 }
 
+/** This function gives the whole days from the day of `now` to the date of a hold, or null for a wrong date. A past date gives a negative count. */
+export function holdDaysLeft(hold: LagHold, now: Date): number | null {
+  const start = dayStart(hold.until);
+  return start === null ? null : Math.round((start - Math.floor(now.getTime() / DAY_MS) * DAY_MS) / DAY_MS);
+}
+
 /** This function gives the faults of one hold at the time `now`. */
 function holdFaults(hold: LagHold, now: Date): string[] {
   const name = hold.package === "" ? "A hold with no package" : holdName(hold);
@@ -64,15 +76,30 @@ function holdFaults(hold: LagHold, now: Date): string[] {
   if (hold.package === "") faults.push(`${name}: the field package is empty.`);
   if (hold.reason === "") faults.push(`${name}: the hold has no reason.`);
   if (!/^https:\/\/\S+$/.test(hold.ruling)) faults.push(`${name}: the hold has no https link to its ruling.`);
-  const start = dayStart(hold.until);
-  if (start === null) {
+  const left = holdDaysLeft(hold, now);
+  if (left === null) {
     faults.push(`${name}: the hold has no date of the form YYYY-MM-DD.`);
     return faults;
   }
-  const today = Math.floor(now.getTime() / DAY_MS) * DAY_MS;
-  if (start < today) faults.push(`${name}: the date ${hold.until} of the hold is in the past.`);
-  if (start - today > HOLD_MAX_DAYS * DAY_MS) faults.push(`${name}: the date ${hold.until} of the hold is more than ${HOLD_MAX_DAYS} days after the run.`);
+  if (left < 0) faults.push(`${name}: the date ${hold.until} of the hold is in the past.`);
+  if (left > HOLD_MAX_DAYS) faults.push(`${name}: the date ${hold.until} of the hold is more than ${HOLD_MAX_DAYS} days after the run.`);
   return faults;
+}
+
+/**
+ * This function gives a warning for each hold that ends at most `days` days after the day of `now`. A past date gives no
+ * warning, because it is a fault of `readHolds`. The nearest date comes first.
+ */
+export function endWarnings(holds: readonly LagHold[], now: Date, days: number = HOLD_WARN_DAYS): string[] {
+  const ends = holds.flatMap((hold) => {
+    const left = holdDaysLeft(hold, now);
+    return left !== null && left >= 0 && left <= days ? [{ hold, left }] : [];
+  });
+  ends.sort((a, b) => a.left - b.left || holdName(a.hold).localeCompare(holdName(b.hold)));
+  return ends.map(({ hold, left }) => {
+    const when = left === 0 ? "today" : `in ${left} day${left === 1 ? "" : "s"}`;
+    return `${holdName(hold)}: the hold ends on ${hold.until}, ${when}. After that day the check fails. Remove the hold, or give it a new date with a new reason.`;
+  });
 }
 
 /** This function reads the value of the file of the holds. A hold with a fault holds nothing, and the gate fails on the fault. */

@@ -1,6 +1,10 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { HOLDS_FILE, extensionFaults, holdsOfFile, holdsUpdate, readHolds } from "./holds.ts";
+import { HOLDS_FILE, HOLD_WARN_DAYS, endWarnings, extensionFaults, holdDaysLeft, holdsOfFile, holdsUpdate, readHolds } from "./holds.ts";
 import type { LagHold } from "./holds.ts";
 import { FLIP_CASES, runFlip } from "./lag-flip.ts";
 import { applyHolds, lagOver, lagSummary } from "./lag.ts";
@@ -183,9 +187,83 @@ describe("the gate with holds", () => {
   });
 });
 
+describe("the warning before the date of a hold", () => {
+  it("counts the whole days from the day of the run to the date", () => {
+    expect(holdDaysLeft(good, NOW)).toBe(2);
+    expect(holdDaysLeft({ ...good, until: "2026-11-05" }, NOW)).toBe(0);
+    expect(holdDaysLeft({ ...good, until: "2026-11-04" }, NOW)).toBe(-1);
+    expect(holdDaysLeft({ ...good, until: "2026-02-30" }, NOW)).toBeNull();
+  });
+
+  it("warns from 3 days before the date through the date, and not before or after", () => {
+    expect(HOLD_WARN_DAYS).toBe(3);
+    const ends = (until: string): string[] => endWarnings([{ ...good, until }], NOW);
+    expect(ends("2026-11-09")).toEqual([]);
+    expect(ends("2026-11-08")).toEqual(["p: the hold ends on 2026-11-08, in 3 days. After that day the check fails. Remove the hold, or give it a new date with a new reason."]);
+    expect(ends("2026-11-06")).toEqual(["p: the hold ends on 2026-11-06, in 1 day. After that day the check fails. Remove the hold, or give it a new date with a new reason."]);
+    expect(ends("2026-11-05")).toEqual(["p: the hold ends on 2026-11-05, today. After that day the check fails. Remove the hold, or give it a new date with a new reason."]);
+    expect(ends("2026-11-04")).toEqual([]);
+  });
+
+  it("puts the nearest date first, and names the repository of an update hold", () => {
+    const text = endWarnings([{ ...good, until: "2026-11-08" }, { ...good, repo: "app-repo", until: "2026-11-06" }], NOW);
+    expect(text.map((line) => line.split(":")[0])).toEqual(["p in app-repo", "p"]);
+  });
+
+  it("gives the warnings in the lag report, and the gate still passes", () => {
+    const held = applyHolds(report([row("p")]), { holds: [{ ...good, until: "2026-11-08" }], faults: [] });
+    expect(lagOver(held)).toBe(false);
+    expect(held.holdWarnings).toHaveLength(1);
+    expect(lagSummary(held)).toContain("## Holds that end soon\n\n- p: the hold ends on 2026-11-08, in 3 days.");
+  });
+});
+
+describe("the check of the holds on a fixture file", () => {
+  const BIN = fileURLToPath(new URL("./bin.ts", import.meta.url));
+
+  /** This function starts the command `holds` on one hold, as the workflow does, and gives its exit code, output and job summary. */
+  const check = (until: string): { code: number | null; out: string; err: string; summary: string } => {
+    const folder = mkdtempSync(join(tmpdir(), "holds-check-"));
+    try {
+      const holdsFile = join(folder, "holds.json");
+      const summaryFile = join(folder, "summary.md");
+      writeFileSync(holdsFile, JSON.stringify({ holds: [{ ...good, until }] }));
+      writeFileSync(summaryFile, "");
+      const env = { ...process.env, GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: summaryFile };
+      const done = spawnSync(process.execPath, ["--no-warnings", BIN, "holds", "--holds", holdsFile, "--now", NOW.toISOString()], { encoding: "utf8", env });
+      return { code: done.status, out: done.stdout, err: done.stderr, summary: readFileSync(summaryFile, "utf8") };
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  };
+
+  it("passes on a hold near its date, with an annotation and a line of the job summary", () => {
+    const near = check("2026-11-08");
+    expect(near.code).toBe(0);
+    expect(near.out).toContain("::warning::p: the hold ends on 2026-11-08, in 3 days.");
+    expect(near.out).toContain("1 valid holds, 1 that end soon, 0 faults.");
+    expect(near.summary).toContain("## Holds that end soon\n\n- p: the hold ends on 2026-11-08, in 3 days.");
+  });
+
+  it("passes with no warning on a hold far from its date", () => {
+    const far = check("2026-11-09");
+    expect(far.code).toBe(0);
+    expect(far.out).not.toContain("::warning::");
+    expect(far.summary).toBe("");
+  });
+
+  it("fails on a hold past its date, with the fault and no warning", () => {
+    const past = check("2026-11-04");
+    expect(past.code).toBe(1);
+    expect(past.err).toContain("p: the date 2026-11-04 of the hold is in the past.");
+    expect(past.out).not.toContain("::warning::");
+    expect(past.out).toContain("0 valid holds, 0 that end soon, 1 faults.");
+  });
+});
+
 describe("the flip test", () => {
-  it("has four cases that fail and one that passes", () => {
-    expect(FLIP_CASES.map((item) => item.code)).toEqual([1, 1, 1, 1, 0]);
+  it("has four cases that fail and two that pass", () => {
+    expect(FLIP_CASES.map((item) => item.code)).toEqual([1, 1, 1, 1, 0, 0]);
   });
 
   it("passes on the real gate", () => {

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { readFirst } from "./first.ts";
-import { extensionFaults, holdsOfFile, readHolds } from "./holds.ts";
+import { endWarnings, extensionFaults, holdsOfFile, readHolds } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
 import { applyHolds, lagOver, lagReport, lagSummary } from "./lag.ts";
 import type { LagReport } from "./lag.ts";
@@ -791,17 +791,27 @@ function holdsFromFile(file: string, now: Date): HoldReading {
   }
 }
 
-/** The holds command: it examines the file of the holds, and with `--before` it examines each change of a date. */
+/**
+ * The holds command: it examines the file of the holds, and with `--before` it examines each change of a date. A hold that
+ * ends in `HOLD_WARN_DAYS` days or less gives a warning and no fault. In GitHub Actions, the warning is an annotation and a
+ * line of the job summary.
+ */
 function runHolds(o: CliOptions): number {
   if (o.holds === undefined) {
     process.stderr.write("The command holds needs --holds <file>.\n");
     return 2;
   }
-  const reading = holdsFromFile(o.holds, o.now ?? new Date());
+  const now = o.now ?? new Date();
+  const reading = holdsFromFile(o.holds, now);
   const before = o.before === undefined ? [] : holdsOfFile(JSON.parse(readFileSync(o.before, "utf8")));
   const faults = [...reading.faults, ...extensionFaults(before, reading.holds)];
+  const warnings = endWarnings(reading.holds, now);
+  const inActions = process.env["GITHUB_ACTIONS"] === "true";
   for (const fault of faults) process.stderr.write(`${fault}\n`);
-  process.stdout.write(`${reading.holds.length} valid holds, ${faults.length} faults.\n`);
+  for (const warning of warnings) process.stdout.write(inActions ? `::warning::${warning}\n` : `Warning: ${warning}\n`);
+  const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+  if (summaryFile && warnings.length > 0) appendFileSync(summaryFile, `## Holds that end soon\n\n${warnings.map((line) => `- ${line}`).join("\n")}\n`);
+  process.stdout.write(`${reading.holds.length} valid holds, ${warnings.length} that end soon, ${faults.length} faults.\n`);
   return faults.length === 0 ? 0 : 1;
 }
 

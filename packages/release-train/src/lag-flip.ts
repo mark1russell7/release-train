@@ -1,6 +1,6 @@
 // The flip test of the lag gate. This script starts the command `lag` on a saved report, with no network, and each case
-// gives a hold list. The gate has to fail on each case with the code 1 and pass on the last, in the same job. So a gate that
-// cannot fail makes this script fail.
+// gives a hold list. The gate has to give the code of each case in the same job: 1 for the first four cases, 0 for the last
+// two. So a gate that cannot fail makes this script fail. The last case holds the warning before the date of a hold.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -61,6 +61,7 @@ export const FLIP_CASES: readonly FlipCase[] = [
   { name: "a hold of an update in one repository does not hold the release of the package", report: report(["held"]), holds: [{ ...hold("held", "2026-11-07"), repo: "other" }], code: 1, says: "The gate fails" },
   { name: "a pin of the template over the limit fails while each release row is held", report: { ...report(["held"]), pins: [pin] }, holds: [hold("held", "2026-11-07")], code: 1, says: "The gate fails: 1 row" },
   { name: "a held row alone passes, and it reads as held", report: report(["held"]), holds: [hold("held", "2026-11-07")], code: 0, says: "The gate holds 1 row" },
+  { name: "a hold that ends in 3 days passes, and the report warns", report: report(["held"]), holds: [hold("held", "2026-11-08")], code: 0, says: "held: the hold ends on 2026-11-08, in 3 days." },
 ];
 
 /** This function starts the gate on each case and gives a fault for each result that differs from its case. */
