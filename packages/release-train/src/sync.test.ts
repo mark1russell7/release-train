@@ -12,6 +12,7 @@ import { buildGraph } from "./graph.ts";
 import { plan } from "./plan.ts";
 import {
   CLI_COPY_SCRIPT,
+  LOCKFILE_CALLER,
   PERMISSIONS_WAIT,
   SYNC_BRANCH,
   SYNC_KIND,
@@ -433,6 +434,66 @@ describe("callers", () => {
     expect(outcome(r, "callers")).toMatchObject({ state: "report", changes: [] });
     expect(outcome(r, "callers")?.needs).toHaveLength(2);
     expect(r.fingerprint).toBe("");
+  });
+
+  it("reports a lockfile.yml that does not use the shared lockfile workflow", async () => {
+    const files = mem({ "pnpm-lock.yaml": "lockfileVersion: '9.0'\n", [LOCKFILE_CALLER]: "jobs:\n  x:\n    runs-on: ubuntu-latest\n" });
+    const r = await syncRepo(files, facts({ private: false, readTemplate: async () => null }));
+    expect(outcome(r, "lockfile-caller")).toBeUndefined();
+    expect(outcome(r, "callers")?.needs).toEqual([`\`${LOCKFILE_CALLER}\` does not call \`reusable-lockfile.yml\` of the template.`]);
+  });
+});
+
+describe("lockfile-caller", () => {
+  /** The lockfile.yml of the template: it uses the shared workflow by its local path. */
+  const caller = ["name: Lockfile", "on:", "  workflow_dispatch:", "permissions: {}", "jobs:", "  lockfile:", "    uses: ./.github/workflows/reusable-lockfile.yml", "    permissions:", "      contents: read", ""].join("\n");
+  const pinned = caller.replace("./.github/workflows/reusable-lockfile.yml", `${T}/.github/workflows/reusable-lockfile.yml@${NEW} # main`);
+  const lock = { "pnpm-lock.yaml": "lockfileVersion: '9.0'\n", "package.json": rootPkg({}) };
+  const pub = (extra: Partial<SyncFacts> = {}): SyncFacts => facts({ private: false, readTemplate: async (p) => (p === LOCKFILE_CALLER ? caller : null), ...extra });
+
+  it("adds the lockfile.yml of the template, pinned to main, to a public pnpm repository with none", async () => {
+    const r = await syncRepo(mem(lock), pub());
+    expect(outcome(r, "lockfile-caller")).toMatchObject({ state: "applied", needs: [], waits: [] });
+    expect(outcome(r, "lockfile-caller")?.changes).toEqual([`\`${LOCKFILE_CALLER}\` is added. It uses \`reusable-lockfile.yml\` of the template at \`${NEW.slice(0, 7)}\` (\`main\`).`]);
+    expect(r.writes[LOCKFILE_CALLER]).toBe(pinned);
+    expect(r.install).toBe(false);
+    expect(r.fingerprint).not.toBe("");
+    // The rule `callers` reads the new file, and it uses the shared workflow
+    expect(outcome(r, "callers")).toBeUndefined();
+  });
+
+  it("gives the same text for the same template commit, and a new text for a new commit", async () => {
+    const a = await syncRepo(mem(lock), pub());
+    const b = await syncRepo(mem(lock), pub());
+    const c = await syncRepo(mem(lock), pub({ templateSha: MID }));
+    expect(b.writes[LOCKFILE_CALLER]).toBe(a.writes[LOCKFILE_CALLER]);
+    expect(b.fingerprint).toBe(a.fingerprint);
+    expect(c.writes[LOCKFILE_CALLER]).toContain(`reusable-lockfile.yml@${MID} # main`);
+    expect(c.fingerprint).not.toBe(a.fingerprint);
+  });
+
+  it("leaves a repository with a lockfile workflow, with no pnpm lockfile, that is private or of unknown visibility, and the template", async () => {
+    const own = `jobs:\n  lockfile:\n    uses: ${T}/.github/workflows/reusable-lockfile.yml@${NEW} # main\n`;
+    const cases: [Record<string, string>, SyncFacts][] = [
+      [{ ...lock, [LOCKFILE_CALLER]: own }, pub()],
+      [{ ...lock, ".github/workflows/lockfile.yaml": own }, pub()],
+      [{ "package.json": rootPkg({}) }, pub()],
+      [lock, pub({ private: true })],
+      [lock, pub({ private: undefined })],
+      [lock, pub({ repo: "template" })],
+      [lock, pub({ readTemplate: async () => null })],
+    ];
+    for (const [files, f] of cases) {
+      const r = await syncRepo(mem(files), f);
+      expect(outcome(r, "lockfile-caller")).toBeUndefined();
+      expect(r.writes[LOCKFILE_CALLER]).toBeUndefined();
+    }
+  });
+
+  it("waits when the App cannot change workflow files", async () => {
+    const r = await syncRepo(mem(lock), pub(), undefined, false);
+    expect(outcome(r, "lockfile-caller")).toMatchObject({ state: "held", waits: [WORKFLOWS_WAIT] });
+    expect(r.writes[LOCKFILE_CALLER]).toBeUndefined();
   });
 });
 
