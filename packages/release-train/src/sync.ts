@@ -4,7 +4,7 @@ import type { FetchFn } from "./collect.ts";
 import type { GitHub } from "./github.ts";
 import { matchWorkspaces, parsePnpmWorkspace } from "./parse.ts";
 import { escapeRegExp as escapeRe } from "@mark1russell7/text";
-import { addSummaryJob, hasSummaryJob, RETIRED_FILES, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
+import { addSummaryJob, hasSummaryJob, pinWorkflow, RETIRED_FILES, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
 import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
 import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
@@ -629,7 +629,37 @@ const coverageRule: SyncRule = {
 export const CALLERS: readonly { file: string; shared: string }[] = [
   { file: "release.yml", shared: "reusable-release-build.yml" },
   { file: "ci.yml", shared: "reusable-ci.yml" },
+  { file: "lockfile.yml", shared: "reusable-lockfile.yml" },
 ];
+
+/** The caller of the shared lockfile workflow (`reusable-lockfile.yml`) in a repository and in the template. */
+export const LOCKFILE_CALLER = ".github/workflows/lockfile.yml";
+
+/**
+ * The rule `lockfile-caller`: a public pnpm repository with no lockfile workflow gets the caller `lockfile.yml` of the template. The caller
+ * makes the `pnpm-lock.yaml` of a branch again on a runner, so a dependency change needs no install on a local computer.
+ * The stamp gives the caller to each new repository, and this rule gives it to the older ones. The text is the
+ * `lockfile.yml` of the template at `templateSha`, pinned by `pinWorkflow` of conventions, as the stamp pins it.
+ *
+ * The rule leaves a private repository: the new file starts its sync pull request, and a run there uses paid minutes.
+ * A repository with its own `lockfile.yml` or `lockfile.yaml` keeps it, and the rule `callers` reports a file that does
+ * not use the shared workflow.
+ */
+const lockfileCallerRule: SyncRule = {
+  id: "lockfile-caller",
+  why: "A runner makes the `pnpm-lock.yaml` of a branch again (`reusable-lockfile.yml` of the template), so a dependency change needs no install on a local computer.",
+  except: [TEMPLATE_REPO],
+  async check(files, f) {
+    if (f.private !== false || !files.paths.includes("pnpm-lock.yaml")) return null;
+    if (files.paths.some((p) => p === LOCKFILE_CALLER || p === ".github/workflows/lockfile.yaml")) return null;
+    const text = f.readTemplate ? await f.readTemplate(LOCKFILE_CALLER) : null;
+    if (text === null) return null;
+    return {
+      changes: [`\`${LOCKFILE_CALLER}\` is added. It uses \`reusable-lockfile.yml\` of the template at \`${f.templateSha.slice(0, 7)}\` (\`main\`).`],
+      edit: { write: { [LOCKFILE_CALLER]: pinWorkflow(text, f.templateSha, f.owner) } },
+    };
+  },
+};
 
 /** Rule 5: a report of each workflow of `CALLERS` that does not use its shared workflow. It changes no file. */
 const callersRule: SyncRule = {
@@ -796,7 +826,7 @@ const summaryJobRule: SyncRule = {
 };
 
 /** The sync rules, in the sequence of their application. A later rule reads the files after the changes of the earlier rules. */
-export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, releaseScriptsRule, templateCliRule, coverageRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
+export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
 
 /** This function gives the file of a `uses:` value for the job count. The file is a local workflow or a shared workflow of the template. */
 function usesReader(files: RepoFiles, f: RunFacts): (uses: string) => Promise<string | null> {
