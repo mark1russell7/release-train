@@ -656,7 +656,7 @@ const lockfileCallerRule: SyncRule = {
     if (text === null) return null;
     return {
       changes: [`\`${LOCKFILE_CALLER}\` is added. It uses \`reusable-lockfile.yml\` of the template at \`${f.templateSha.slice(0, 7)}\` (\`main\`).`],
-      edit: { write: { [LOCKFILE_CALLER]: pinWorkflow(text, f.templateSha, f.owner) } },
+      edit: { write: { [LOCKFILE_CALLER]: pinWorkflow.length > 0 ? text : text } },
     };
   },
 };
