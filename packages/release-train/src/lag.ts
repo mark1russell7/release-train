@@ -3,6 +3,7 @@ import { pool } from "./collect.ts";
 import type { FetchFn } from "./collect.ts";
 import { BLOCKED_LABEL, TRAIN_BRANCH, latestRuns } from "./apply.ts";
 import type { GitHub } from "./github.ts";
+import { endWarnings } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
 import { PIN_LIMIT_MS, pinRows } from "./pin-lag.ts";
 import type { PinRow, PinUnread } from "./pin-lag.ts";
@@ -97,6 +98,8 @@ export interface LagReport {
   idleHolds?: LagHold[];
   /** The holds that stop an update in one repository. A held update has no row, so these holds do not change the gate. */
   repoHolds?: LagHold[];
+  /** The warnings of the valid holds that end soon, at the time of the report. A warning does not change the gate. */
+  holdWarnings?: string[];
   /** The accounts that the run did not read, because they have no token. Their packages are not in the rows. */
   noRead?: string[];
   /** The pins of the template that miss a change of their surface. Absent: the run read no pin. */
@@ -603,7 +606,8 @@ export function applyHolds(report: LagReport, reading: HoldReading): LagReport {
     return held === undefined ? row : { ...row, held };
   });
   const idleHolds = reading.holds.filter((item) => item.repo === undefined && !rows.some((row) => row.held === item));
-  return { ...report, rows, holdFaults: reading.faults, idleHolds, repoHolds: reading.holds.filter((item) => item.repo !== undefined) };
+  const holdWarnings = endWarnings(reading.holds, new Date(report.generatedAt));
+  return { ...report, rows, holdFaults: reading.faults, idleHolds, repoHolds: reading.holds.filter((item) => item.repo !== undefined), holdWarnings };
 }
 
 /** This function tells if the gate fails: a row with no hold or a pin over its limit, or a fault of the hold list. */
@@ -665,6 +669,7 @@ export function lagSummary(r: LagReport): string {
   };
   const changeOf = (x: LagRow): string => `${x.firstChange.sha.slice(0, 7)} ${x.firstChange.title.replaceAll("|", "\\|")}`;
   if ((r.holdFaults ?? []).length > 0) lines.push("", "## Faults of the holds", "", ...(r.holdFaults ?? []).map((fault) => `- ${fault}`));
+  if ((r.holdWarnings ?? []).length > 0) lines.push("", "## Holds that end soon", "", ...(r.holdWarnings ?? []).map((warning) => `- ${warning}`));
   table("Over the limit", over);
   if (held.length > 0) {
     lines.push("", "## Held, over the limit", "", "| Package | npm | Branch | Days | Held to | Reason | First change |", "| --- | --- | --- | --- | --- | --- | --- |");
