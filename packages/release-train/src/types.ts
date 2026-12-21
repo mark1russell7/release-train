@@ -36,6 +36,18 @@ export interface Manifest {
 /** The root script that the train starts after the install of each update. Its file changes go into the train commit. */
 export const UPDATE_SCRIPT = "release-train:update";
 
+/** This pattern matches a workflow file of GitHub Actions. */
+export const WORKFLOW_FILE: RegExp = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+
+/**
+ * This function tells if a repository has CI: a workflow file of GitHub Actions in the paths of its tree. A push to a
+ * repository with no workflow file starts no CI run.
+ */
+export function hasCiWorkflow(paths: Iterable<string>): boolean {
+  for (const p of paths) if (WORKFLOW_FILE.test(p)) return true;
+  return false;
+}
+
 /** The scripts of a repository that the updater of the train starts, so a dry run can name them. */
 export interface RepoHooks {
   /** This value is true when the root `package.json` has the script `release-train:update`. */
@@ -84,6 +96,8 @@ export interface RepoSnapshot {
   pendingChangesets?: number;
   /** The git submodules in the folders of the workspace. A clone of the train has no submodules, so their packages are missing. */
   submodules?: string[];
+  /** True when the default branch has a workflow file of GitHub Actions. Not set: a snapshot from before the field. */
+  ci?: boolean;
   /** The versions that the open pull requests set. Not set: a snapshot from before the field, or a failed read. */
   pulls?: PullVersion[];
 }
@@ -168,6 +182,11 @@ export interface RepoInfo {
   pendingChangesets?: number;
   /** The git submodules in the folders of the workspace. */
   submodules?: string[];
+  /**
+   * False when the default branch has no workflow file of GitHub Actions. Then a push starts no CI run and is outside the
+   * limit of a run, and a pull request gets no check. Not set: not known, and a push counts.
+   */
+  ci?: boolean;
   /** The scripts of the repository that the updater starts. Absent: the repository has none of them. */
   hooks?: RepoHooks;
   /** The ranges that the repository keeps on purpose (`releaseTrain.keep` of its root package.json, keep.ts). Absent: none. */

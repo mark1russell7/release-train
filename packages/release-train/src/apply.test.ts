@@ -10,6 +10,7 @@ import {
   COMPARE_FILES_MAX,
   ERROR_MARK,
   MERGE_LABEL,
+  NO_CI_WAIT,
   OTHERS_MARK,
   RENOVATE_REBASE_BOX,
   RUN_MS,
@@ -1623,6 +1624,76 @@ describe("the pace of the update pushes", () => {
     const text = `${lines.join("\n")}\n${applySummary(pub)}\n${JSON.stringify(pub)}`;
     expect(text).not.toContain("secret");
     expect(applySummary(pub)).toContain("Waiting for a later run: 2. Public: a-repo. Count of private repositories: 1.");
+  });
+});
+
+/** A plan as `fan`, where each repository of `noCi` has no workflow file on its default branch. */
+function fanNoCi(names: readonly string[], noCi: readonly string[]) {
+  const repos = [
+    repo("tool-repo", { "": { name: "@ex/tool", version: "1.1.0" } }),
+    ...names.map((n) => ({ ...repo(n, { "": { name: n, private: true, devDependencies: { "@ex/tool": "^1.0.0" } } }, { resolved: { "": { "@ex/tool": "1.0.0" } } }), ci: !noCi.includes(n) })),
+  ];
+  return plan(buildGraph({ owner: OWNER, repos, npm: { "@ex/tool": npm("1.1.0") }, now: new Date("2026-01-01T00:00:00Z") }));
+}
+
+describe("a repository with no CI", () => {
+  const names = ["a-repo", "b-repo", "c-repo", "d-repo", "e-repo"];
+
+  it("keeps the flag of the snapshot in the plan", () => {
+    const p = fanNoCi(names, ["c-repo"]);
+    expect(p.repos.find((r) => r.name === "c-repo")?.ci).toBe(false);
+    expect(p.repos.find((r) => r.name === "a-repo")?.ci).toBe(true);
+    // A snapshot from before the field gives no flag, so its pushes count.
+    expect(fan(names).repos.find((r) => r.name === "a-repo")?.ci).toBeUndefined();
+  });
+
+  it("pushes a repository with no CI outside the limit of pushes, because its push starts no CI run", async () => {
+    const { gh } = memory(names);
+    const up = once();
+    const lines: string[] = [];
+    const r = await apply({ owner: OWNER, plan: fanNoCi(names, ["c-repo", "d-repo"]), gh, updater: up, dryRun: false, maxPushes: 2, now: slot(0), log: (l) => lines.push(l) });
+    expect([...up.pushed].sort()).toEqual(["a-repo", "b-repo", "c-repo", "d-repo"]);
+    expect(stateOf(r)).toEqual({ "a-repo": "opened", "b-repo": "opened", "c-repo": "opened", "d-repo": "opened", "e-repo": "waiting" });
+    expect(r.results.find((x) => x.repo === "c-repo")?.detail).toBe(NO_CI_WAIT);
+    expect(r.results.find((x) => x.repo === "a-repo")?.detail).toBe("The train merges it on green in a later run.");
+    expect(r.results.find((x) => x.repo === "e-repo")?.detail).toContain("This run pushed 2 branches, the most of one run");
+    // The log gives only a count, because the log of a run is public.
+    expect(lines).toContain("2 repositories of the plan have no CI workflow: their pushes are outside the limit of pushes, and their pull requests do not merge.");
+  });
+
+  it("counts the push of a repository with an unknown CI flag, as before", async () => {
+    const { gh } = memory(names);
+    const up = once();
+    await apply({ owner: OWNER, plan: fan(names), gh, updater: up, dryRun: false, maxPushes: 2, now: slot(0) });
+    expect(up.pushed).toEqual(["a-repo", "b-repo"]);
+  });
+
+  it("pushes each repository with no CI and at most the limit of the others (property over the sets and the limits)", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.subarray(names), fc.integer({ min: 0, max: 5 }), async (noCi, max) => {
+        const up = once();
+        await apply({ owner: OWNER, plan: fanNoCi(names, noCi), gh: memory(names).gh, updater: up, dryRun: false, maxPushes: max, now: slot(0) });
+        const withCi = up.pushed.filter((n) => !noCi.includes(n));
+        expect(withCi.length).toBe(Math.min(max, names.length - noCi.length));
+        for (const n of noCi) expect(up.pushed).toContain(n);
+      }),
+      { numRuns: 25, seed: 1221 },
+    );
+  });
+
+  it("tells that the pull request of a repository with no CI waits for a CI workflow", async () => {
+    const m = memory(["c-repo"]);
+    const p = fanNoCi(["c-repo"], ["c-repo"]);
+    await apply({ owner: OWNER, plan: p, gh: m.gh, updater: once(), dryRun: false, maxPushes: 2, now: slot(0) });
+    m.routes[`GET ${base}/c-repo/commits/sha10/check-runs`] = () => [200, { check_runs: [] }];
+    m.routes[`GET ${base}/c-repo/commits/sha10/status`] = () => [200, { state: "pending", total_count: 0 }];
+    const second = once();
+    second.pushed.push("c-repo");
+    const r = await apply({ owner: OWNER, plan: p, gh: m.gh, updater: second, dryRun: false, maxPushes: 2, now: slot(2) });
+    const row = r.results.find((x) => x.repo === "c-repo");
+    expect(row?.ci).toBe("none");
+    expect(row?.detail).toContain(NO_CI_WAIT);
+    expect(row?.detail).not.toContain("in a later run");
   });
 });
 

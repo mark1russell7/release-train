@@ -18,7 +18,7 @@ import { outsideLine, RateStop, readsOutside, refusalLine, routeLines } from "./
 import type { LagHold } from "./holds.ts";
 import { adoptWhy, moveSets } from "./plan.ts";
 import type { Action, ActionItem, Plan } from "./plan.ts";
-import { UPDATE_SCRIPT, type DepType, type LockKind, type RepoHooks } from "./types.ts";
+import { UPDATE_SCRIPT, hasCiWorkflow, type DepType, type LockKind, type RepoHooks } from "./types.ts";
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
 import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, releaseInFlight, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
@@ -639,6 +639,12 @@ export const BUSY_LIMIT = 30;
  * 6 jobs (CI, the scans, the reviews), so 5 pushes start approximately 30 jobs.
  */
 export const MAX_PUSHES = 5;
+
+/**
+ * The wait text of a pull request in a repository with no workflow file. No check starts, and the train merges only
+ * after a green CI. So the pull request waits until the repository gets a CI workflow.
+ */
+export const NO_CI_WAIT: string = "The repository has no CI workflow, so no check starts. The train merges only after a green CI: add a CI workflow to the repository.";
 
 /** The time between two scheduled runs of the train. The order of the pushes moves one place in this time. */
 export const RUN_MS: number = 30 * 60_000;
@@ -1360,6 +1366,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   }
   const sel = selectUpdates(o.plan, o.only ?? null, o.cascade ?? "all", flying, o.holds ?? []);
   const privateOf = new Map(o.plan.repos.map((r) => [r.name, r.private]));
+  /** The repositories of the plan with no workflow file on the default branch (`RepoInfo.ci`). A push to them starts no CI run. */
+  const noCi = new Set(o.plan.repos.filter((r) => r.ci === false).map((r) => r.name));
+  /** This function tells if a push to a repository starts CI: the repository has CI, or the push writes a workflow file. */
+  const startsCi = (repo: string, writesWorkflow = false): boolean => writesWorkflow || !noCi.has(repo);
   const scan = o.plan.repos.map((r) => r.name).filter((n) => !o.only || o.only.includes(n));
   const results = sofar.results;
   const result = (x: Omit<RepoResult, "private"> & { private?: boolean }): RepoResult => {
@@ -1627,11 +1637,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     // The merge starts CI as a push does, so it counts in the limit of pushes of the run.
     const done = caught.get(`${repo}#${pr.number}`);
     if (done !== undefined) return { ...done, pushed: false };
-    const wait = limitWait();
+    const wait = limitWait(repo);
     if (wait !== null) return { note: ` The merge of ${main} into the branch waits: ${wait}`, pushed: false, limited: true };
     const r = await gh.request("PUT", `${at(repo)}/pulls/${pr.number}/update-branch`, { expected_head_sha: pr.head.sha });
     if (r.ok) {
-      pushes += 1;
+      countPush(repo);
       return { note: ` The train merged ${main} into the branch, so CI runs again.`, pushed: true, limited: false };
     }
     return no(r.status === 422 ? conflict : ` The update of the branch failed (HTTP ${r.status}).`);
@@ -1855,7 +1865,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     await ensureLabels(repo);
     if (!hasLabel(pr, TRAIN_LABEL)) await gh.request("POST", `${at(repo)}/issues/${pr.number}/labels`, { labels: [TRAIN_LABEL] });
     const autoMerge = await disableAutoMerge(pr, repo);
-    const how = "The train merges it on green in a later run.";
+    // A repository with no CI gets no check, so its pull request waits for a CI workflow, not for a later run.
+    const how = noCi.has(repo) ? NO_CI_WAIT : "The train merges it on green in a later run.";
     if (state === "opened" || state === "updated") {
       result({ ...p.common, state, pr: prRef(pr), autoMerge, ci: "none", detail: `${how}${p.note}` });
       return;
@@ -2195,9 +2206,16 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const runStart = (o.now ?? new Date()).toISOString();
   const slot = Math.floor((o.now ?? new Date()).getTime() / RUN_MS);
   let pushes = 0;
-  /** This function gives the reason why a push waits for the limit of pushes, or null when it can push. */
-  const limitWait = (): string | null =>
-    o.maxPushes !== undefined && pushes >= o.maxPushes ? `This run pushed ${pushes} branches, the most of one run, because the runners are shared. A later run pushes this one.` : null;
+  /**
+   * This function gives the reason why a push to a repository waits for the limit of pushes, or null when it can push. The
+   * limit protects the shared runners, so it holds only a push that starts CI (refer to `startsCi`).
+   */
+  const limitWait = (repo: string, writesWorkflow = false): string | null =>
+    startsCi(repo, writesWorkflow) && o.maxPushes !== undefined && pushes >= o.maxPushes ? `This run pushed ${pushes} branches, the most of one run, because the runners are shared. A later run pushes this one.` : null;
+  /** This function counts a push in the limit of the run. A push that starts no CI run does not count. */
+  const countPush = (repo: string, writesWorkflow = false): void => {
+    if (startsCi(repo, writesWorkflow)) pushes += 1;
+  };
   /**
    * This map holds the merges of the default branch into labeled pull requests in the queue of this run. The key is
    * `repo#number`, and the value is the outcome of the merge. The function catchUp gives its text later, with no second merge.
@@ -2219,6 +2237,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const fullName = (repo: string): string => `${accountOf(repo)}/${repo}`;
   const firstRepos = new Set(o.plan.repos.filter((r) => !r.private && (o.first ?? []).includes(fullName(r.name))).map((r) => r.name));
   const isFirst = (repo: string): boolean => firstRepos.has(repo);
+  // A count only: the log of a run is public.
+  if (pacing && noCi.size > 0) log(`${noCi.size === 1 ? "1 repository" : `${noCi.size} repositories`} of the plan have no CI workflow: their pushes are outside the limit of pushes, and their pull requests do not merge.`);
   if (pacing && (o.first ?? []).length > 0) {
     const names = [...firstRepos].map(fullName).sort();
     const other = (o.first ?? []).length - names.length;
@@ -2528,14 +2548,14 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const target = { repo: u.repo, private: u.private, branch: TRAIN_BRANCH, defaultBranch: meta.default_branch, pr: existing };
       // A branch with no candidate always gets a push from the strict rule. When the limit of the run holds that push, it
       // is held before the rules, so the mode shadow reads no fact for it.
-      const heldFirst: HeldCause | null = !existing && !urgent && limitWait() !== null ? "limit" : null;
+      const heldFirst: HeldCause | null = !existing && !urgent && limitWait(u.repo) !== null ? "limit" : null;
       const step = await candidateStep(mode, "update", common, target, meta, { fingerprint: u.fingerprint, items: candidateItems(u.items) }, urgent, record, heldFirst);
       if (step.done) return;
       const act = step.act;
       const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch, TRAIN_BRANCH);
       // A branch with these changes on the current default branch needs no push.
       const due = act !== null || !existing || rebuild || bodyFingerprint(existing.body) !== u.fingerprint;
-      const wait = urgent ? null : limitWait();
+      const wait = urgent ? null : limitWait(u.repo);
       // A commit of another author on the branch: the push waits, so it does not drop that commit. The retry label lets a person ask for a new build.
       const others = existing && due && wait === null && !act?.removeLabel ? await othersHold(u.repo, existing, meta.default_branch, mode) : null;
       if (existing && others !== null) {
@@ -2545,7 +2565,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       if (o.dryRun && (wait === null || !due)) {
         const hooks = plannedHooks(o.plan.repos.find((x) => x.name === u.repo)?.hooks, u);
         const what =!existing ? "The run opens a pull request" : due ? `The run updates PR #${existing.number}` : `The run keeps PR #${existing.number}`;
-        if (due && !urgent) pushes += 1;
+        if (due && !urgent) countPush(u.repo);
         result({ ...common, state: "planned", pr: prRef(existing), autoMerge: null, ci: null, detail: `${what} for ${u.items.length === 0 ? "the pnpm settings" : `${u.items.length} ${u.items.length === 1 ? "change" : "changes"}`}${u.items.length > 0 && u.ageScopes ? " and the pnpm settings" : ""}${u.releases?.length ? `, with the release of ${u.releases.map((x) => x.name).join(", ")}` : ""}.${hooks.length > 0 ? ` It starts ${hooks.join(", then ")}.` : ""}` });
         return;
       }
@@ -2570,7 +2590,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       }
       const urgentDeps = [...new Set(u.items.map((i) => i.dep).filter((dep) => urgentNames.has(dep)))];
       const r = await o.updater.update(urgent ? { ...u, urgentDeps } : u, { defaultBranch: meta.default_branch, rebuild });
-      if (r.status === "pushed" && !urgent) pushes += 1;
+      if (r.status === "pushed" && !urgent) countPush(u.repo);
       if (r.status === "failed") {
         record.cause = "error";
         result({ ...common, state: "error", pr: prRef(existing), autoMerge: null, ci: null, detail: `The update failed: ${r.error ?? "unknown error"}` });
@@ -2711,8 +2731,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         const target = { repo, private: isPrivate, branch: SYNC_BRANCH, defaultBranch: meta.default_branch, pr: existing };
         // A branch with no candidate always gets a push from the strict rule. When the limit of the run or the busy runners
         // hold that push, it is held before the rules, so the mode shadow reads no fact for it. The wait is read one time.
+        // A sync that writes a workflow file starts CI also in a repository with no CI, so its push counts.
+        const writesWorkflow = hasCiWorkflow(Object.keys(planned.writes));
         const waitOf = async (): Promise<{ wait: string | null; cause: HeldCause | null }> => {
-          const limit = limitWait();
+          if (!startsCi(repo, writesWorkflow)) return { wait: null, cause: null };
+          const limit = limitWait(repo, writesWorkflow);
           if (limit !== null) return { wait: limit, cause: "limit" };
           const busy = await busyWait(repo);
           return { wait: busy, cause: busy !== null ? "busy" : null };
@@ -2754,7 +2777,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         if (firstMerge && existing && (await keepBuild(existing))) return;
         if (o.dryRun) {
           const what = existing ? `The run updates PR #${existing.number}` : "The run opens a pull request";
-          if (!same) pushes += 1;
+          if (!same) countPush(repo, writesWorkflow);
           result({ ...commonOf(planned), state: "planned", pr: prRef(existing), autoMerge: null, ci: null, detail: `${what} for the template sync: ${applied(planned).join(", ")}.` });
           return;
         }
@@ -2763,7 +2786,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
           // The branch has these changes already: no clone and no push.
           r = { status: "same", sha: existing.head.sha, result: planned, tool: null, error: null };
         } else {
-          pushes += 1;
+          countPush(repo, writesWorkflow);
           const ctx = { defaultBranch: meta.default_branch, rebuild };
           r = await s.updater.sync({ repo, facts, workflows, rules }, ctx);
           if (r.status === "workflows-denied" && workflows) {

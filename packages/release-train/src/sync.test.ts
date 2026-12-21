@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { addSummaryJob, withOneJob } from "@mark1russell7/conventions";
-import { BUSY_LIMIT, RUN_MS, TRAIN_LABEL, apply, applySummary, bodyFingerprint, busyRunners, publicReport, syncKeepsBuild, syncPrBody } from "./apply.ts";
+import { BUSY_LIMIT, NO_CI_WAIT, RUN_MS, TRAIN_LABEL, apply, applySummary, bodyFingerprint, busyRunners, publicReport, syncKeepsBuild, syncPrBody } from "./apply.ts";
 import type { Updater } from "./apply.ts";
 import { CANDIDATE_POLICY } from "./candidate-policy.ts";
 import type { FetchFn } from "./collect.ts";
@@ -1065,6 +1065,25 @@ describe("apply with the template sync", () => {
       expect(free.up.jobs).toHaveLength(1);
       expect(free.r.results[0]).toMatchObject({ state: "opened" });
     }
+  });
+
+  it("pushes the sync of a repository with no CI outside the limit and the busy runners, unless the sync writes a workflow", async () => {
+    const run = async (workflows: "yes" | "no") => {
+      const { gh } = server(repoRoutes("demo-repo"));
+      const up = syncer([]);
+      const p = onePlan("demo-repo");
+      for (const r of p.repos) r.ci = false;
+      const r = await apply({ owner: OWNER, plan: p, gh, updater: noUpdates, dryRun: false, sync: { updater: up, facts: runFacts(), workflows }, maxPushes: 0, runnersBusy: async () => BUSY_LIMIT });
+      return { up, r };
+    };
+    const free = await run("no");
+    expect(free.up.jobs).toHaveLength(1);
+    expect(free.r.results[0]).toMatchObject({ kind: SYNC_KIND, state: "opened" });
+    expect(free.r.results[0]?.detail).toContain(NO_CI_WAIT);
+    // The sync writes a workflow file, so its push starts CI: the limit holds it.
+    const pins = await run("yes");
+    expect(pins.up.jobs).toEqual([]);
+    expect(pins.r.results[0]).toMatchObject({ kind: SYNC_KIND, state: "waiting", paced: true });
   });
 
   it("shares one limit with the update pushes, and the longer wait goes first in each slot", async () => {
