@@ -24,7 +24,7 @@ export function changesetName(exists: (name: string) => boolean, fingerprint: st
 import { parseNpmLock, parsePnpmLock } from "./parse.ts";
 import { SYNC_BRANCH, syncCommitMessage, syncRepo, workflowsRefused } from "./sync.ts";
 import type { RepoFiles, SyncJob, SyncPush, SyncResult, SyncUpdater } from "./sync.ts";
-import { UPDATE_SCRIPT, type LockKind, type Resolved } from "./types.ts";
+import { UPDATE_SCRIPT, manifestKey, type LockKind, type Resolved } from "./types.ts";
 import { FIX_TEXT, fixCommitMessage, fixFingerprint, fixTrailer, parseFixMarks, patchTarget } from "./version-fix.ts";
 import type { FixDone, FixJob, FixMark, FixResult, VersionFixer } from "./version-fix.ts";
 
@@ -62,7 +62,10 @@ export function replaceRange(spec: string, range: string, newRange: string): str
 /** The keys that an assignment must not write: they name the prototype of an object, not a dependency. */
 const UNSAFE_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
-/** This function changes the ranges of the breaking items in the `package.json` text of one folder. It keeps the indent. */
+/**
+ * This function changes the ranges of the breaking items in the `package.json` text of one folder. It keeps the indent.
+ * The field `dep` of an edit is the key of the dependency in the manifest: for an npm alias it is the alias.
+ */
 export function editManifest(text: string, edits: readonly { type: string; dep: string; range: string; newRange: string }[]): { text: string; failed: string[] } {
   const m = JSON.parse(text) as Record<string, Record<string, string> | undefined>;
   const failed: string[] = [];
@@ -879,10 +882,11 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         const lockFile = u.lockKind === "pnpm" ? "pnpm-lock.yaml" : u.lockKind === "npm" ? "package-lock.json" : null;
         const paths = [...new Set(u.items.map((i) => i.path))];
         const names = [...new Set(u.items.map((i) => i.dep))];
+        const keys = [...new Set(u.items.map((i) => manifestKey(i)))];
         const read = (): Resolved => {
           if (!lockFile || !existsSync(join(dir, lockFile))) return {};
           const text = readFileSync(join(dir, lockFile), "utf8");
-          return u.lockKind === "pnpm" ? parsePnpmLock(text) : parseNpmLock(text, paths, names);
+          return u.lockKind === "pnpm" ? parsePnpmLock(text) : parseNpmLock(text, paths, keys);
         };
         const before = read();
         /** This function changes ranges in the manifests. It gives the "path|dep" keys that it could not change. */
@@ -899,18 +903,18 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         const notPlanRange = (keys: Iterable<string>): string =>
           `The range of ${[...keys].map((k) => `${k.split("|")[1]} in ${k.split("|")[0] || "."}/package.json`).join(", ")} is not the range of the plan.`;
         const breaking = u.items.filter((i) => i.newRange);
-        const inRange = [...new Set(u.items.filter((i) => !i.newRange).map((i) => i.dep))];
+        const inRange = [...new Set(u.items.filter((i) => !i.newRange).map((i) => manifestKey(i)))];
         if (u.lockKind === "pnpm") {
           // First each range gets the exact target version, so pnpm resolves only these packages, to the version of the plan.
           // Then each range gets its final value, and pnpm keeps the locked version. `pnpm update` also updates the
           // dependencies of each package, so the train uses it only for a range that it cannot change (for example `catalog:`).
-          const failed = editAll(u.items.map((i) => ({ path: i.path, type: i.type, dep: i.dep, range: i.range, newRange: i.to })));
-          const failedBreaking = breaking.filter((i) => failed.has(`${i.path}|${i.dep}`)).map((i) => `${i.path}|${i.dep}`);
+          const failed = editAll(u.items.map((i) => ({ path: i.path, type: i.type, dep: manifestKey(i), range: i.range, newRange: i.to })));
+          const failedBreaking = breaking.filter((i) => failed.has(`${i.path}|${manifestKey(i)}`)).map((i) => `${i.path}|${manifestKey(i)}`);
           if (failedBreaking.length > 0) return fail(notPlanRange(failedBreaking));
           await sh("pnpm", ["install", "--lockfile-only"], "pnpm install --lockfile-only");
-          const done = u.items.filter((i) => !failed.has(`${i.path}|${i.dep}`));
-          editAll(done.map((i) => ({ path: i.path, type: i.type, dep: i.dep, range: i.to, newRange: i.newRange ?? i.range })));
-          const rest = [...new Set(u.items.filter((i) => failed.has(`${i.path}|${i.dep}`)).map((i) => `${i.dep}@${i.to}`))];
+          const done = u.items.filter((i) => !failed.has(`${i.path}|${manifestKey(i)}`));
+          editAll(done.map((i) => ({ path: i.path, type: i.type, dep: manifestKey(i), range: i.to, newRange: i.newRange ?? i.range })));
+          const rest = [...new Set(u.items.filter((i) => failed.has(`${i.path}|${manifestKey(i)}`)).map((i) => `${i.dep}@${i.to}`))];
           if (rest.length > 0) {
             const recursive = existsSync(join(dir, "pnpm-workspace.yaml")) ? ["-r"] : [];
             await sh("pnpm", ["update", ...recursive, "--lockfile-only", "--no-save", ...rest], "pnpm update --lockfile-only");
@@ -921,13 +925,13 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         } else if (u.lockKind === "npm") {
           const v = await run("npm", ["--version"], { cwd: dir, env });
           tool = `npm ${v.stdout.trim() || "?"}`;
-          const failed = editAll(breaking.map((i) => ({ path: i.path, type: i.type, dep: i.dep, range: i.range, newRange: i.newRange ?? i.range })));
+          const failed = editAll(breaking.map((i) => ({ path: i.path, type: i.type, dep: manifestKey(i), range: i.range, newRange: i.newRange ?? i.range })));
           if (failed.size > 0) return fail(notPlanRange(failed));
           const quiet = ["--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"];
           if (breaking.length > 0) await sh("npm", ["install", ...quiet], "npm install --package-lock-only");
           if (inRange.length > 0) await sh("npm", ["update", ...quiet, ...inRange], "npm update --package-lock-only");
         } else {
-          const failed = editAll(breaking.map((i) => ({ path: i.path, type: i.type, dep: i.dep, range: i.range, newRange: i.newRange ?? i.range })));
+          const failed = editAll(breaking.map((i) => ({ path: i.path, type: i.type, dep: manifestKey(i), range: i.range, newRange: i.newRange ?? i.range })));
           if (failed.size > 0) return fail(notPlanRange(failed));
         }
         // 1b. The version fix of the train (version-fix.ts) can add a PATCH to the branch. A new build of the branch keeps
@@ -960,11 +964,11 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         // 5. The check: each item must have its target version in the lockfile.
         const unresolved = lockFile
           ? [...new Set(u.items.filter((i) => {
-              const v = after[i.path]?.[i.dep];
+              const v = after[i.path]?.[manifestKey(i)];
               return !(v && semver.valid(v) && semver.gte(v, i.to));
             }).map((i) => i.dep))]
           : [];
-        const changes = lockChanges(before, after, new Set(u.items.map((i) => `${i.path}|${i.dep}`)));
+        const changes = lockChanges(before, after, new Set(u.items.map((i) => `${i.path}|${manifestKey(i)}`)));
         const status = await sh("git", ["status", "--porcelain"], "git status");
         if (status.stdout.trim() === "" && unresolved.length === 0) return { status: "no-change", sha: null, changes, unresolved, young, tool, error: null, releases };
         if (status.stdout.trim() === "" || (lockFile && names.length > 0 && unresolved.length === names.length)) return { status: "unresolved", sha: null, changes, unresolved, young, tool, error: null, releases };
@@ -976,7 +980,7 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         const msg = [
           subject,
           "",
-          ...u.items.map((i) => `- ${i.dep} in ${i.path || "."}: ${i.newRange ? `${i.range} -> ${i.newRange}` : i.range}, lockfile -> ${after[i.path]?.[i.dep] ?? i.to}`),
+          ...u.items.map((i) => `- ${i.dep} in ${i.path || "."}: ${i.newRange ? `${i.range} -> ${i.newRange}` : i.range}, lockfile -> ${after[i.path]?.[manifestKey(i)] ?? i.to}`),
           ...releases.map((r) => `- release ${r.name}: ${r.from} -> ${r.to} (${r.type}, ${r.via === "changeset" ? "changeset" : "package.json"})`),
           ...(hooks.ran.length > 0 ? [`- version script: ${hooks.ran.map((p) => `${p}/package.json`).join(", ")}`] : []),
           ...(own.ran ? [`- script ${UPDATE_SCRIPT} of package.json${own.added.length > 0 ? `, new files: ${own.added.join(", ")}` : ""}`] : []),

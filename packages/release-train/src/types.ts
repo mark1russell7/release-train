@@ -138,10 +138,23 @@ export interface Importer {
   repoPrivate: boolean;
 }
 
+/**
+ * This function gives the key of a change in the manifest and in the lockfile.
+ * The key is the field `key` of an npm alias. Without it, the key is the name of the dependency.
+ */
+export function manifestKey(item: { dep: string; key?: string | undefined }): string {
+  return item.key ?? item.dep;
+}
+
 /** A dependency of an importer on a package of the owner. */
 export interface Edge {
   from: string;
   fromName: string | null;
+  /**
+   * The key of the dependency in the manifest. It is the name of the target. For an npm alias it is the alias, as in
+   * "core-alias": "npm:@ex/core@^1.0.0". The edit of the manifest and the lockfile use this key.
+   */
+  key: string;
   to: string;
   type: DepType;
   spec: string;
