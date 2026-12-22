@@ -678,7 +678,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
     const accountOf = accountOfRepos(o.owner, data.repos);
     // The updater writes the commits with this author, and apply reads it to find a commit of another author on a branch.
     const author = parseAuthor(o.author);
-    const updater = gitUpdater({ owner: o.owner, token: tok, accounts, accountOf, author, fetch: guard.fetch });
+    const updater = gitUpdater({ owner: o.owner, token: tok, accounts, accountOf, author, fetch: guard.fetch, log });
     const facts = o.sync ? await syncFacts({ gh, owner: o.owner, fetch: guard.fetch }) : null;
     const urgentList = urgent !== undefined ? urgent : await urgentNames(o, gh, log);
     const planned = guard.stopped();

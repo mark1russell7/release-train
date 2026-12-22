@@ -7,6 +7,8 @@ import { addChangelogSection, changesetText, decideBump, decisionBreaks, setMani
 import { ageExcludeAdd, ageRuleEdit, globMatch, ownScopes } from "./settings.ts";
 import type { LockChange, ReleaseDone, RepoUpdate, UpdateResult, Updater, YoungItem } from "./apply.ts";
 import type { FetchFn } from "./collect.ts";
+import type { Clock } from "@mark1russell7/service";
+import { tarballWait } from "./tarballs.ts";
 import type { AccountOf, Accounts } from "./accounts.ts";
 import { TRAIN_BRANCH } from "./apply.ts";
 
@@ -174,6 +176,10 @@ export interface GitUpdaterOptions {
   fetch?: FetchFn;
   registry?: string;
   now?: () => number;
+  /** This clock waits between the requests for a tarball that is not ready. Tests give a clock that does not wait. */
+  clock?: Clock;
+  /** This function gets the lines of the wait for the tarballs. */
+  log?: (line: string) => void;
 }
 
 function readText(file: string): string {
@@ -373,6 +379,13 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
     packuments.set(dep, p);
     return p;
   };
+  const missingTarballs = tarballWait({
+    fetch: f,
+    registry,
+    tarballOf: async (dep, version) => (await packument(dep)).versions?.[version]?.dist?.tarball,
+    ...(o.log ? { log: o.log } : {}),
+    ...(o.clock ? { clock: o.clock } : {}),
+  });
   const publishTimes = async (dep: string): Promise<Record<string, string>> => (await packument(dep)).time ?? {};
   /** This function reads the typed files of a published version. It gives null when npm does not give them. */
   const publishedTypes = async (name: string, version: string): Promise<Map<string, string> | null> => {
@@ -822,6 +835,11 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         const young = [...youngBy.values()];
         const u: RepoUpdate = { ...u0, items: u0.items.filter((i) => !youngBy.has(i.dep)) };
         if (u.items.length === 0 && !settingsChanged) return { status: "young", sha: null, changes: [], unresolved: [], young, tool, error: null };
+
+        // The registry can list a version before its tarball is ready, and then CI cannot install it. The whole update waits:
+        // an update with a part of its items keeps the fingerprint of the plan, so a later run does not add the other items.
+        const notReady = await missingTarballs(u.items.map((i) => ({ dep: i.dep, version: i.to })));
+        if (notReady.length > 0) return { status: "tarball", sha: null, changes: [], unresolved: [], young, tarballs: notReady, tool, error: null };
 
         // The cascade: each published package with a breaking range change gets its version bump in the same commit.
         // The public types decide the release type. A repository with changesets gets a changeset, else a new version.

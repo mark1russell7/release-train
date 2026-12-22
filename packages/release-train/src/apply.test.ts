@@ -1058,6 +1058,18 @@ ${RENOVATE_REBASE_BOX} If you want to rebase/retry this PR, check this box`,
     expect(String(patch?.body?.["body"])).toContain("release-train:closed-by-train");
   });
 
+  it("waits and keeps the open pull request when the tarball of a version is not ready", async () => {
+    const { gh, calls } = server({
+      [`GET ${base}/lib-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(4, "lib-repo")] : []],
+      [`GET ${base}/lib-repo/pulls/4`]: () => [200, pull(4, "lib-repo")],
+      [`GET ${base}/lib-repo`]: meta,
+    });
+    const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: updater({ status: "tarball", sha: null, tarballs: ["@ex/core@2.0.0"] }), dryRun: false, only: ["lib-repo"] });
+    expect(r.results[0]).toMatchObject({ state: "waiting", detail: "It waits for the tarball of @ex/core@2.0.0 on npm." });
+    expect(r.results[0]?.pr).not.toBeNull();
+    expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
+  });
+
   it("opens a pull request again that the train closed itself", async () => {
     const fp = selectUpdates(fixture(), ["lib-repo"]).ready[0]?.fingerprint;
     const body = `x <!-- release-train:fingerprint=${fp} -->\n<!-- release-train:closed-by-train -->`;
@@ -2303,7 +2315,7 @@ describe("gitUpdater with pnpm", () => {
       if (cmd === "pnpm" && args[0] === "install") seen.push(specs(opts.cwd));
       return { code: 0, stdout: cmd === "pnpm" && args[0] === "--version" ? "10.0.0\n" : "", stderr: "" };
     };
-    const up = gitUpdater({ owner: OWNER, token: "t", author: { name: "a", email: "a@b" }, run });
+    const up = gitUpdater({ owner: OWNER, token: "t", author: { name: "a", email: "a@b" }, run, fetch: async () => new Response("{}", { status: 200 }) });
     await up.update(pnpmU, { defaultBranch: "main", rebuild: false });
     expect(cmds.some((c) => c.startsWith("pnpm update"))).toBe(false);
     expect(cmds.filter((c) => c.startsWith("pnpm install"))).toEqual([
