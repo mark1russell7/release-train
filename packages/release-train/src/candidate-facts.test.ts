@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import { candidateReader, stuckCi } from "./candidate-facts.ts";
 import type { CandidateTarget } from "./candidate-facts.ts";
 import { COMPARE_FILES_MAX } from "./apply.ts";
+import { BEHIND_MERGE_POLICY } from "./behind-merge.ts";
+import type { BehindMergePolicy } from "./behind-merge.ts";
 import { CANDIDATE_POLICY, decideWith } from "./candidate-policy.ts";
 import type { CandidateFacts, CandidatePolicy } from "./candidate-policy.ts";
 import type { FetchFn } from "./collect.ts";
@@ -37,9 +39,13 @@ const target = (over: Partial<CandidateTarget> = {}): CandidateTarget => ({
   ...over,
 });
 
-const reader = (routes: Record<string, Handler>, policy: CandidatePolicy = CANDIDATE_POLICY) => {
+const reader = (routes: Record<string, Handler>, policy: CandidatePolicy = CANDIDATE_POLICY, behind: BehindMergePolicy | null = BEHIND_MERGE_POLICY) => {
   const s = server(routes);
-  return { ...s, r: candidateReader(s.gh, OWNER, policy, NOW, ["release-train/update", "release-train/template"]) };
+  const sleeps: number[] = [];
+  const sleep = async (ms: number): Promise<void> => {
+    sleeps.push(ms);
+  };
+  return { ...s, sleeps, r: candidateReader(s.gh, OWNER, policy, NOW, ["release-train/update", "release-train/template"], { policy: behind, sleep }) };
 };
 
 describe("stuckCi", () => {
@@ -97,33 +103,48 @@ describe("candidateReader", () => {
     expect(r.requests()).toBe(3);
   });
 
-  it("reads mergeable and behind, and keeps the comparison for the surface", async () => {
-    const { r, calls } = reader({
-      [`GET ${base}/data-repo/pulls/7`]: () => [200, { mergeable: false }],
-      [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 4, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/data-repo/compare/mb1...main`]: () => [200, { files: [{ filename: "src/index.ts" }] }],
-    });
-    expect(await r.read("mergeable", target())).toEqual({ mergeable: false });
+  /** The routes of a candidate that the rule of behind-merge.ts merges: 4 behind on a base 2 hours old. */
+  const behindRoutes = (over: { files?: string[]; mergeable?: (boolean | null)[]; baseAt?: string } = {}): Record<string, Handler> => {
+    let n = 0;
+    const answers = over.mergeable ?? [true];
+    return {
+      [`GET ${base}/data-repo/pulls/7`]: () => [200, { mergeable: answers[Math.min(n++, answers.length - 1)], merge_commit_sha: "tm1" }],
+      [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 4, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1", commit: { committer: { date: over.baseAt ?? iso(NOW - 2 * H) } } }, base_commit: { sha: "main1" } }],
+      [`GET ${base}/data-repo/compare/mb1...main1`]: () => [200, { files: (over.files ?? ["src/index.ts"]).map((filename) => ({ filename })) }],
+      [`GET ${base}/data-repo/commits/tm1`]: () => [200, { parents: [{ sha: "main1" }, { sha: "sha7" }] }],
+    };
+  };
+
+  it("reads mergeable and behind, and keeps the comparison for the rule of behind-merge.ts", async () => {
+    const { r, calls } = reader(behindRoutes());
+    expect(await r.read("mergeable", target())).toEqual({ mergeable: true });
     expect(await r.read("behind", target())).toEqual({ behind: 4 });
-    expect(await r.read("surface", target())).toEqual({ surfaceChanged: false });
+    expect(await r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: true, code: "behind-merge" } });
     expect(calls.filter((c) => c.includes("/compare/main...sha7"))).toHaveLength(1);
-    expect(r.requests()).toBe(3);
+    // The pull request 2 times, the 2 comparisons and the test merge.
+    expect(r.requests()).toBe(5);
   });
 
-  it("finds a change of the surface, also through the lockfile", async () => {
-    const { r } = reader({
-      [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 4, files: [{ filename: "pnpm-lock.yaml" }], merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/data-repo/compare/mb1...main`]: () => [200, { files: [{ filename: ".npmrc" }] }],
-    });
-    expect(await r.read("surface", target())).toEqual({ surfaceChanged: true });
+  it("gives the no of the rule for an install file of the commits behind, also when the candidate does not change it", async () => {
+    const { r } = reader(behindRoutes({ files: ["src/a.ts", "packages/other/package.json"] }));
+    expect(await r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: false, code: "blocked-file", files: ["packages/other/package.json"] } });
+    expect(await reader(behindRoutes({ baseAt: iso(NOW - 25 * H) })).r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: false, code: "too-old" } });
   });
 
-  it("counts a failed read of the surface as a change", async () => {
-    const { r } = reader({ [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 4, files: [], merge_base_commit: { sha: "mb1" } }] });
-    expect(await r.read("surface", target())).toEqual({ surfaceChanged: true });
+  it("reads a null mergeable state from GitHub again, and not from the responses of the run", async () => {
+    const { r, sleeps } = reader(behindRoutes({ mergeable: [null, null, true] }));
+    expect(await r.read("mergeable", target())).toEqual({ mergeable: null });
+    expect(await r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: true } });
+    expect(sleeps).toEqual([BEHIND_MERGE_POLICY.mergeableWaitMs]);
+  });
+
+  it("does not merge a candidate after a failed read, and gives null with no policy of the rule", async () => {
     const failed = reader({});
     expect(await failed.r.read("behind", target())).toEqual({ behind: null });
-    expect(await failed.r.read("surface", target())).toEqual({ surfaceChanged: true });
+    expect(await failed.r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: false, code: "base-age-no-read" } });
+    const none = reader(behindRoutes(), CANDIDATE_POLICY, null);
+    expect(await none.r.read("behindMerge", target())).toEqual({ behindMerge: null });
+    expect(none.calls).toEqual([]);
   });
 
   it("counts the runs of other branches", async () => {
@@ -150,51 +171,22 @@ describe("candidateReader", () => {
     expect(calls.some((c) => c.includes("/jobs"))).toBe(false);
   });
 
-  it("marks a surface read with a list that GitHub cut", async () => {
-    const many = Array.from({ length: COMPARE_FILES_MAX }, (_, i) => ({ filename: `src/f${i}.ts` }));
-    const head = reader({
-      [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 4, files: many, merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/data-repo/compare/mb1...main`]: () => [200, { files: [{ filename: "docs/a.md" }] }],
-    });
-    expect(await head.r.read("surface", target())).toEqual({ surfaceChanged: true, surfaceCut: true });
-    const main = reader({
-      [`GET ${base}/data-repo/compare/main...sha7`]: () => [200, { behind_by: 4, files: [{ filename: "src/a.ts" }], merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/data-repo/compare/mb1...main`]: () => [200, { files: many }],
-    });
-    expect(await main.r.read("surface", target())).toEqual({ surfaceChanged: true, surfaceCut: true });
-  });
-
-  describe("a surface read when GitHub cut the list of the default branch", () => {
-    const many = Array.from({ length: COMPARE_FILES_MAX }, (_, i) => ({ filename: `src/f${i}.ts` }));
+  it("reads the git trees when GitHub cut the list of the commits behind", async () => {
+    const many = Array.from({ length: COMPARE_FILES_MAX }, (_, i) => `src/f${i}.ts`);
     const blob = (path: string, sha: string) => ({ path, mode: "100644", type: "blob", sha });
-    const routes = (mainTree: [number, unknown], mainFiles = many) => ({
-      [`GET ${base}/data-repo/compare/main...sha7`]: (): [number, unknown] => [200, { behind_by: 400, files: [{ filename: "package.json" }, { filename: "pnpm-lock.yaml" }], merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/data-repo/compare/mb1...main`]: (): [number, unknown] => [200, { files: mainFiles }],
-      [`GET ${base}/data-repo/git/trees/mb1`]: (): [number, unknown] => [200, { tree: [blob("package.json", "p1"), blob("pnpm-lock.yaml", "l1"), { path: "src", mode: "040000", type: "tree", sha: "s1" }], truncated: false }],
-      [`GET ${base}/data-repo/git/trees/main`]: (): [number, unknown] => mainTree,
+    const tree = (lock: string, src: string): [number, unknown] => [200, { tree: [blob("pnpm-lock.yaml", lock), { path: "src", mode: "040000", type: "tree", sha: src }], truncated: false }];
+    const trees = (main: [number, unknown]): Record<string, Handler> => ({
+      ...behindRoutes({ files: many }),
+      [`GET ${base}/data-repo/git/trees/mb1`]: () => tree("l1", "s1"),
+      [`GET ${base}/data-repo/git/trees/main1`]: () => main,
+      [`GET ${base}/data-repo/git/trees/s1`]: () => [200, { tree: [blob("f0.ts", "a1")] }],
+      [`GET ${base}/data-repo/git/trees/s2`]: () => [200, { tree: [blob("f0.ts", "a2")] }],
     });
-
-    it("gives no change when the surface files have the same blobs, with 2 reads of the trees", async () => {
-      const { r, calls } = reader(routes([200, { tree: [blob("package.json", "p1"), blob("pnpm-lock.yaml", "l1"), { path: "src", mode: "040000", type: "tree", sha: "s2" }], truncated: false }]));
-      expect(await r.read("surface", target())).toEqual({ surfaceChanged: false });
-      expect(calls.filter((c) => c.includes("/git/trees/"))).toHaveLength(2);
-    });
-
-    it("gives a real change when a surface file has a new blob", async () => {
-      const { r } = reader(routes([200, { tree: [blob("package.json", "p1"), blob("pnpm-lock.yaml", "l2")], truncated: false }]));
-      expect(await r.read("surface", target())).toEqual({ surfaceChanged: true });
-    });
-
-    it("gives a real change with no read of the trees when the part of the list that GitHub gave has a surface file", async () => {
-      const { r, calls } = reader(routes([500, { message: "no" }], [...many.slice(1), { filename: ".npmrc" }]));
-      expect(await r.read("surface", target())).toEqual({ surfaceChanged: true });
-      expect(calls.some((c) => c.includes("/git/trees/"))).toBe(false);
-    });
-
-    it("keeps the cut read when a read of the trees failed or GitHub cut a tree", async () => {
-      expect(await reader(routes([500, { message: "no" }])).r.read("surface", target())).toEqual({ surfaceChanged: true, surfaceCut: true });
-      expect(await reader(routes([200, { tree: [], truncated: true }])).r.read("surface", target())).toEqual({ surfaceChanged: true, surfaceCut: true });
-    });
+    const clean = reader(trees(tree("l1", "s2")));
+    expect(await clean.r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: true } });
+    expect(clean.calls.filter((c) => c.includes("/git/trees/"))).toHaveLength(4);
+    expect(await reader(trees(tree("l2", "s2"))).r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: false, code: "blocked-file", files: ["pnpm-lock.yaml"] } });
+    expect(await reader(trees([500, { message: "no" }])).r.read("behindMerge", target())).toMatchObject({ behindMerge: { merge: false, code: "main-files-cut" } });
   });
 
   it("reads the last push from the head commit of the open pull request", async () => {
