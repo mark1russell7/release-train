@@ -1185,6 +1185,26 @@ export function errorNote(reasons: readonly string[], day: string): { body: stri
   return { body, mark };
 }
 
+/**
+ * The mark of the wait note of the train on a pull request. The rule, the code and the end of the wait follow it, so a
+ * program can read them: `<!-- release-train:wait rule=R3 code=pace-wait until=<ISO time> -->`.
+ */
+export const WAIT_MARK = "<!-- release-train:wait";
+
+/**
+ * This function gives the body and the mark of the wait note on a pull request. A decision with no end time gives null.
+ * The note tells the rule, the reason and the time. The run log also has them, but the owner of a repository does
+ * not read that log. Two decisions with one rule, one code and one time have one mark, so a later run writes nothing.
+ */
+export function waitNote(d: CandidateDecision, repo: string, retryLabel: string): { body: string; mark: string } | null {
+  if (d.action !== "wait" || d.until === undefined) return null;
+  const until = new Date(d.until).toISOString();
+  const mark = `${WAIT_MARK} rule=${d.rule} code=${d.code} until=${until} -->`;
+  const pass = d.rule === "R3" ? `start the train with \`only=${repo}\`, or add the label \`${retryLabel}\`` : `add the label \`${retryLabel}\``;
+  const body = `The release train waits before its next push to this pull request.\n\n- Rule: ${d.rule} (\`${d.code}\`)\n- Reason: ${d.reason}\n- The wait ends at: ${until}\n\nThe first run of the train after that time decides again. To pass the wait, ${pass}. The train edits this note when the wait changes. The note stays when the wait ends.\n\n${mark}\n\n${CLAUDE_LINE}`;
+  return { body, mark };
+}
+
 /** This function removes the names, the links and the details of each private repository from a report. */
 export function publicReport(r: ApplyReport, key = ""): ApplyReport {
   return {
@@ -1371,10 +1391,42 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   };
 
   /**
+   * This function writes one note of the train on a pull request: a comment with a mark that starts with `kind`. It edits
+   * the note when the mark changes, and it writes nothing when the mark is the same. A failed read writes nothing, so a
+   * later run does not write a second note. A fault of a note goes to the log and does not stop the run.
+   */
+  const writeNote = async (repo: string, number: number, what: string, kind: string, note: { body: string; mark: string }): Promise<void> => {
+    const name = label(repo, privateOf.get(repo) ?? true);
+    try {
+      const seen = await gh.request<{ id: number; body?: string }[]>("GET", `${at(repo)}/issues/${number}/comments?per_page=100`);
+      if (!seen.ok) {
+        log(`${name}: no ${what}, because GitHub did not list the comments of the pull request (HTTP ${seen.status}).`);
+        return;
+      }
+      const old = (seen.data ?? []).find((c) => (c.body ?? "").includes(kind));
+      if (old && (old.body ?? "").includes(note.mark)) return;
+      const w = old
+        ? await gh.request("PATCH", `${at(repo)}/issues/comments/${old.id}`, { body: note.body })
+        : await gh.request("POST", `${at(repo)}/issues/${number}/comments`, { body: note.body });
+      log(w.ok ? `${name}: the ${what} on the pull request tells the reason.` : `${name}: the write of the ${what} failed (HTTP ${w.status}).`);
+    } catch (e) {
+      stopOn(e);
+      // The message can have the address of the request, so the log of a private repository has no message.
+      log(`${name}: the ${what} failed${privateOf.get(repo) ?? true ? "." : `: ${e instanceof Error ? e.message : String(e)}`}`);
+    }
+  };
+
+  /** This function writes the wait note of a pull request, for a decision that waits until a time (waitNote). */
+  const tellWait = async (repo: string, pr: Pull, d: CandidateDecision): Promise<void> => {
+    const note = waitNote(d, repo, policy.retryLabel);
+    if (note !== null) await writeNote(repo, pr.number, "wait note", WAIT_MARK, note);
+  };
+
+  /**
    * This function writes the error note of each pull request with an error in this run. The note is one comment, and the
    * train edits it when the reasons change. The names of the other private repositories in a reason become their hashes.
-   * A failed read writes nothing, so a later run does not write a second note. The note stays when the error ends. The
-   * train reads the comments only of a pull request with an error, so a run spends no request on the others.
+   * The note stays when the error ends. The train reads the comments only of a pull request with an error, so a run spends
+   * no request on the others.
    */
   const errorNotes = async (): Promise<void> => {
     const day = (o.now ?? new Date()).toISOString().slice(0, 10);
@@ -1389,26 +1441,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       if (!note.reasons.includes(reason)) note.reasons.push(reason);
       notes.set(key, note);
     }
-    for (const n of notes.values()) {
-      const name = label(n.repo, privateOf.get(n.repo) ?? true);
-      try {
-        const note = errorNote(n.reasons, day);
-        const seen = await gh.request<{ id: number; body?: string }[]>("GET", `${at(n.repo)}/issues/${n.number}/comments?per_page=100`);
-        if (!seen.ok) {
-          log(`${name}: no error note, because GitHub did not list the comments of the pull request (HTTP ${seen.status}).`);
-          continue;
-        }
-        const old = (seen.data ?? []).find((c) => (c.body ?? "").includes(ERROR_MARK));
-        if (old && (old.body ?? "").includes(note.mark)) continue;
-        const w = old
-          ? await gh.request("PATCH", `${at(n.repo)}/issues/comments/${old.id}`, { body: note.body })
-          : await gh.request("POST", `${at(n.repo)}/issues/${n.number}/comments`, { body: note.body });
-        log(w.ok ? `${name}: the error note on the pull request tells the reason.` : `${name}: the write of the error note failed (HTTP ${w.status}).`);
-      } catch (e) {
-        stopOn(e);
-        log(`${name}: the error note failed: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
+    for (const n of notes.values()) await writeNote(n.repo, n.number, "error note", ERROR_MARK, errorNote(n.reasons, day));
   };
 
   /** This function reads the open pull request of a branch of the train, in each repository of the plan. */
@@ -2070,6 +2103,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       // A red candidate keeps the blocked label, as in the strict rule.
       const failed = ci === "failed";
       if (failed && !hasLabel(pr, BLOCKED_LABEL)) await gh.request("POST", `${at(repo)}/issues/${pr.number}/labels`, { labels: [BLOCKED_LABEL] });
+      await tellWait(repo, pr, d);
       result({ ...common, state: failed ? "blocked" : "unchanged", pr: prRef(pr), autoMerge, ci, detail: `${d.reason}.` });
       return null;
     }
@@ -2114,6 +2148,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         record.facts = next.facts;
         if (next.decision.action === "push") return next.decision;
         record.cause = "merge-failed";
+        await tellWait(repo, pr, next.decision);
         result({ ...common, state: "unchanged", pr: prRef(pr), autoMerge, ci, detail: `CI is green, but ${failed}. ${next.decision.reason}.` });
         return null;
       } catch {

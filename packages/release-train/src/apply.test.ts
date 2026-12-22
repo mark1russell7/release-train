@@ -19,6 +19,8 @@ import {
   applySummary,
   bodyFingerprint,
   errorNote,
+  WAIT_MARK,
+  waitNote,
   ciState,
   hashName,
   latestRuns,
@@ -2536,6 +2538,77 @@ describe("the candidate rules in a run of apply", () => {
     const r2 = await apply({ owner: OWNER, plan: fixture(), gh: moved.gh, updater: b.up, dryRun: false, only: [S], now: NOW, candidatePolicy: one });
     expect(b.rebuilds).toEqual([]);
     expect(r2.results[0]?.detail).toContain("next retry at 2026-11-11T12:30");
+  });
+
+  describe("the wait note on a pull request", () => {
+    const P = "lib-repo";
+    const red = [{ status: "completed", conclusion: "failure" }];
+    /** A run on the open pull request 7 of `repo`. GitHub cannot merge it, or its CI is red. Its last push was 30 minutes ago. */
+    const run = async (o: { repo?: string; red?: boolean; only?: boolean; comments?: { id: number; body: string }[]; listed?: boolean; dryRun?: boolean; pushedAt?: string } = {}) => {
+      const R = o.repo ?? P;
+      const all = routes({ repo: R, behind: 3, pushedAt: o.pushedAt ?? "2026-11-11T11:30:00Z", ...(o.red ? { checks: red } : {}) });
+      const s = server({
+        ...all,
+        [`GET ${base}/${R}/pulls/7`]: () => [200, { ...pull(7, R), mergeable: o.red === true }],
+        [`GET ${base}/${R}/issues/7/comments`]: () => (o.listed === false ? [500, { message: "Server Error" }] : [200, o.comments ?? []]),
+        [`POST ${base}/${R}/issues/7/comments`]: () => [201, {}],
+        [`PATCH ${base}/${R}/issues/comments/55`]: () => [200, {}],
+      });
+      const { up, rebuilds } = recorder();
+      const lines: string[] = [];
+      const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: o.dryRun ?? false, ...(o.only ? { only: [R] } : {}), now: NOW, log: (l) => lines.push(l), candidatePolicy: one });
+      const notes = s.calls.filter((c) => c.method !== "GET" && c.path.startsWith(`${base}/${R}/issues/`) && c.path.includes("/comments"));
+      return { r, lines, rebuilds, notes, body: String(notes[0]?.body?.["body"]), read: s.calls.some((c) => c.method === "GET" && c.path.startsWith(`${base}/${R}/issues/7/comments`)) };
+    };
+
+    it("tells the rule, the reason and the time when the pace of R3 holds a pull request with a conflict", async () => {
+      const { r, notes, body, lines } = await run();
+      expect(r.results.find((x) => x.repo === P)).toMatchObject({ state: "unchanged" });
+      expect(notes.map((c) => `${c.method} ${c.path}`)).toEqual([`POST ${base}/${P}/issues/7/comments`]);
+      expect(body).toContain("- Rule: R3 (`pace-wait`)");
+      expect(body).toContain("- Reason: GitHub cannot merge the candidate, but the pace of the branch permits the next push at");
+      expect(body).toMatch(/- The wait ends at: 2026-11-1\dT\d\d:\d\d:00\.000Z/);
+      expect(body).toContain(`start the train with \`only=${P}\``);
+      expect(body).toMatch(/<!-- release-train:wait rule=R3 code=pace-wait until=2026-11-1\dT\d\d:\d\d:00\.000Z -->/);
+      expect(body).toContain(CLAUDE_LINE);
+      expect(lines).toContain(`${P}: the wait note on the pull request tells the reason.`);
+    });
+
+    it("writes nothing for the same wait, and edits the note for a new wait", async () => {
+      const { body } = await run();
+      const comments = [{ id: 9, body: "a comment of a person" }, { id: 55, body }];
+      expect((await run({ comments })).notes).toEqual([]);
+      const next = await run({ comments, pushedAt: "2026-11-11T11:45:00Z" });
+      expect(next.notes.map((c) => `${c.method} ${c.path}`)).toEqual([`PATCH ${base}/${P}/issues/comments/55`]);
+      expect(next.body).not.toBe(body);
+    });
+
+    it("tells the backoff of R5, also with only, and keeps the name of a private repository out of the log", async () => {
+      const { notes, body, lines } = await run({ repo: S, red: true, only: true });
+      expect(notes).toHaveLength(1);
+      expect(body).toContain("- Rule: R5 (`red-backoff`)");
+      expect(body).toContain("- The wait ends at: 2026-11-11T12:30:00.000Z");
+      expect(body).toContain(`To pass the wait, add the label \`${RETRY}\`.`);
+      expect(lines).toContain(`${hashName(S)}: the wait note on the pull request tells the reason.`);
+      for (const line of lines) expect(line).not.toContain(S);
+    });
+
+    it("writes no note when only passes the pace, in a dry run, or when GitHub does not list the comments", async () => {
+      const passed = await run({ only: true });
+      expect(passed.rebuilds).toEqual([true]);
+      expect(passed.read).toBe(false);
+      expect((await run({ dryRun: true })).read).toBe(false);
+      const unlisted = await run({ listed: false });
+      expect(unlisted.read).toBe(true);
+      expect(unlisted.notes).toEqual([]);
+    });
+
+    it("gives no note for a decision with no end time", () => {
+      const wait = { action: "wait", rule: "R1", code: "building", reason: "building" } as const;
+      expect(waitNote(wait, P, RETRY)).toBeNull();
+      expect(waitNote({ ...wait, until: NOW.getTime() }, P, RETRY)?.mark).toBe(`${WAIT_MARK} rule=R1 code=building until=${NOW.toISOString()} -->`);
+      expect(waitNote({ ...wait, action: "push", until: NOW.getTime() }, P, RETRY)).toBeNull();
+    });
   });
 
   it("in the mode one-candidate does not push a new plan while CI runs", async () => {
