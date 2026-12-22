@@ -320,7 +320,19 @@ The file `train-first.json` in the root of this repository holds the first list.
 
 ### An urgent update
 
-A person names the package. The train does not detect a security update. A run from the schedule or from a `released` event has no urgent names.
+An update goes first when the train finds a security fix in it, or when a person names its package.
+
+**The train finds the fix.** Each run reads the published advisories of the public packages that its ready updates change. An update is urgent when an advisory covers the version that the repository has, and does not cover the new version.
+
+- The train reads two lists of GitHub: the global list of reviewed advisories, and the published advisories of the repository of each package. Thus a fix goes first from the time when a maintainer publishes the advisory.
+- A request holds only the names of public packages and public repositories.
+- A fix with no published advisory is not visible to the train. Publish the advisory in the repository of the package, or name the package.
+- The age rule stays for such an update, because no person named the version.
+- The pull request gives the link of each advisory. The summary gives the count of the updates, and the ids of the advisories of public repositories.
+- A failed read gives a warning, and the update then goes in its usual order.
+- A run that stops at the rate budget reads no advisories. The next run finds the fix.
+
+**A person names the package.** Use it for a fix with no advisory. A run from the schedule or from a `released` event has no urgent names of a person.
 
 ```sh
 gh workflow run train.yml -R <owner>/release-train -f dry-run=false -f urgent=<package>

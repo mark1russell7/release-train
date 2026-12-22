@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { summary } from "./cli.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseArgs, runApply, summary } from "./cli.ts";
 import { retryAfterDelay, type Clock } from "@mark1russell7/service";
 import { collect, HttpError, listRepos, manifestFolder, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
 import type { FetchFn, GhRepo, PageRead } from "./collect.ts";
@@ -721,5 +721,48 @@ describe("listRepos", () => {
     expect((await listRepos(read, opts("ghs_x", true))).map((r) => r.name)).toEqual(["a"]);
     expect((await listRepos(read, opts(null))).map((r) => r.name)).toEqual(["a", "secret-app"]);
     expect(seen).toEqual([PUBLIC, PUBLIC]);
+  });
+});
+
+describe("runApply and the published advisories", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("finds a security update in a full dry run with no urgent name", async () => {
+    vi.stubEnv("GH_TOKEN", "example-token");
+    vi.stubEnv("RELEASE_TRAIN_HASH_KEY", "example-key");
+    vi.stubEnv("GITHUB_ACTIONS", "");
+    vi.stubEnv("GITHUB_STEP_SUMMARY", "");
+    vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const report = join(mkdtempSync(join(tmpdir(), "advisories-")), "apply.json");
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0", "vendored-lib": "1.0.0" });
+    const asked: string[] = [];
+    const answers: Record<string, unknown> = {
+      "/advisories": [],
+      "/repos/example-owner/core-repo/security-advisories": [
+        { ghsa_id: "GHSA-aaaa-bbbb-cccc", state: "published", withdrawn_at: null, vulnerabilities: [{ package: { ecosystem: "npm", name: "@ex/core" }, vulnerable_version_range: "<= 1.3.0" }] },
+      ],
+      "/rate_limit": { resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } },
+    };
+    const fetch: FetchFn = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.includes("advisories")) asked.push(url);
+      if (path in answers) return new Response(JSON.stringify(answers[path]), { status: 200 });
+      if (/^\/repos\/example-owner\/[^/]+$/.test(path)) return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      if (path.endsWith("/pulls")) return new Response("[]", { status: 200 });
+      const answer = await inner(url, init);
+      // The fake has no answer for the other reads of apply. A 500 starts the waits of the retry, so the test gives a 404.
+      return answer.status === 500 ? new Response("{}", { status: 404 }) : answer;
+    };
+    const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0", "--report", report]), { fetch });
+    expect({ code, log: stderr.mock.calls.map((c) => String(c[0])).join("") }).toMatchObject({ code: 0, log: expect.stringContaining("GHSA-aaaa-bbbb-cccc") as string });
+    const written: unknown = JSON.parse(readFileSync(report, "utf8"));
+    expect(written).toMatchObject({ security: { updates: 2, advisories: ["GHSA-aaaa-bbbb-cccc"], failed: 0 } });
+    // The name of a private package stays out of each request.
+    expect(asked).toHaveLength(2);
+    expect(asked.join(" ")).not.toContain("hidden");
   });
 });

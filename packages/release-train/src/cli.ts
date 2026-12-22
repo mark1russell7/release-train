@@ -23,6 +23,7 @@ import { moveCheck, moveSummary } from "./move.ts";
 import { addProgress } from "./progress.ts";
 import type { Progress } from "./progress.ts";
 import { awaitRelease, dispatchReleased } from "./release.ts";
+import { readAdvisories } from "./security.ts";
 import { takeReplaced } from "./urgent.ts";
 import { needStarts, readState } from "./state.ts";
 import { SYNC_RULES, apiFiles, releaseInFlight, renovateDays, syncFacts, syncRepo, syncSummary } from "./sync.ts";
@@ -692,6 +693,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       updater,
       sync: o.sync ? { updater, facts, workflows: o.workflows, ...(starts ? { starts: starts.sync } : {}) } : null,
       ...paceOptions({ ...o, urgent: urgentList }),
+      advisories: (targets) => readAdvisories(gh, targets),
       runnersBusy: busyRunners(gh, accountOf, data.repos.map((r) => r.name)),
       dryRun: o.dryRun,
       only: o.only,
