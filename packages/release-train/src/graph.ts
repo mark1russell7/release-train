@@ -114,6 +114,7 @@ export function buildGraph(input: GraphInput): Graph {
         edges.push({
           from: imp.id,
           fromName: imp.name,
+          key,
           to: target.name,
           type,
           spec,

@@ -18,7 +18,7 @@ import { outsideLine, RateStop, readsOutside, refusalLine, routeLines } from "./
 import type { LagHold } from "./holds.ts";
 import { adoptWhy, moveSets } from "./plan.ts";
 import type { Action, ActionItem, Plan } from "./plan.ts";
-import { UPDATE_SCRIPT, hasCiWorkflow, type DepType, type LockKind, type RepoHooks } from "./types.ts";
+import { UPDATE_SCRIPT, hasCiWorkflow, manifestKey, type DepType, type LockKind, type RepoHooks } from "./types.ts";
 import { securityFixes } from "./security.ts";
 import type { AdvisoryReading, AdvisoryTarget, SecurityFix } from "./security.ts";
 import { ownScopes } from "./settings.ts";
@@ -70,6 +70,8 @@ export interface UpdateItem {
   path: string;
   dependent: string | null;
   dep: string;
+  /** The key of the dependency in the manifest. Not set: it is `dep`. It is set for an npm alias, where it is the alias. */
+  key?: string;
   type: DepType;
   range: string;
   /** The new range of a breaking adoption. It is null for a lockfile update. */
@@ -162,7 +164,7 @@ const RUNTIME = new Set(["dependencies", "peerDependencies", "optionalDependenci
 
 /** This function gives a short fingerprint of the changes of an update. */
 export function fingerprint(items: readonly UpdateItem[], ageScopes: readonly string[] | null = null, releases: readonly ReleaseItem[] = []): string {
-  const keys = items.map((i) => [i.path, i.type, i.dep, i.newRange ?? "", i.to].join("|")).sort();
+  const keys = items.map((i) => [i.path, i.type, i.dep, ...(i.key !== undefined ? [i.key] : []), i.newRange ?? "", i.to].join("|")).sort();
   for (const r of releases) keys.push(`release|${r.name}|${r.from}`);
   if (ageScopes && ageScopes.length > 0) keys.push(`settings|minimumReleaseAgeExclude|${ageScopes.join(",")}`);
   return createHash("sha256").update(keys.join("\n")).digest("hex").slice(0, 12);
@@ -257,6 +259,7 @@ export function selectUpdates(p: Plan, only: readonly string[] | null = null, ca
       path: i.path,
       dependent: i.dependent,
       dep: i.dep,
+      ...(i.key !== undefined ? { key: i.key } : {}),
       type: i.type,
       range: i.range,
       newRange: i.newRange,
@@ -895,7 +898,7 @@ export interface BreakNote {
 export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unresolved" | "tool"> & { young?: YoungItem[]; releases?: ReleaseDone[]; fixed?: string[]; reverted?: string[]; apiReports?: string[]; apiReportError?: string; apiReportStep?: string; fixStep?: string; fixError?: string | null; urgentAge?: string[]; versionFixes?: FixDone[]; updateFiles?: string[] }) | null, marks: TrailerMarks | null = null, breaks: readonly BreakNote[] = []): string {
   const lockOf = new Map((r?.changes ?? []).map((c) => [`${c.path}|${c.dep}`, c]));
   const rows = u.items.map((i) => {
-    const c = lockOf.get(`${i.path}|${i.dep}`);
+    const c = lockOf.get(`${i.path}|${manifestKey(i)}`);
     const range = i.newRange ? `\`${i.range}\` -> \`${i.newRange}\`` : `\`${i.range}\` (no change)`;
     const lock = `${c?.from ?? i.from ?? "none"} -> ${c?.to ?? i.to}`;
     return `| \`${i.dep}\` | \`${i.path || "."}\` | ${i.type} | ${range} | ${lock} |`;

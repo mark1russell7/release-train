@@ -67,6 +67,8 @@ export interface ActionItem {
   path: string;
   dependent: string | null;
   dep: string;
+  /** The key of the dependency in the manifest. Not set: it is `dep`. It is set for an npm alias, where it is the alias. */
+  key?: string;
   type: DepType;
   range: string;
   resolved: string | null;
@@ -574,6 +576,7 @@ export function plan(g: Graph): Plan {
       path: imp.path,
       dependent: imp.name,
       dep: e.to,
+      ...(e.key !== e.to ? { key: e.key } : {}),
       type: e.type,
       range: e.range ?? "*",
       resolved: e.resolved,

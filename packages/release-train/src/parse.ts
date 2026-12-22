@@ -83,7 +83,9 @@ export function manifestWorkspaces(m: Manifest): string[] {
 function cleanVersion(v: string): string {
   // pnpm adds the peer set in parentheses: "1.2.3(react@19.0.0)".
   const i = v.indexOf("(");
-  return (i >= 0 ? v.slice(0, i) : v).trim();
+  const plain = (i >= 0 ? v.slice(0, i) : v).trim();
+  // pnpm gives the version of an npm alias with the real name: "@ex/core@1.2.3".
+  return /^@?[^@\s/]+(?:\/[^@\s/]+)?@(\d[^@\s]*)$/.exec(plain)?.[1] ?? plain;
 }
 
 type LockSection = Record<string, string | { version?: string; specifier?: string }>;
