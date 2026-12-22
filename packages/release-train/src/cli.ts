@@ -62,6 +62,8 @@ export interface CliOptions {
   showPrivate: boolean;
   /** `apply`: the run starts the release workflows that start only by hand, and merges their version pull requests. */
   releaseDispatch: boolean;
+  /** `apply`: after a red CI, each breaking step of a repository gets its own pull request (break-apart.ts). */
+  breakApart: boolean;
   /** `apply`: the repositories whose breaking adoptions carry a cascade release, or "all". */
   cascade: string[] | "all";
   /** `await-release`: the maximum time of the wait, in minutes. */
@@ -139,6 +141,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     author: null,
     showPrivate: false,
     releaseDispatch: false,
+    breakApart: false,
     minutes: 20,
     cascade: "all",
     sync: true,
@@ -176,6 +179,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     else if (a === "--author") o.author = value();
     else if (a === "--show-private") o.showPrivate = true;
     else if (a === "--release-dispatch") o.releaseDispatch = true;
+    else if (a === "--break-apart") o.breakApart = true;
     else if (a === "--minutes") o.minutes = Number(value());
     else if (a === "--no-sync") o.sync = false;
     else if (a === "--take-replaced") o.takeReplaced = true;
@@ -692,6 +696,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       dryRun: o.dryRun,
       only: o.only,
       releaseDispatch: o.releaseDispatch,
+      breakApart: o.breakApart,
       cascade: o.cascade,
       holds: applyHolding(o, log),
       first: applyFirst(o, log),

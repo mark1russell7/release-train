@@ -775,7 +775,7 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
       const fail = (error: string): UpdateResult => ({ status: "failed", sha: null, changes: [], unresolved: [], young: [], tool: null, error });
       const sh = shell(dir, u0.repo);
       try {
-        const remote = await checkout(dir, sh, u0.repo, TRAIN_BRANCH, ctx.defaultBranch);
+        const remote = await checkout(dir, sh, u0.repo, u0.breaking?.branch ?? TRAIN_BRANCH, ctx.defaultBranch);
 
         // 0. The minimumReleaseAge of pnpm: CI refuses a lockfile with a younger version. Such an item waits.
         let tool: string | null = null;
@@ -997,7 +997,7 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         await sh("git", ["-c", `user.name=${o.author.name}`, "-c", `user.email=${o.author.email}`, "commit", "--quiet", "--no-verify", "-m", msg], "git commit");
 
         // 7. No push when the branch already has the same content in the files of the train.
-        const pushed = await pushHead(dir, sh, TRAIN_BRANCH, remote, ctx.rebuild);
+        const pushed = await pushHead(dir, sh, u0.breaking?.branch ?? TRAIN_BRANCH, remote, ctx.rebuild);
         return { status: pushed.status, sha: pushed.sha, changes, unresolved, young, tool, error: null, releases, ...(urgentAge.size > 0 ? { urgentAge: [...urgentAge].sort() } : {}), ...(fixed.length > 0 ? { fixed } : {}), ...(reverted.length > 0 ? { reverted, fixError, ...(fixStep === undefined ? {} : { fixStep }) } : {}), ...(apiReports.length > 0 ? { apiReports } : {}), ...(apiReportError !== null ? { apiReportError, ...(apiReportStep === undefined ? {} : { apiReportStep }) } : {}), ...(carried.done.length > 0 ? { versionFixes: carried.done } : {}), ...(own.added.length > 0 ? { updateFiles: own.added } : {}) };
       } catch (e) {
         return fail(e instanceof Error ? e.message : String(e));

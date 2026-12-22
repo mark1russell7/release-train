@@ -7,6 +7,7 @@ import { endWarnings } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
 import { PIN_LIMIT_MS, pinRows } from "./pin-lag.ts";
 import type { PinRow, PinUnread } from "./pin-lag.ts";
+import { BREAK_BRANCH } from "./break-apart.ts";
 import { SYNC_BRANCH } from "./sync.ts";
 import { provenanceCommit } from "./tags.ts";
 import type { PackageNode } from "./types.ts";
@@ -555,8 +556,9 @@ const FAILED: ReadonlySet<string> = new Set(["failure", "timed_out", "startup_fa
  */
 async function redRows(i: LagInput, now: number, log: (line: string) => void): Promise<RedRow[]> {
   const out: RedRow[] = [];
-  // One search for each account and branch: the search of an account takes the token of that account.
-  const searches = (i.accounts ?? [i.owner]).flatMap((account) => [TRAIN_BRANCH, SYNC_BRANCH].map((branch) => ({ account, branch })));
+  // One search for each account and branch: the search of an account takes the token of that account. The search `head:`
+  // finds each branch that starts with the text, so one search finds the branches of all breaking steps.
+  const searches = (i.accounts ?? [i.owner]).flatMap((account) => [TRAIN_BRANCH, SYNC_BRANCH, BREAK_BRANCH].map((branch) => ({ account, branch })));
   for (const { account: searched, branch } of searches) {
     const q = `user:${searched} is:pr is:open head:${branch}${i.publicOnly ? " is:public" : ""}`;
     const found = await i.gh.request<SearchAnswer>("GET", `/search/issues?per_page=100&q=${encodeURIComponent(q)}`);
