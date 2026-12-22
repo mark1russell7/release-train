@@ -48,6 +48,9 @@ env:
   # again. The dry run of 2026-11-13 (run 43374721065) planned 10 fixes, and each one agreed with the release check of its
   # pull request (RT23).
   VERSION_FIX_LIVE: "true"
+  # After a red CI, each breaking step of a repository gets its own pull request when BREAK_APART is "true"
+  # (packages/release-train/src/break-apart.ts). A green update stays in one pull request.
+  BREAK_APART: "true"
   # The public repositories (comma-separated) whose breaking adoptions carry a cascade release, "all", or "none".
   # The adoptions of other repositories with a cascade release wait.
   CASCADE: "all"
@@ -150,6 +153,7 @@ jobs:
           if [ -n "$ONLY" ]; then args+=(--only "$ONLY"); fi
           if [ -n "$URGENT" ]; then args+=(--urgent "$URGENT"); fi
           if [ "$RELEASE_DISPATCH" = "true" ]; then args+=(--release-dispatch); fi
+          if [ "$BREAK_APART" = "true" ]; then args+=(--break-apart); fi
           args+=(--cascade "${INPUT_CASCADE:-$CASCADE}")
           if [ "$SYNC" = "true" ]; then args+=(--workflows "$WORKFLOWS"); else args+=(--no-sync); fi
           node packages/release-train/src/bin.ts "${args[@]}"

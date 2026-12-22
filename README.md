@@ -78,7 +78,7 @@ The site at <https://mark1russell7.github.io/release-train/> is a plan explorer.
 `apply` makes the plan again from the real state, then changes the repositories. It keeps no state between runs.
 
 - It applies only the items that are ready. npm has the target version of such an item, and nothing holds it. Refer to "A partial update".
-- Each repository gets one branch `release-train/update` and one combined pull request. A next run updates that branch and does not open a second pull request.
+- Each repository gets one branch `release-train/update` and one combined pull request. Only a red update with a breaking step gets more branches. Refer to "A breaking step goes apart". A next run updates that branch and does not open a second pull request.
 - A breaking adoption changes the range to a caret range of the new version (`^x.y.z`).
 - The lockfile comes from the package manager of the repository. For pnpm, the train sets each range to the exact target version and starts `pnpm install --lockfile-only`. Then it sets each range to its final value (the old range, or the new caret range) and starts the install again, and a check with `--frozen-lockfile` must pass. For npm, it uses `npm install` and `npm update` with `--package-lock-only`. The train does not write a lockfile itself.
 - The train does not use `pnpm update`, because it also updates the dependencies of each package. A dependency with a `github:` specifier and no commit gets the newest commit when pnpm resolves the lockfile. The pull request body lists such changes under "Other lockfile changes".
@@ -127,12 +127,30 @@ node packages/release-train/src/bin.ts apply --only <repo> --report apply.json
 - `--show-private` shows the private names in the output. Do not use it in CI.
 - `--cascade <repos>` sets the repositories (comma-separated) whose breaking adoptions carry a release, or `all` (the default). In other repositories with a release, the items that change a published range wait.
 - `--release-dispatch` starts the release workflows that start only by hand. Refer to "Releases".
+- `--break-apart` splits a red update, so each breaking step gets its own pull request. Refer to "A breaking step goes apart".
 - `--max-pushes <n>` is the most branches that one run pushes (default 5). The update branches and the sync branches share this limit. The other repositories get `waiting`, and a later run pushes them.
 - `--urgent <packages>` names public packages with a security fix (comma-separated). Refer to "An urgent update".
 - `--first <file>` names the file of the first list. Refer to "The first list".
 - `--rate-need <n>` is a fixed count of GitHub requests that a run needs at its start. With no value, the need comes from the last full applies. `0` turns off the gate. Refer to "The rate budget".
 - `--rate-part <part>` is the part of the hourly limit of each token that the train uses, above 0 and at most 1 (default 0.5). Refer to "The rate budget".
 - `--rate-wait <minutes>` is the longest wait for the reset of the rate limit (default 20). Refer to "The rate budget".
+
+### A breaking step goes apart
+
+One pull request has all updates of a repository. A breaking step (a MAJOR, or a MINOR before 1.0.0) can need a code change that the train cannot make. Then each other update of the repository waits behind it.
+
+The measure of 2026-12-22 read the 2,291 update pull requests of the 30 days before it. 53 of them were red for more than a day. 42 of these 53 (79 %) had a breaking step, and 56 % of all pull requests had one. 25 had two breaking steps or more. This is an upper limit, because a red pull request with a breaking step can be red for another reason.
+
+With `--break-apart`, the train splits an update after its CI failed (`break-apart.ts`):
+
+- Each breaking step gets a branch `release-train/break-<package>` and its own pull request. The other updates stay on `release-train/update`, and they merge on green.
+- A green update stays in one pull request, because each branch starts one more CI run.
+- Packages of one set stay together. The breaking steps that change a published range stay together too, with the version bump of their release. Refer to "A partial update".
+- The pull request of a breaking step has the text of the changelog between the two versions, when a section has a break mark. The marks are `### Breaking` and "has breaking changes". A public repository gets no text of a private package.
+- To correct a breaking step, add a commit to its branch. The train keeps that commit, as on each of its branches.
+- When the red update already has a commit of another author, the train does not split it.
+- The steps stay apart while one of their pull requests is open. After that, the next update is one pull request again.
+- The train closes the pull request of a step that the plan no longer has.
 
 ### A partial update
 
@@ -153,7 +171,7 @@ The plan does not group items by set. The train reads the sets from the edges of
 - A lockfile item and an item in `devDependencies` change nothing on npm, so they do not wait for the release.
 - The train publishes no package of a private repository, so this rule does not apply there.
 
-One branch stays the design. A later run makes the update again from the default branch, with a new fingerprint, and it pushes to the open pull request. The train does not close the pull request for this. When no item can go, the repository is in the waiting list and an open pull request still merges on green.
+One branch stays the design, except for a breaking step that goes apart. A later run makes the update again from the default branch, with a new fingerprint, and it pushes to the open pull request. The train does not close the pull request for this. When no item can go, the repository is in the waiting list and an open pull request still merges on green.
 
 The body of the pull request gives the names of the packages that wait. The report gives only the count, in the field `held`, and the summary has one line for all repositories. A private repository stays a count or a hash.
 

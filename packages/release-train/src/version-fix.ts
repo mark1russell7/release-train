@@ -1,10 +1,11 @@
 import { accountOfRepos } from "./accounts.ts";
 import { createHash } from "node:crypto";
 import semver from "semver";
-import { TRAIN_BRANCH, ciState, latestRuns } from "./apply.ts";
+import { ciState, latestRuns } from "./apply.ts";
 import { pool } from "./collect.ts";
 import type { GhResponse, GitHub } from "./github.ts";
 import { RESULT, summaryResult } from "./summary-forms.ts";
+import { isUpdateBranch } from "./break-apart.ts";
 import { SYNC_BRANCH } from "./sync.ts";
 
 /**
@@ -272,7 +273,7 @@ export function pullScope(pr: PullInfo, trainLogin: string | null): FixDecision 
   }
   if (trainLogin !== null && pr.author === trainLogin) {
     if (pr.headRef === SYNC_BRANCH) return skip("the template sync is not a dependency update");
-    if (pr.headRef !== TRAIN_BRANCH) return skip("the branch is not the update branch of the train");
+    if (!isUpdateBranch(pr.headRef)) return skip("the branch is not the update branch of the train");
     const kind = trainKind(pr.body);
     if (kind === null) return skip("the body of the train pull request names no kind");
     return { act: true, source: "train" };

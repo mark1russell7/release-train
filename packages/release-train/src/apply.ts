@@ -21,12 +21,15 @@ import type { Action, ActionItem, Plan } from "./plan.ts";
 import { UPDATE_SCRIPT, type DepType, type LockKind, type RepoHooks } from "./types.ts";
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
+import { APART_MARK, BREAK_BRANCH, breakText, goesApart, isUpdateBranch, splitBreaking, type BreakPart } from "./break-apart.ts";
 import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, releaseInFlight, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
 import type { RepoFiles, RunFacts, SyncFacts, SyncPush, SyncResult, SyncRule, SyncUpdater, WorkflowsMode } from "./sync.ts";
 import type { SyncStarts } from "./state.ts";
 
 /** The branch of each pull request of the release train. */
 export const TRAIN_BRANCH = "release-train/update";
+/** The most pages of open pull requests that one run reads from a repository. */
+const OPEN_PAGES_MAX = 5;
 /** The label of each pull request of the release train. */
 export const TRAIN_LABEL = "release-train";
 /** The label of a pull request of the release train with a failed CI. */
@@ -104,6 +107,10 @@ export interface RepoUpdate {
   ageScopes?: string[] | null;
   /** The packages of the update that a person named as urgent. A young version of such a package does not wait. */
   urgentDeps?: string[];
+  /** The breaking step of this update, when the breaking steps of the repository go apart (break-apart.ts). Not set: the update branch. */
+  breaking?: BreakPart;
+  /** The breaking steps that have their own pull requests. Only the update branch of a repository with a split has them. */
+  apart?: string[];
   fingerprint: string;
 }
 
@@ -609,6 +616,11 @@ export interface ApplyOptions {
    * (behind-merge.ts). The default is `BEHIND_MERGE_POLICY`. Null: the strict rule, so each branch that is behind gets a new build.
    */
   behindMerge?: BehindMergePolicy | null;
+  /**
+   * True: after a red CI, each breaking step of a repository gets its own pull request (break-apart.ts). The other
+   * updates stay on the update branch. Absent: each update stays in one pull request.
+   */
+  breakApart?: boolean;
   /** This function waits, between two reads of the mergeable state of GitHub. The default waits with a timer. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -831,11 +843,18 @@ export function prTitle(u: RepoUpdate): string {
   if (u.items.length === 0) return "chore(pnpm): no release age wait for the packages of the owner";
   const deps = [...new Set(u.items.map((i) => i.dep))];
   const what = deps.length === 1 ? (deps[0] as string) : `${deps.length} packages`;
+  if (u.breaking) return `chore(deps): breaking step of ${what}`;
   return `chore(deps): release train update of ${what}`;
 }
 
+/** The break section of the changelog of one package, for the pull request of its breaking step. */
+export interface BreakNote {
+  dep: string;
+  text: string;
+}
+
 /** This function gives the body of the pull request of an update. */
-export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unresolved" | "tool"> & { young?: YoungItem[]; releases?: ReleaseDone[]; fixed?: string[]; reverted?: string[]; apiReports?: string[]; apiReportError?: string; apiReportStep?: string; fixStep?: string; fixError?: string | null; urgentAge?: string[]; versionFixes?: FixDone[]; updateFiles?: string[] }) | null, marks: TrailerMarks | null = null): string {
+export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unresolved" | "tool"> & { young?: YoungItem[]; releases?: ReleaseDone[]; fixed?: string[]; reverted?: string[]; apiReports?: string[]; apiReportError?: string; apiReportStep?: string; fixStep?: string; fixError?: string | null; urgentAge?: string[]; versionFixes?: FixDone[]; updateFiles?: string[] }) | null, marks: TrailerMarks | null = null, breaks: readonly BreakNote[] = []): string {
   const lockOf = new Map((r?.changes ?? []).map((c) => [`${c.path}|${c.dep}`, c]));
   const rows = u.items.map((i) => {
     const c = lockOf.get(`${i.path}|${i.dep}`);
@@ -865,6 +884,27 @@ export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unreso
     `${u.why} (plan action \`${u.actionId}\`, kind \`${u.kind}\`, wave ${u.wave}).`,
     "",
   ];
+  if (u.breaking) {
+    lines.push(
+      "## Breaking step",
+      "",
+      "The update of this repository failed in CI. So the train puts each breaking step in its own pull request, and the other updates do not wait for it. When CI is red here, add a commit with the code change to this branch. The train keeps that commit.",
+      "",
+      ...(breaks.length > 0 ? breaks.flatMap((b) => [`### The breaks of \`${b.dep}\``, "", b.text, ""]) : ["The changelog of the package marks no break between the two versions, or the train cannot read it here.", ""]),
+    );
+  }
+  if (u.apart) {
+    lines.push(
+      "## Breaking steps apart",
+      "",
+      "These breaking steps have their own pull requests, so they do not hold the updates of this one:",
+      "",
+      ...u.apart.map((a) => `- \`${a}\``),
+      "",
+      APART_MARK,
+      "",
+    );
+  }
   const done = r?.releases ?? [];
   if (done.length > 0) {
     const via = done[0]?.via === "changeset" ? "a changeset" : "the new version in `package.json`";
@@ -1421,7 +1461,31 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     });
     return found;
   };
-  const open = await openOf(TRAIN_BRANCH);
+  /**
+   * This function reads the open pull requests of the update branch and of the breaking steps, in each repository of the
+   * plan. One list gives both, so it costs one request for each repository, as the read of one branch does. A branch of a
+   * fork can have the name of a branch of the train, so only a branch of the same repository counts.
+   */
+  const openUpdates = async (): Promise<{ update: Map<string, Pull>; breaking: Map<string, Pull[]> }> => {
+    const update = new Map<string, Pull>();
+    const breaking = new Map<string, Pull[]>();
+    await pool(scan, o.concurrency ?? 6, async (repo) => {
+      for (let page = 1; page <= OPEN_PAGES_MAX; page++) {
+        const res = await gh.request<Pull[]>("GET", `${at(repo)}/pulls?state=open&per_page=100&page=${page}`);
+        for (const p of res.data ?? []) {
+          if (p.head.repo !== undefined && p.head.repo?.full_name !== `${accountOf(repo)}/${repo}`) continue;
+          if (p.head.ref === TRAIN_BRANCH) update.set(repo, p);
+          else if (p.head.ref.startsWith(BREAK_BRANCH)) breaking.set(repo, [...(breaking.get(repo) ?? []), p]);
+        }
+        if ((res.data ?? []).length < 100) break;
+      }
+    });
+    return { update, breaking };
+  };
+  const opened = o.breakApart ? await openUpdates() : { update: await openOf(TRAIN_BRANCH), breaking: new Map<string, Pull[]>() };
+  const open = opened.update;
+  /** This function gives the open pull request of an update: the one of its breaking step, or the one of the update branch. */
+  const openFor = (u: RepoUpdate): Pull | undefined => (u.breaking ? opened.breaking.get(u.repo)?.find((p) => p.head.ref === u.breaking?.branch) : open.get(u.repo));
 
   /**
    * This function makes the labels of the train that a repository does not have. It reads the labels of the repository
@@ -1652,7 +1716,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     branch: string,
     cmp: { behind: number; baseAgeHours: number | null; mergeBase: string | null; mainHead: string | null },
   ): Promise<BehindMergeVerdict | null> => {
-    if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return null;
+    if (behindPolicy === null || (!isUpdateBranch(branch) && branch !== SYNC_BRANCH)) return null;
     // One read for each head on each head of the default branch: the check before the rebuild and settle share it.
     const key = cmp.mainHead === null ? null : `${repo}#${pr.number}@${pr.head.sha}...${cmp.mainHead}`;
     const known = key === null ? undefined : behindRead.get(key);
@@ -1777,7 +1841,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     if (full.data?.mergeable === false) return true;
     const cmp = await compareOf(repo, existing.head.sha, defaultBranch);
     if (!cmp || cmp.behind === 0) return false;
-    if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return true;
+    if (behindPolicy === null || (!isUpdateBranch(branch) && branch !== SYNC_BRANCH)) return true;
     const why = (v: BehindMergeVerdict) => rebuildWhy.set(`${repo}@${branch}`, ` The branch was ${cmp.behind} commit(s) behind ${defaultBranch}. It did not merge as it was [${v.code}]: ${v.reason}.`);
     // A decision of the rule with no read needs no read of the CI either (3 requests).
     const early = behindMergeNoRead(behindPolicy, cmp);
@@ -2414,7 +2478,20 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     return items;
   };
 
+  // 0. Split the update of each repository whose CI is red, or whose breaking steps are apart already (break-apart.ts).
+  if (o.breakApart) sel.ready = await splitReady();
+  const branches = new Set(sel.ready.flatMap((u) => (u.breaking ? [`${u.repo}@${u.breaking.branch}`] : [])));
+  const waits = new Set(sel.waiting.map((w) => w.repo));
+
   // 1. Close each open pull request of the train that the plan no longer needs.
+  for (const [repo, prs] of opened.breaking) {
+    for (const pr of prs) {
+      if (branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
+      const base0 = { repo, actionId: null, kind: null, wave: null, items: 0, pr: prRef(pr), autoMerge: null, ci: null };
+      if (!o.dryRun) await closeTrainPr(repo, pr, "the plan has no such breaking step for this repository now", pr.head.ref);
+      result({ ...base0, state: "closed", detail: o.dryRun ? "The run closes this pull request: the plan has no such breaking step." : "The plan has no such breaking step for the repository." });
+    }
+  }
   for (const [repo, pr] of open) {
     if (sel.needed.has(repo)) continue;
     if (o.dryRun) {
@@ -2440,11 +2517,23 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     result({ ...base0, state: "waiting", pr: pr ? { number: pr.number, url: pr.html_url } : null, ci: null, detail: `It waits for ${w.dependsOn.join(", ") || "the target versions on npm"}.` });
   }
 
+  // An open pull request of a breaking step in a repository that waits: it merges on green too, with the same exception.
+  for (const w of sel.waiting) {
+    if (o.dryRun || w.holdsOpen === true) continue;
+    for (const pr of opened.breaking.get(w.repo) ?? []) {
+      await disableAutoMerge(pr, w.repo);
+      const s = await settle(w.repo, pr, await metaOf(w.repo), pr.head.ref);
+      result({ repo: w.repo, private: w.private, actionId: w.actionId, kind: null, wave: w.wave, items: 0, autoMerge: null, state: s.state === "unchanged" ? "waiting" : s.state, pr: prRef(pr), ci: s.ci, detail: s.detail, ...mergedOf(s) });
+    }
+  }
+
   // 3 and 4. The adoptions of the current wave, the template sync and the merges of main into labeled pull requests. One
   // limit covers all of them, so with a pace they are in one queue with one key: the effective wait (see `inheritedWait`).
   // The wait of an action is the time of the last push of the open pull request of the train in its repository. An urgent
   // update goes first and does not count in the limit. A push that finishes a green pull request goes before new work.
   const trainPushed = pacing ? await pushedAt(open) : new Map<string, string | undefined>();
+  const breakPushed = new Map<string, string | undefined>();
+  if (pacing) for (const [repo, prs] of opened.breaking) for (const pr of prs) breakPushed.set(`${repo}@${pr.head.ref}`, await pushTime(repo, pr));
   const dependentsOf = new Map<string, string[]>();
   for (const a of o.plan.actions) for (const d of a.dependsOn) dependentsOf.set(d, [...(dependentsOf.get(d) ?? []), a.id]);
   const actionRepo = new Map(o.plan.actions.map((a) => [a.id, a.kind === "release" ? null : a.repo]));
@@ -2471,10 +2560,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     // another action waits for inherits the wait of that action, so it goes first when the action waited long.
     // An update with no open pull request waits from the start of its need, so its key does not renew in each run.
     const list = pacing ? rotate(sel.ready, slot) : sel.ready;
-    const finishing = await pool(list, o.concurrency ?? 6, (u) => (isUrgent(u) ? Promise.resolve(true) : finishes(u.repo, open.get(u.repo))));
+    const finishing = await pool(list, o.concurrency ?? 6, (u) => (isUrgent(u) ? Promise.resolve(true) : finishes(u.repo, openFor(u))));
     return list.map((u, tie) => {
       const need = pacing ? o.needSince?.(u) : undefined;
-      const pushed = trainPushed.get(u.repo);
+      const pushed = u.breaking ? breakPushed.get(`${u.repo}@${u.breaking.branch}`) : trainPushed.get(u.repo);
       if (pacing && pushed === undefined && need === undefined && !isUrgent(u)) {
         startFallbacks++;
         log(`${label(u.repo, u.private)}: the start of the need is not known, so the update waits from the start of this run.`);
@@ -2489,6 +2578,57 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     });
   }
 
+  /**
+   * This function splits each ready update whose breaking steps go apart. The order of the parts is the update with no
+   * break first, so its push does not wait behind a break. A commit of another author on the red update branch keeps the
+   * update whole: that person repairs the update as it is.
+   */
+  async function splitReady(): Promise<RepoUpdate[]> {
+    const sets = moveSets(o.plan.nodes.filter((n) => n.kind === "package").map((n) => n.name), o.plan.edges);
+    const out: RepoUpdate[] = [];
+    for (const u of sel.ready) {
+      const pr = open.get(u.repo) ?? null;
+      const apart = opened.breaking.get(u.repo) ?? [];
+      const why = goesApart({ update: pr, breaking: apart.length });
+      const parts = why === null ? [u] : splitBreaking(u, sets, new Set(apart.map((p) => p.head.ref)));
+      if (parts.length > 1 && why === "red" && pr !== null) {
+        const meta = await metaOf(u.repo);
+        if ((await othersHold(u.repo, pr, meta?.default_branch ?? "main", modeOf(u.repo, u.private))) !== null) {
+          log(`${label(u.repo, u.private)}: the update is red, and its branch has a commit of another author, so its breaking steps stay in it.`);
+          out.push(u);
+          continue;
+        }
+      }
+      if (parts.length > 1) log(`${label(u.repo, u.private)}: ${parts.filter((p) => p.breaking).length} breaking step(s) go apart, because ${why === "red" ? "the CI of the update failed" : "they are apart since an earlier run"}.`);
+      out.push(...parts);
+    }
+    return out;
+  }
+
+  /**
+   * This function reads the break sections of the changelogs for the pull request of a breaking step. A public
+   * repository gets no text of a private package. A changelog that is not readable gives no text, and stops nothing.
+   */
+  async function breakNotes(u: RepoUpdate): Promise<BreakNote[]> {
+    const notes: BreakNote[] = [];
+    if (!u.breaking) return notes;
+    for (const dep of u.breaking.deps) {
+      const item = u.items.find((i) => i.dep === dep && i.newRange !== null);
+      const node = o.plan.nodes.find((n) => n.kind === "package" && n.name === dep);
+      if (!item || !node || (node.repoPrivate && !u.private)) continue;
+      try {
+        const path = [node.path, "CHANGELOG.md"].filter(Boolean).join("/");
+        const file = await gh.request<{ content?: string }>("GET", `${at(node.repo)}/contents/${path}`);
+        const text = file.data?.content ? breakText(Buffer.from(file.data.content, "base64").toString("utf8"), item.from, item.to) : null;
+        if (text !== null) notes.push({ dep, text });
+      } catch (e) {
+        stopOn(e);
+        log(`${label(u.repo, u.private)}: the changelog of a breaking step is not readable.`);
+      }
+    }
+    return notes;
+  }
+
   /** This function applies one adoption, and counts the pair of the mode `shadow` or the applied decision of the mode `one-candidate`. */
   async function updateOne(u: RepoUpdate): Promise<void> {
     const record = decisionRecord();
@@ -2499,7 +2639,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
 
   /** This function applies one adoption: one branch and one pull request for the repository. */
   async function updateRepo(u: RepoUpdate, record: DecisionRecord): Promise<void> {
-    const existing = open.get(u.repo) ?? null;
+    const existing = openFor(u) ?? null;
+    const branch = u.breaking?.branch ?? TRAIN_BRANCH;
     const urgent = isUrgent(u);
     const common = { repo: u.repo, private: u.private, actionId: u.actionId, kind: u.kind, wave: u.wave, items: u.items.length, ...(urgent ? { urgent } : {}), ...(u.held ? { held: u.held.items } : {}) };
     if (u.lockKind === "yarn") {
@@ -2518,28 +2659,28 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const meta = metaRes.data;
       if (!existing) {
         // A person closed a pull request with the same changes: the train does not open it again.
-        const declined = await declinedPr(u.repo, TRAIN_BRANCH, u.fingerprint);
+        const declined = await declinedPr(u.repo, branch, u.fingerprint);
         if (declined) {
           result({ ...common, state: "declined", pr: prRef(declined), autoMerge: null, ci: null, detail: "A closed pull request has the same changes. The train does not open it again." });
           return;
         }
       }
       const mode = modeOf(u.repo, u.private);
-      const target = { repo: u.repo, private: u.private, branch: TRAIN_BRANCH, defaultBranch: meta.default_branch, pr: existing };
+      const target = { repo: u.repo, private: u.private, branch, defaultBranch: meta.default_branch, pr: existing };
       // A branch with no candidate always gets a push from the strict rule. When the limit of the run holds that push, it
       // is held before the rules, so the mode shadow reads no fact for it.
       const heldFirst: HeldCause | null = !existing && !urgent && limitWait() !== null ? "limit" : null;
       const step = await candidateStep(mode, "update", common, target, meta, { fingerprint: u.fingerprint, items: candidateItems(u.items) }, urgent, record, heldFirst);
       if (step.done) return;
       const act = step.act;
-      const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch, TRAIN_BRANCH);
+      const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch, branch);
       // A branch with these changes on the current default branch needs no push.
       const due = act !== null || !existing || rebuild || bodyFingerprint(existing.body) !== u.fingerprint;
       const wait = urgent ? null : limitWait();
       // A commit of another author on the branch: the push waits, so it does not drop that commit. The retry label lets a person ask for a new build.
       const others = existing && due && wait === null && !act?.removeLabel ? await othersHold(u.repo, existing, meta.default_branch, mode) : null;
       if (existing && others !== null) {
-        result({ ...common, pr: prRef(existing), ...(await keepBranch(u.repo, existing, meta, TRAIN_BRANCH, others, record)) });
+        result({ ...common, pr: prRef(existing), ...(await keepBranch(u.repo, existing, meta, branch, others, record)) });
         return;
       }
       if (o.dryRun && (wait === null || !due)) {
@@ -2559,7 +2700,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       if (wait !== null) {
         // No clone: each clone can push. The next run reads the plan again, so it pushes the newest versions.
         if (existing && !o.dryRun) await disableAutoMerge(existing, u.repo);
-        const s = existing && !o.dryRun ? await settle(u.repo, existing, meta) : null;
+        const s = existing && !o.dryRun ? await settle(u.repo, existing, meta, branch) : null;
         const state: RepoState = !s || (due && s.state === "unchanged") ? "waiting" : s.state;
         record.cause = state === "waiting" ? "limit" : (s?.held ?? null);
         record.caughtUp = s?.caughtUp === true;
@@ -2580,7 +2721,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         record.cause = "young";
         // CI refuses a lockfile with a version younger than the minimumReleaseAge of pnpm. The update waits for its age.
         const ready = r.young.map((y) => `${y.dep}@${y.version} at ${y.readyAt}`).join(", ");
-        if (existing) await closeTrainPr(u.repo, existing, `its versions are younger than the minimumReleaseAge of pnpm. A later run opens it again (ready: ${ready})`);
+        if (existing) await closeTrainPr(u.repo, existing, `its versions are younger than the minimumReleaseAge of pnpm. A later run opens it again (ready: ${ready})`, branch);
         result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: `It waits for the minimumReleaseAge of pnpm: ${ready}.${existing ? " The train closed the pull request." : ""}` });
         return;
       }
@@ -2596,14 +2737,14 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const pushed = r.status === "pushed";
       await publish({
         common,
-        branch: TRAIN_BRANCH,
+        branch,
         existing,
         meta,
         pushed,
         sha: r.sha,
         title: prTitle(shown),
-        body: prBody(shown, r, marksOf(mode, attemptOf(existing, u.fingerprint, pushed, act, record.facts?.ci?.state === "failed"), candidateItems(shown.items))),
-        note: `${rebuildWhy.get(`${u.repo}@${TRAIN_BRANCH}`) ?? ""}${r.unresolved.length > 0 ? ` Unresolved: ${r.unresolved.join(", ")}.` : ""}`,
+        body: prBody(shown, r, marksOf(mode, attemptOf(existing, u.fingerprint, pushed, act, record.facts?.ci?.state === "failed"), candidateItems(shown.items)), await breakNotes(shown)),
+        note: `${rebuildWhy.get(`${u.repo}@${branch}`) ?? ""}${r.unresolved.length > 0 ? ` Unresolved: ${r.unresolved.join(", ")}.` : ""}`,
         settle: act === null,
         ...(act?.removeLabel ? { removeLabel: policy.retryLabel } : {}),
         record,
