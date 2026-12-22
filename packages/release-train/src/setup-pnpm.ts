@@ -47,7 +47,7 @@ function pairOf(map: YAMLMap, key: string): Pair | undefined {
 }
 
 /** This function gives the source text of a scalar value of a map, or undefined. The source keeps `10.10`, which is 10.1 as a number. */
-function textOf(map: YAMLMap, key: string): string | undefined {
+function scalarSourceOf(map: YAMLMap, key: string): string | undefined {
   const value = pairOf(map, key)?.value;
   return isScalar(value) ? (value.source ?? String(value.value)) : undefined;
 }
@@ -64,7 +64,7 @@ function stepsOf(root: unknown): YAMLMap[][] {
 
 /** This function tells if a step puts the repository itself into the workspace folder. */
 function checksOut(step: YAMLMap): boolean {
-  if (textOf(step, "uses")?.startsWith("actions/checkout@") !== true) return false;
+  if (scalarSourceOf(step, "uses")?.startsWith("actions/checkout@") !== true) return false;
   const inputs = pairOf(step, "with")?.value;
   return !isMap(inputs) || (pairOf(inputs, "repository") === undefined && pairOf(inputs, "path") === undefined);
 }
@@ -148,7 +148,7 @@ export async function moveSetupPnpm({ text, uses, read }: SetupPnpmInput): Promi
       if (!isScalar(value) || !value.range || typeof value.value !== "string" || !value.value.startsWith(OLD_ACTION)) continue;
       const line = lineOf(value.range[0]);
       const match = OLD_LINE.exec(lines[line] ?? "");
-      const id = textOf(step, "id");
+      const id = scalarSourceOf(step, "id");
       if (match === null || step.flow === true) stays.push({ line: line + 1, reason: "the step is not a block of one key on each line" });
       else if (id !== undefined && text.includes(`steps.${id}.outputs.`)) stays.push({ line: line + 1, reason: `the workflow reads the outputs of the step \`${id}\`` });
       else {
