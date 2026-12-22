@@ -316,14 +316,17 @@ export interface UpdateResult {
    * `pushed`: the branch has a new commit. `same`: the branch already has these changes.
    * `no-change`: the update changes no file. `unresolved`: the lockfile holds no target version.
    * `young`: each target version is younger than the minimumReleaseAge of pnpm. `failed`: an error.
+   * `tarball`: the registry does not give the tarball of a target version yet, so the update changed nothing.
    */
-  status: "pushed" | "same" | "no-change" | "unresolved" | "young" | "failed";
+  status: "pushed" | "same" | "no-change" | "unresolved" | "young" | "tarball" | "failed";
   sha: string | null;
   changes: LockChange[];
   /** The packages that do not have their target version in the lockfile after the update. */
   unresolved: string[];
   /** The packages that wait for the minimumReleaseAge of pnpm. The update leaves them out. */
   young: YoungItem[];
+  /** The versions with no tarball on the registry yet, as `name@version`. Only the status `tarball` has them. */
+  tarballs?: string[];
   /** The exact versions that the update puts into `minimumReleaseAgeExclude`, because a person named them as urgent. */
   urgentAge?: string[];
   tool: string | null;
@@ -449,7 +452,7 @@ export interface CandidatePair {
  * rule. The mode `one-candidate` has the same causes, so a decision that such a cause holds is not a difference between the rules.
  * In the mode `one-candidate`, it stops the applied decision of the rules.
  * `limit`: the limit of pushes of the run. `busy`: the busy runners stop a sync push. `young`: the target versions are
- * younger than the minimumReleaseAge of pnpm. `release-run`: a merge that changes workflow files waits for the release
+ * younger than the minimumReleaseAge of pnpm. `tarball`: the registry does not give the tarball of a target version yet. `release-run`: a merge that changes workflow files waits for the release
  * runs. `skip`: the update or the sync changes no file. `error`: the work in the clone failed.
  * `release-check`: the repository publishes, and no release check passed on the head commit (see `releaseCheckLets`).
  * `merge-failed`: GitHub refused the merge of a candidate, and no push follows. Only the mode `one-candidate` gives it.
@@ -457,7 +460,7 @@ export interface CandidatePair {
  * `merge-gate`: the change covers a merge gate of the repository, and its commit status is missing, not `success` or old (see `merge-gates.ts`).
  * `permissions`: the permission gate holds the pins of the template sync. A called workflow at the new commit asks for more permissions than its caller job grants (see the entry /permissions of @mark1russell7/conventions).
  */
-export type HeldCause = "limit" | "busy" | "young" | "release-run" | "release-check" | "skip" | "error" | "merge-failed" | "other-commits" | "merge-gate" | "permissions";
+export type HeldCause = "limit" | "busy" | "young" | "tarball" | "release-run" | "release-check" | "skip" | "error" | "merge-failed" | "other-commits" | "merge-gate" | "permissions";
 
 /**
  * A decision of the candidate rules in a count. `not read`: the run read no fact for the branch. In a held pair, the branch
@@ -2582,6 +2585,12 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         const ready = r.young.map((y) => `${y.dep}@${y.version} at ${y.readyAt}`).join(", ");
         if (existing) await closeTrainPr(u.repo, existing, `its versions are younger than the minimumReleaseAge of pnpm. A later run opens it again (ready: ${ready})`);
         result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: `It waits for the minimumReleaseAge of pnpm: ${ready}.${existing ? " The train closed the pull request." : ""}` });
+        return;
+      }
+      if (r.status === "tarball") {
+        record.cause = "tarball";
+        // An install of such a version fails in CI. An open pull request stays as it is, and the next run tries again.
+        result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: `It waits for the tarball of ${(r.tarballs ?? []).join(", ")} on npm.` });
         return;
       }
       if ((r.status === "no-change" || r.status === "unresolved") && !existing) {
