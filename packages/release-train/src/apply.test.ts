@@ -660,8 +660,8 @@ describe("apply", () => {
       expect(x.updated).toBe(false);
       expect(x.labels).toContain(BEHIND_LABEL);
       expect(x.calls.find((c) => c.method === "PUT" && c.path.endsWith("/merge"))?.body).toEqual({ merge_method: "merge", sha: "sha7" });
-      // The check before the rebuild and settle share one read of the rule.
-      expect(x.calls.filter((c) => c.path === `${base}/${R}/compare/base1...main1`)).toHaveLength(1);
+      // The check before the rebuild and settle share one read of the rule. The candidate rules read the same rule one time.
+      expect(x.calls.filter((c) => c.path === `${base}/${R}/compare/base1...main1`)).toHaveLength(2);
     });
 
     it("builds the branch again from main when the commits behind change the lockfile, and tells why", async () => {
@@ -2354,15 +2354,15 @@ describe("the candidate rules in a run of apply", () => {
   const fp = (repo: string = S): string => selectUpdates(fixture(), [repo]).ready[0]?.fingerprint ?? "";
   /**
    * The routes of a repository with the open candidate #7. The default repository is the private repository `S`. By
-   * default, the candidate is green, 2 commits behind and has no change of its surface.
+   * default, the candidate is green, 2 commits behind on a merge base 3 hours old, and the rule of behind-merge.ts merges it.
    */
-  const routes = (o: { repo?: string; body?: string; labels?: { name: string }[]; checks?: unknown[]; behind?: number; pushedAt?: string; merge?: Handler } = {}): Record<string, Handler> => {
+  const routes = (o: { repo?: string; body?: string; labels?: { name: string }[]; checks?: unknown[]; behind?: number; baseAt?: string; mainFiles?: string[]; pushedAt?: string; merge?: Handler } = {}): Record<string, Handler> => {
     const R = o.repo ?? S;
     const pr = pull(7, R, { body: o.body ?? `x <!-- release-train:fingerprint=${fp(R)} -->`, labels: o.labels ?? [{ name: TRAIN_LABEL }] });
     return {
       [`GET ${base}/${R}`]: meta,
       [`GET ${base}/${R}/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pr] : []],
-      [`GET ${base}/${R}/pulls/7`]: () => [200, { ...pr, mergeable: true }],
+      [`GET ${base}/${R}/pulls/7`]: () => [200, { ...pr, mergeable: true, merge_commit_sha: "tm1" }],
       [`PATCH ${base}/${R}/pulls/7`]: (b) => [200, { ...pr, ...b }],
       [`POST ${base}/${R}/labels`]: () => [201, {}],
       [`POST ${base}/${R}/issues/7/labels`]: () => [200, []],
@@ -2371,8 +2371,9 @@ describe("the candidate rules in a run of apply", () => {
       [`GET ${base}/${R}/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
       [`GET ${base}/${R}/commits/sha7`]: () => [200, { commit: { committer: { date: o.pushedAt ?? "2026-11-11T08:00:00Z" } } }],
       [`GET ${base}/${R}/actions/runs`]: () => [200, { workflow_runs: [] }],
-      [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.behind ?? 2, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/${R}/compare/mb1...main`]: () => [200, { files: [{ filename: "src/index.ts" }] }],
+      [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.behind ?? 2, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1", commit: { committer: { date: o.baseAt ?? "2026-11-11T09:00:00Z" } } }, base_commit: { sha: "main1" } }],
+      [`GET ${base}/${R}/compare/mb1...main1`]: () => [200, { files: (o.mainFiles ?? ["src/index.ts"]).map((filename) => ({ filename })) }],
+      [`GET ${base}/${R}/commits/tm1`]: () => [200, { parents: [{ sha: "main1" }, { sha: "sha7" }] }],
       [`GET ${base}/${R}/commits/main`]: () => [200, { sha: "head1" }],
       [`PUT ${base}/${R}/pulls/7/merge`]: o.merge ?? (() => [200, { merged: true }]),
       [`DELETE ${base}/${R}/git/refs/heads/${TRAIN_BRANCH}`]: () => [204, null],
@@ -2392,21 +2393,21 @@ describe("the candidate rules in a run of apply", () => {
   const patched = (calls: Call[]): string => String(calls.find((c) => c.method === "PATCH" && c.path === `${base}/${S}/pulls/7`)?.body?.["body"]);
 
   it("in the mode shadow acts as the strict rule, and counts and logs the decision of the candidate rules", async () => {
-    const s = server(routes());
+    const s = server(routes({ mainFiles: ["pnpm-lock.yaml"] }));
     const { up, rebuilds } = recorder();
     const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: false, only: [S], now: NOW, candidatePolicy: SHADOW });
-    // The strict rule builds the branch again because it is behind. The candidate rules merge it: its surface did not change.
+    // The commits behind change the lockfile. One rule (behind-merge.ts) decides in each mode, so both build the branch again.
     expect(rebuilds).toEqual([true]);
     expect(r.results[0]).toMatchObject({ state: "updated" });
     expect(s.calls.some((c) => c.method === "PUT")).toBe(false);
     expect(r.candidates?.mode).toBe("shadow");
-    // Each row of the pairs has the code of the decision. The routes have no run of the default branch, so the merge has no read of it.
-    expect(r.candidates?.pairs).toEqual([{ today: "push", next: "merge", rule: "R2", code: "green-behind-main-no-read", count: 1 }]);
+    // Each row of the pairs has the code of the decision.
+    expect(r.candidates?.pairs).toEqual([{ today: "push", next: "push", rule: "R2", code: "behind-blocked-file", count: 1 }]);
     expect(r.candidates?.requests).toBeGreaterThan(0);
     const summary = applySummary(publicReport(r));
     expect(summary).toContain(`Candidate rules (mode shadow, share ${SHADOW.share}): 0 decisions applied, 1 decisions compared`);
     expect(summary).toContain("| Strict rule | Candidate rules | Rule | Code | Count |");
-    expect(summary).toContain("| push | merge | R2 | green-behind-main-no-read | 1 |");
+    expect(summary).toContain("| push | push | R2 | behind-blocked-file | 1 |");
     // The marks of the body: the attempt and the items. CI was green before the push, so the attempt starts at 1 again.
     // The mode shadow tells nothing of the retry label.
     const body = patched(s.calls);
@@ -2491,20 +2492,21 @@ describe("the candidate rules in a run of apply", () => {
   });
 
   it("in the mode strict reads no fact of the candidate rules and writes no mark", async () => {
-    const s = server(routes());
+    const s = server(routes({ mainFiles: ["pnpm-lock.yaml"] }));
     const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: recorder().up, dryRun: false, only: [S], now: NOW, candidatePolicy: { ...CANDIDATE_POLICY, mode: "strict" } });
     expect(r.candidates).toBeUndefined();
-    expect(s.calls.some((c) => c.path.includes("/actions/runs") || c.path.includes("/compare/mb1"))).toBe(false);
+    // The strict rule reads the runs of the head for the CI state. Only the candidate rules read the runs of other branches (R0) and the head of main (R4).
+    expect(s.calls.some((c) => c.path.includes("/actions/runs?status=") || c.path.endsWith("/commits/main"))).toBe(false);
     expect(patched(s.calls)).not.toContain("release-train:attempt");
   });
 
-  it("in the mode one-candidate merges a green candidate that is behind when its surface did not change, with no push", async () => {
+  it("in the mode one-candidate merges a green candidate that is behind when the rule of behind-merge.ts merges it, with no push", async () => {
     const s = server(routes());
     const { up, rebuilds } = recorder();
     const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: false, only: [S], now: NOW, candidatePolicy: one });
     expect(rebuilds).toEqual([]);
     expect(r.results[0]).toMatchObject({ state: "merged", ci: "green", mergedBehind: 2 });
-    expect(r.results[0]?.detail).toContain("2 commit(s) behind, with no change of its surface");
+    expect(r.results[0]?.detail).toContain("2 commit(s) behind on a merge base 3.0 hours old");
     // The count is not a name, so the public report keeps it for a private repository.
     expect(publicReport(r).results[0]).toMatchObject({ private: true, mergedBehind: 2 });
     expect(s.calls.find((c) => c.method === "PUT")?.body).toEqual({ merge_method: "merge", sha: "sha7" });

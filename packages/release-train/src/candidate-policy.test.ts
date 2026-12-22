@@ -1,6 +1,5 @@
 // All repository and package names in these tests are made up.
 import { describe, expect, it } from "vitest";
-import { COMPARE_FILES_MAX } from "./apply.ts";
 import {
   CANDIDATE_CODES,
   CANDIDATE_POLICY,
@@ -20,18 +19,26 @@ import {
   nextAttempt,
   paceHours,
   shareOf,
-  surfaceChanged,
-  surfaceOf,
   syncItems,
-  treePathsChanged,
   syncMonotone,
 } from "./candidate-policy.ts";
-import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateNeed, CandidatePolicy, PlanChangeChoice, TreeEntry } from "./candidate-policy.ts";
+import type { CandidateCode, CandidateDecision, CandidateFacts, CandidateItem, CandidateNeed, CandidatePolicy, PlanChangeChoice } from "./candidate-policy.ts";
+import { BEHIND_MERGE_POLICY, behindMerge } from "./behind-merge.ts";
+import type { BehindMergeCode, BehindMergeFacts, BehindMergeVerdict } from "./behind-merge.ts";
 
 const H = 3_600_000;
 const NOW = Date.parse("2026-11-11T12:00:00Z");
 const P: CandidatePolicy = { ...CANDIDATE_POLICY, mode: "one-candidate" };
 const ITEMS: CandidateItem[] = [{ dep: "@acme/core", to: "1.2.0" }];
+
+/** The decision of the rule of behind-merge.ts for facts that merge, with changes. The strict rule decides from the same facts. */
+function behindVerdict(over: Partial<BehindMergeFacts> = {}): BehindMergeVerdict {
+  const v = behindMerge(BEHIND_MERGE_POLICY, { behind: 40, baseAgeHours: 2, mainFiles: ["src/a.ts"], mainFilesCut: false, mergeable: true, testMergeCurrent: true, ...over });
+  if (v === null) throw new Error("the rule needs one more fact");
+  return v;
+}
+/** The candidate changes a file of the install, and the default branch does too. */
+const BLOCKED = behindVerdict({ mainFiles: ["pnpm-lock.yaml"] });
 
 /** An open green candidate of a public repository, with each lazy fact read: it merges. */
 function facts(over: Partial<CandidateFacts> = {}): CandidateFacts {
@@ -47,7 +54,7 @@ function facts(over: Partial<CandidateFacts> = {}): CandidateFacts {
     ci: { state: "green", stuck: false },
     mergeable: true,
     behind: 0,
-    surfaceChanged: false,
+    behindMerge: behindVerdict(),
     otherRuns: 0,
     lastPushAt: NOW - 2 * H,
     costMinutes: 10,
@@ -66,8 +73,8 @@ function decision(f: CandidateFacts, p: CandidatePolicy = P): CandidateDecision 
 /** The needs and the decision when the lazy facts come from `full` one at a time. */
 async function lazy(full: CandidateFacts, p: CandidatePolicy = P): Promise<{ decision: CandidateDecision; needs: CandidateNeed[] }> {
   const start: CandidateFacts = { ...full };
-  for (const k of ["ci", "mergeable", "behind", "surfaceChanged", "otherRuns", "lastPushAt", "costMinutes", "mainHealth"] as const) delete start[k];
-  const field: Record<CandidateNeed, keyof CandidateFacts> = { ci: "ci", mergeable: "mergeable", behind: "behind", surface: "surfaceChanged", otherRuns: "otherRuns", lastPush: "lastPushAt", cost: "costMinutes", mainHealth: "mainHealth" };
+  for (const k of ["ci", "mergeable", "behind", "behindMerge", "otherRuns", "lastPushAt", "costMinutes", "mainHealth"] as const) delete start[k];
+  const field: Record<CandidateNeed, keyof CandidateFacts> = { ci: "ci", mergeable: "mergeable", behind: "behind", behindMerge: "behindMerge", otherRuns: "otherRuns", lastPush: "lastPushAt", cost: "costMinutes", mainHealth: "mainHealth" };
   const r = await decideWith(p, start, async (need) => ({ [field[need]]: full[field[need]] }));
   return { decision: r.decision, needs: r.needs };
 }
@@ -143,23 +150,35 @@ describe("R1, no preemption", () => {
 });
 
 describe("R2, exact staleness", () => {
-  it("R2: a green candidate that is behind merges when its surface did not change", () => {
-    expect(decision(facts({ behind: 40 }))).toMatchObject({ action: "merge", rule: "R2" });
+  it("R2: a green candidate that is behind merges when the rule of behind-merge.ts merges it, with the reason of that rule", () => {
+    const d = decision(facts({ behind: 40 }));
+    expect(d).toMatchObject({ action: "merge", rule: "R2", code: "green-behind" });
+    expect(d.reason).toContain(behindVerdict().reason);
   });
 
-  it("R2: a change of the surface makes the candidate stale", () => {
-    expect(decision(facts({ behind: 40, surfaceChanged: true }))).toMatchObject({ action: "push", rule: "R2", attempt: 1, rebuild: true });
+  it("R2: each no of the rule of behind-merge.ts makes the candidate stale, with the code and the reason of that rule", () => {
+    const no: [BehindMergeCode, Partial<BehindMergeFacts>][] = [
+      ["base-age-no-read", { baseAgeHours: null }],
+      ["too-old", { baseAgeHours: 30 }],
+      ["main-files-no-read", { mainFiles: null }],
+      ["main-files-cut", { mainFilesCut: true }],
+      ["blocked-file", { mainFiles: ["packages/a/package.json"] }],
+      ["mergeable-unknown", { mergeable: null }],
+      ["not-mergeable", { mergeable: false }],
+      ["test-merge-no-read", { testMergeCurrent: null }],
+      ["test-merge-stale", { testMergeCurrent: false }],
+    ];
+    for (const [code, over] of no) {
+      const v = behindVerdict(over);
+      const d = decision(facts({ behind: 40, behindMerge: v }));
+      expect(d).toMatchObject({ action: "push", rule: "R2", code: `behind-${code}`, attempt: 1, rebuild: true });
+      expect(d.reason).toContain(v.reason);
+    }
   });
 
-  it("R2: a list of files that GitHub cut gives its own reason, not the reason of a real change", () => {
-    const d = decision(facts({ behind: 40, surfaceChanged: true, surfaceCut: true }));
-    // The code tells the two cases apart, so the log of a private repository also tells them apart.
-    expect(d).toMatchObject({ action: "push", rule: "R2", code: "surface-list-cut", rebuild: true });
-    expect(decision(facts({ behind: 40, surfaceChanged: true }))).toMatchObject({ action: "push", rule: "R2", code: "surface-changed", rebuild: true });
-    expect(d.reason).toContain(`cut a list of files of the surface check at ${COMPARE_FILES_MAX} files`);
-    expect(d.reason).not.toContain("changed a file of the surface");
-    // A real change keeps its reason.
-    expect(decision(facts({ behind: 40, surfaceChanged: true })).reason).toBe("the default branch changed a file of the surface of the candidate");
+  it("R2: with no policy of the rule, each candidate that is behind gets a new build, as in the strict rule", () => {
+    expect(decision(facts({ behind: 40, behindMerge: null }))).toMatchObject({ action: "push", rule: "R2", code: "behind-no-policy", rebuild: true });
+    expect(decision(facts({ behind: 0, behindMerge: null }))).toMatchObject({ action: "merge", code: "green-current" });
   });
 
   it("R2: a candidate that GitHub cannot merge is stale", () => {
@@ -170,114 +189,20 @@ describe("R2, exact staleness", () => {
     expect(decision(facts({ behind: 3, mergeRefused: true }))).toMatchObject({ action: "push", rule: "R2" });
   });
 
-  it("R2: a failed read of behind counts as behind, and the surface decides", async () => {
-    const r = await lazy(facts({ behind: null, surfaceChanged: true }));
+  it("R2: a failed read of behind counts as behind, and the rule of behind-merge.ts decides", async () => {
+    const r = await lazy(facts({ behind: null, behindMerge: behindVerdict({ baseAgeHours: null }) }));
     expect(r.decision).toMatchObject({ action: "push", rule: "R2" });
-    expect(r.needs).toContain("surface");
+    expect(r.needs).toContain("behindMerge");
   });
 
-  it("R2: the train reads the surface only when the candidate is behind", async () => {
-    const r = await lazy(facts({ behind: 0, surfaceChanged: true }));
+  it("R2: the train reads the rule of behind-merge.ts only when the candidate is behind", async () => {
+    const r = await lazy(facts({ behind: 0, behindMerge: BLOCKED }));
     expect(r.decision).toMatchObject({ action: "merge" });
-    expect(r.needs).not.toContain("surface");
+    expect(r.needs).not.toContain("behindMerge");
   });
 
   it("R2: a stale candidate waits for the pace", () => {
     expect(decision(facts({ mergeable: false, lastPushAt: NOW - 30 * 60_000 }))).toMatchObject({ action: "wait", rule: "R3", until: NOW + 30 * 60_000 });
-  });
-});
-
-describe("surfaceChanged", () => {
-  it("gives false for files that the candidate does not change", () => {
-    expect(surfaceChanged({ files: ["package.json"], cut: false }, { files: ["src/a.ts", "README.md"], cut: false })).toBe(false);
-  });
-
-  it("gives true for a file of the candidate", () => {
-    expect(surfaceChanged({ files: ["package.json"], cut: false }, { files: ["package.json"], cut: false })).toBe(true);
-  });
-
-  it("adds the files of pnpm when the candidate changes the lockfile", () => {
-    const c = { files: ["package.json", "pnpm-lock.yaml"], cut: false };
-    expect(surfaceChanged(c, { files: ["pnpm-workspace.yaml"], cut: false })).toBe(true);
-    expect(surfaceChanged(c, { files: [".npmrc"], cut: false })).toBe(true);
-    expect(surfaceChanged({ files: ["package.json"], cut: false }, { files: [".npmrc"], cut: false })).toBe(false);
-  });
-
-  it("counts a list that GitHub cut short as a change", () => {
-    expect(surfaceChanged({ files: ["a"], cut: true }, { files: [], cut: false })).toBe(true);
-    expect(surfaceChanged({ files: ["a"], cut: false }, { files: ["b"], cut: true })).toBe(true);
-  });
-});
-
-describe("surfaceOf", () => {
-  it("gives the files of the candidate, and the files of pnpm only with a lockfile", () => {
-    expect(surfaceOf(["package.json"])).toEqual(["package.json"]);
-    expect(surfaceOf(["packages/a/package.json", "pnpm-lock.yaml"])).toEqual([".npmrc", "packages/a/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]);
-  });
-});
-
-describe("treePathsChanged", () => {
-  // Made-up trees: a root with one folder, each by its sha.
-  const blob = (path: string, sha: string, mode = "100644"): TreeEntry => ({ path, mode, type: "blob", sha });
-  const dir = (path: string, sha: string): TreeEntry => ({ path, mode: "040000", type: "tree", sha });
-  const reader = (trees: Record<string, TreeEntry[] | null>) => {
-    const reads: string[] = [];
-    const read = async (t: string) => {
-      reads.push(t);
-      return trees[t] ?? null;
-    };
-    return { read, reads };
-  };
-  const trees = {
-    base: [blob("package.json", "p1"), blob("pnpm-lock.yaml", "l1"), dir("packages", "d1"), dir("docs", "x1")],
-    d1: [dir("a", "a1")],
-    a1: [blob("package.json", "ap1")],
-  };
-
-  it("gives no change when each file of the paths has the same sha, and reads no folder with the same sha", async () => {
-    const { read, reads } = reader({ ...trees, main: [blob("package.json", "p1"), blob("pnpm-lock.yaml", "l1"), dir("packages", "d1"), dir("docs", "x2")] });
-    expect(await treePathsChanged(read, "base", "main", ["package.json", "pnpm-lock.yaml", "packages/a/package.json"])).toBe(false);
-    expect(reads.sort()).toEqual(["base", "main"]);
-  });
-
-  it("finds a changed file deep in a folder", async () => {
-    const { read } = reader({ ...trees, main: [blob("package.json", "p1"), dir("packages", "d2")], d2: [dir("a", "a2")], a2: [blob("package.json", "ap2")] });
-    expect(await treePathsChanged(read, "base", "main", ["packages/a/package.json"])).toBe(true);
-  });
-
-  it("gives no change when only other files of a changed folder changed", async () => {
-    const { read } = reader({ ...trees, main: [dir("packages", "d2")], d2: [dir("a", "a2")], a2: [blob("package.json", "ap1"), blob("README.md", "r1")] });
-    expect(await treePathsChanged(read, "base", "main", ["packages/a/package.json"])).toBe(false);
-  });
-
-  it("counts a file that is in one tree only, and a new mode, as a change", async () => {
-    expect(await treePathsChanged(reader({ ...trees, main: [] }).read, "base", "main", ["package.json"])).toBe(true);
-    expect(await treePathsChanged(reader({ ...trees, main: [blob("package.json", "p1", "100755")] }).read, "base", "main", ["package.json"])).toBe(true);
-    expect(await treePathsChanged(reader({ ...trees, main: [dir("packages", "d1")] }).read, "base", "main", ["packages/b/new.ts", "package.json"])).toBe(true);
-  });
-
-  it("reads a folder that is in one tree only against an empty tree", async () => {
-    const { read, reads } = reader({ ...trees, main: [blob("package.json", "p1"), dir("packages", "d1"), dir("tools", "t1")], t1: [blob("x.ts", "x1")] });
-    expect(await treePathsChanged(read, "base", "main", ["tools/x.ts"])).toBe(true);
-    expect(reads).toContain("t1");
-    expect(await treePathsChanged(reader({ ...trees, main: [dir("tools", "t1")], t1: [blob("y.ts", "y1")] }).read, "base", "main", ["tools/x.ts"])).toBe(false);
-  });
-
-  it("gives null when a needed read failed and no change was found", async () => {
-    expect(await treePathsChanged(reader({ ...trees, main: null }).read, "base", "main", ["package.json"])).toBeNull();
-    const deep = reader({ base: trees.base, d1: trees.d1, main: [blob("package.json", "p1"), dir("packages", "d2")], d2: null });
-    expect(await treePathsChanged(deep.read, "base", "main", ["packages/a/package.json"])).toBeNull();
-  });
-
-  it("gives a change before a failed read of another folder", async () => {
-    const { read } = reader({ base: trees.base, main: [blob("package.json", "p2"), dir("packages", "d2")], d2: null });
-    expect(await treePathsChanged(read, "base", "main", ["package.json", "packages/a/package.json"])).toBe(true);
-  });
-
-  it("gives no change for no paths, with no read", async () => {
-    const { read, reads } = reader({});
-    expect(await treePathsChanged(read, "base", "main", [])).toBe(false);
-    expect(reads).toEqual([]);
   });
 });
 
@@ -603,8 +528,16 @@ describe("the codes of the decisions", () => {
     ["building", facts(ci("running"))],
     ["merge-refused", facts({ behind: 3, mergeRefused: true })],
     ["not-mergeable", facts({ mergeable: false })],
-    ["surface-list-cut", facts({ behind: 40, surfaceChanged: true, surfaceCut: true })],
-    ["surface-changed", facts({ behind: 40, surfaceChanged: true })],
+    ["behind-no-policy", facts({ behind: 40, behindMerge: null })],
+    ["behind-base-age-no-read", facts({ behind: 40, behindMerge: behindVerdict({ baseAgeHours: null }) })],
+    ["behind-too-old", facts({ behind: 40, behindMerge: behindVerdict({ baseAgeHours: 25 }) })],
+    ["behind-main-files-no-read", facts({ behind: 40, behindMerge: behindVerdict({ mainFiles: null }) })],
+    ["behind-main-files-cut", facts({ behind: 40, behindMerge: behindVerdict({ mainFilesCut: true }) })],
+    ["behind-blocked-file", facts({ behind: 40, behindMerge: BLOCKED })],
+    ["behind-mergeable-unknown", facts({ behind: 40, mergeable: null, behindMerge: behindVerdict({ mergeable: null }) })],
+    ["behind-not-mergeable", facts({ behind: 40, mergeable: null, behindMerge: behindVerdict({ mergeable: false }) })],
+    ["behind-test-merge-no-read", facts({ behind: 40, behindMerge: behindVerdict({ testMergeCurrent: null }) })],
+    ["behind-test-merge-stale", facts({ behind: 40, behindMerge: behindVerdict({ testMergeCurrent: false }) })],
     ["plan-changed-no-items", facts({ ...plan2, open: { ...facts().open!, items: null } })],
     ["plan-changed", facts({ plan: { fingerprint: "fp2", items: [{ dep: "@acme/util", to: "2.0.0" }] } })],
     ["yield", facts({ otherRuns: 1 })],
@@ -858,7 +791,7 @@ function replay(choice: PlanChangeChoice, kind: CandidateFacts["kind"] = "update
       ci: { state: open && t >= open.doneAt ? "green" : "running", stuck: false },
       mergeable: true,
       behind: Math.floor((t - start) / (4 * 60_000)) + 1,
-      surfaceChanged: false,
+      behindMerge: behindVerdict(),
       otherRuns: 0,
       lastPushAt,
       costMinutes: cost,

@@ -12,14 +12,18 @@
  *   behind is no limit. A busy default branch takes 100 commits in one hour. A limit of 20 commits gave a new build at
  *   each run of the train, so the branch did not merge.
  * - The commits behind change no file that changes the install: a `package.json`, the lockfile, `.npmrc` or
- *   `pnpm-workspace.yaml`, in any folder, and no workflow file. GitHub can cut a list of files short, and a cut list counts
- *   as a change.
+ *   `pnpm-workspace.yaml`, in any folder, and no workflow file. GitHub can cut a list of files short. Then the reader finds
+ *   the changed files in the git trees of the merge base and of the default branch (`treeBlockedFiles`). A cut list with no
+ *   read of the trees counts as a change.
  * - GitHub can merge the branch (`mergeable` is true), and the first parent of its test merge commit is the current head of
  *   the default branch. So the merge read is of the current base, not of an old one.
  *
  * GitHub computes `mergeable` in the background, so a null is no answer. The reader reads it again, `mergeableReads`
  * times with `mergeableWaitMs` between the reads. A null after the last read gives a new build, with the code
  * `mergeable-unknown`.
+ *
+ * One rule decides in each mode: the strict rule of apply.ts and the candidate rules (R2, candidate-policy.ts) both use
+ * `readBehindMerge` (roadmap item RT27).
  */
 
 /** The policy of the merge of a branch that is behind its default branch. */
@@ -30,6 +34,8 @@ export interface BehindMergePolicy {
   readonly blockedNames: readonly string[];
   /** The folders whose files stop the merge when a commit behind changes one of them. */
   readonly blockedFolders: readonly string[];
+  /** The most reads of git trees for one list of files that GitHub cut short. Past it, the cut list counts as a change. */
+  readonly treeReadsMax: number;
   /** The count of the reads of the mergeable state of GitHub. */
   readonly mergeableReads: number;
   /** The wait between two reads of the mergeable state, in milliseconds. */
@@ -40,12 +46,14 @@ export interface BehindMergePolicy {
 
 /**
  * The policy of the train, with the values of 2026-12-03. The limit of the age is the yield window of the train (24 hours),
- * so a pull request in its yield window keeps its build.
+ * so a pull request in its yield window keeps its build. The limit of the tree reads is for 100 changed folders: on
+ * 2026-12-22, the busiest repository changed files in 71 folders in 6 hours.
  */
 export const BEHIND_MERGE_POLICY: BehindMergePolicy = {
   maxBaseAgeHours: 24,
   blockedNames: ["package.json", "pnpm-lock.yaml", ".npmrc", "pnpm-workspace.yaml"],
   blockedFolders: [".github/workflows/"],
+  treeReadsMax: 200,
   mergeableReads: 5,
   mergeableWaitMs: 10_000,
   backstopDays: 7,
@@ -99,6 +107,64 @@ export interface BehindMergeVerdict {
 export function blockedFiles(p: BehindMergePolicy, files: readonly string[]): string[] {
   const names = new Set(p.blockedNames);
   return files.filter((f) => names.has(f.slice(f.lastIndexOf("/") + 1)) || p.blockedFolders.some((d) => f.startsWith(d)));
+}
+
+/** One entry of a git tree: a file (blob), a folder (tree) or a submodule (commit). */
+export interface TreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string;
+}
+
+/** A reader of one level of a git tree, by the sha of the tree or of a commit. Null: the read failed, or GitHub cut the tree. */
+export type TreeRead = (treeish: string) => Promise<readonly TreeEntry[] | null>;
+
+/**
+ * This function gives the blocked files that are different in the git trees `from` and `to`. It reads the two trees one level
+ * at a time, from the root. Two folders with the same sha have the same files, so it does not read them. A file that is in one
+ * tree only, or that has a different sha or mode, is a change. It stops at the first level with a blocked file. Null: a read
+ * failed or the limit `treeReadsMax` stopped the reads, and no blocked file was found before it.
+ */
+export async function treeBlockedFiles(p: BehindMergePolicy, read: TreeRead, from: string, to: string): Promise<string[] | null> {
+  let level: { folder: string; a: string | null; b: string | null }[] = [{ folder: "", a: from, b: to }];
+  let reads = 0;
+  while (level.length > 0) {
+    const next: typeof level = [];
+    const changed: string[] = [];
+    let unread = false;
+    for (const { folder, a, b } of level) {
+      reads += (a === null ? 0 : 1) + (b === null ? 0 : 1);
+      if (reads > p.treeReadsMax) {
+        unread = true;
+        break;
+      }
+      const ea = a === null ? [] : await read(a);
+      const eb = b === null ? [] : await read(b);
+      if (ea === null || eb === null) {
+        unread = true;
+        continue;
+      }
+      const ta = new Map(ea.map((e) => [e.path, e]));
+      const tb = new Map(eb.map((e) => [e.path, e]));
+      for (const name of new Set([...ta.keys(), ...tb.keys()])) {
+        const x = ta.get(name);
+        const y = tb.get(name);
+        if (x?.sha === y?.sha && x?.mode === y?.mode) continue;
+        const path = `${folder}${name}`;
+        const treeA = x?.type === "tree" ? x.sha : null;
+        const treeB = y?.type === "tree" ? y.sha : null;
+        if (treeA !== null || treeB !== null) next.push({ folder: `${path}/`, a: treeA, b: treeB });
+        // An entry that is not a folder in one of the two trees is a changed file, also when the other tree has a folder.
+        if ((x && x.type !== "tree") || (y && y.type !== "tree")) changed.push(path);
+      }
+    }
+    const blocked = blockedFiles(p, changed);
+    if (blocked.length > 0) return blocked;
+    if (unread) return null;
+    level = next;
+  }
+  return [];
 }
 
 /**
@@ -168,6 +234,14 @@ export function behindMergeNoRead(p: BehindMergePolicy, t: Pick<BehindMergeTarge
   return t.mergeBase === null || t.mainHead === null ? behindMerge(p, { behind: t.behind, baseAgeHours: t.baseAgeHours, mainFiles: null }) : null;
 }
 
+/** This function gives the reader of the git trees of one repository. */
+function treeReader(io: BehindMergeIo, repoPath: string): TreeRead {
+  return async (treeish) => {
+    const res = await io.get<{ tree?: TreeEntry[]; truncated?: boolean }>(`${repoPath}/git/trees/${treeish}`);
+    return res.ok && Array.isArray(res.data?.tree) && res.data.truncated !== true ? res.data.tree : null;
+  };
+}
+
 /** This function reads the facts of the rule in order, and it gives the decision. It stops at the first fact that stops the merge. */
 export async function readBehindMerge(p: BehindMergePolicy, io: BehindMergeIo, t: BehindMergeTarget): Promise<BehindMergeVerdict> {
   const early = behindMergeNoRead(p, t);
@@ -177,6 +251,15 @@ export async function readBehindMerge(p: BehindMergePolicy, io: BehindMergeIo, t
   const files = res.ok && res.data ? (res.data.files ?? []).map((x) => x.filename) : null;
   f.mainFiles = files;
   f.mainFilesCut = files !== null && files.length >= t.filesMax;
+  if (files !== null && f.mainFilesCut) {
+    // A blocked file in the part of the list that GitHub gave decides. Else the git trees tell each changed file.
+    const given = blockedFiles(p, files);
+    const blocked = given.length > 0 || t.mergeBase === null || t.mainHead === null ? given : await treeBlockedFiles(p, treeReader(io, t.repoPath), t.mergeBase, t.mainHead);
+    if (blocked !== null) {
+      f.mainFiles = blocked;
+      f.mainFilesCut = false;
+    }
+  }
   let v = behindMerge(p, f);
   if (v) return v;
   let pull: { mergeable?: boolean | null; merge_commit_sha?: string | null } | null = null;

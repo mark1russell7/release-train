@@ -1979,7 +1979,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   // share of the policy selects the repositories of the mode `one-candidate`. The other repositories stay in `shadow`.
   const policy = o.candidatePolicy ?? CANDIDATE_POLICY;
   const nowMs = (o.now ?? new Date()).getTime();
-  const reader = candidateReader(gh, accountOf, policy, nowMs, [TRAIN_BRANCH, SYNC_BRANCH]);
+  const reader = candidateReader(gh, accountOf, policy, nowMs, [TRAIN_BRANCH, SYNC_BRANCH], { policy: behindPolicy, sleep });
   const pairs = new Map<string, CandidatePair>();
   const heldPairs = new Map<string, CandidateHeld>();
   const actedCounts = new Map<string, CandidateActed>();

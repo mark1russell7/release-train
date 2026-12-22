@@ -1,8 +1,8 @@
 // All repository names in these tests are made up.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { BEHIND_MERGE_POLICY, backstopAction, baseAgeHours, behindMerge, behindMergeNoRead, blockedFiles, readBehindMerge } from "./behind-merge.ts";
-import type { BehindMergeFacts, BehindMergeIo, BehindMergeTarget, CommitCi } from "./behind-merge.ts";
+import { BEHIND_MERGE_POLICY, backstopAction, baseAgeHours, behindMerge, behindMergeNoRead, blockedFiles, readBehindMerge, treeBlockedFiles } from "./behind-merge.ts";
+import type { BehindMergeFacts, BehindMergeIo, BehindMergeTarget, CommitCi, TreeEntry } from "./behind-merge.ts";
 
 const P = BEHIND_MERGE_POLICY;
 /** The facts of a branch that the rule merges: 3 behind on a base 2 hours old, no blocked file, a clean merge read on the current head. */
@@ -197,6 +197,86 @@ describe("readBehindMerge", () => {
 
   it("stops at a branch that GitHub cannot merge", async () => {
     expect(await readBehindMerge(P, io(clean([false])).r, t)).toMatchObject({ merge: false, code: "not-mergeable" });
+  });
+});
+
+describe("treeBlockedFiles", () => {
+  // Made-up trees: each tree by its sha.
+  const blob = (path: string, sha: string, mode = "100644"): TreeEntry => ({ path, mode, type: "blob", sha });
+  const dir = (path: string, sha: string): TreeEntry => ({ path, mode: "040000", type: "tree", sha });
+  const reader = (trees: Record<string, TreeEntry[] | null>) => {
+    const reads: string[] = [];
+    const read = async (t: string) => {
+      reads.push(t);
+      return trees[t] ?? null;
+    };
+    return { read, reads };
+  };
+  const trees = {
+    base: [blob("package.json", "p1"), dir("packages", "d1"), dir("docs", "x1")],
+    d1: [dir("a", "a1")],
+    a1: [blob("package.json", "ap1"), blob("README.md", "r1")],
+    x1: [blob("a.md", "m1")],
+  };
+
+  it("gives no file when only other files changed, and reads no folder with the same sha", async () => {
+    const { read, reads } = reader({ ...trees, main: [blob("package.json", "p1"), dir("packages", "d1"), dir("docs", "x2")], x2: [blob("a.md", "m2")] });
+    expect(await treeBlockedFiles(P, read, "base", "main")).toEqual([]);
+    expect(reads).toEqual(["base", "main", "x1", "x2"]);
+  });
+
+  it("finds a changed, a new and a removed install file, and a new mode, in any folder", async () => {
+    const deep = reader({ ...trees, main: [blob("package.json", "p1"), dir("packages", "d2"), dir("docs", "x1")], d2: [dir("a", "a2"), dir("b", "b1")], a2: [blob("README.md", "r1")], b1: [blob("package.json", "bp1")] });
+    expect(await treeBlockedFiles(P, deep.read, "base", "main")).toEqual(["packages/a/package.json", "packages/b/package.json"]);
+    const mode = reader({ ...trees, main: [blob("package.json", "p1", "100755"), dir("packages", "d1"), dir("docs", "x1")] });
+    expect(await treeBlockedFiles(P, mode.read, "base", "main")).toEqual(["package.json"]);
+    // A workflow file counts by its folder, not by its name.
+    const flow = reader({ ...trees, main: [...trees.base, dir(".github", "g1")], g1: [dir("workflows", "w1")], w1: [blob("ci.yml", "c1")] });
+    expect(await treeBlockedFiles(P, flow.read, "base", "main")).toEqual([".github/workflows/ci.yml"]);
+  });
+
+  it("gives null after a failed read, but a blocked file of the same level decides first", async () => {
+    expect(await treeBlockedFiles(P, reader({ ...trees, main: null }).read, "base", "main")).toBeNull();
+    expect(await treeBlockedFiles(P, reader({ ...trees, main: [blob("package.json", "p1"), dir("packages", "d2"), dir("docs", "x1")], d2: null }).read, "base", "main")).toBeNull();
+    expect(await treeBlockedFiles(P, reader({ ...trees, main: [blob("package.json", "p2"), dir("packages", "d2")], d2: null }).read, "base", "main")).toEqual(["package.json"]);
+  });
+
+  it("gives null at the limit of the reads", async () => {
+    const { read, reads } = reader({ ...trees, main: [blob("package.json", "p1"), dir("packages", "d1"), dir("docs", "x2")], x2: [blob("a.md", "m2")] });
+    expect(await treeBlockedFiles({ ...P, treeReadsMax: 3 }, read, "base", "main")).toBeNull();
+    expect(reads).toEqual(["base", "main"]);
+  });
+
+  it("gives the same files as a comparison of all files (property)", async () => {
+    const pathArb = fc.constantFrom("package.json", "a/package.json", "a/b/pnpm-lock.yaml", "a/b/c.ts", "src/x.ts", "src/y/pnpm-workspace.yaml", ".github/workflows/ci.yml", ".github/a.md", "d");
+    const filesArb = fc.dictionary(pathArb, fc.constantFrom("1", "2"));
+    /** The trees of a set of files, with a sha that is the content of the folder. */
+    const treesOf = (files: Record<string, string>, out: Record<string, TreeEntry[]>): string => {
+      const folders = new Map<string, Record<string, string>>();
+      const entries: TreeEntry[] = [];
+      for (const [path, sha] of Object.entries(files)) {
+        const i = path.indexOf("/");
+        if (i < 0) entries.push(blob(path, sha));
+        else folders.set(path.slice(0, i), { ...folders.get(path.slice(0, i)), [path.slice(i + 1)]: sha });
+      }
+      for (const [name, rest] of folders) entries.push(dir(name, treesOf(rest, out)));
+      entries.sort((a, b) => (a.path < b.path ? -1 : 1));
+      const sha = `t${JSON.stringify(entries)}`;
+      out[sha] = entries;
+      return sha;
+    };
+    await fc.assert(
+      fc.asyncProperty(filesArb, filesArb, async (a, b) => {
+        const out: Record<string, TreeEntry[]> = {};
+        const from = treesOf(a, out);
+        const to = treesOf(b, out);
+        const all = blockedFiles(P, [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((f) => a[f] !== b[f]));
+        const found = (await treeBlockedFiles(P, async (t) => out[t] ?? null, from, to)) ?? ["no read"];
+        // The walk stops at the first level with a blocked file, so it gives a part of the files, and never none of them.
+        expect(all).toEqual(expect.arrayContaining(found));
+        expect(found.length > 0).toBe(all.length > 0);
+      }),
+    );
   });
 });
 
