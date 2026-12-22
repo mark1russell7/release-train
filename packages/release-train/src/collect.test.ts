@@ -109,6 +109,7 @@ const REPOS: FakeRepo[] = [
     files: {
       "package.json": JSON.stringify({ name: "core-monorepo", private: true }),
       "pnpm-workspace.yaml": "packages:\n  - packages/*\n  - '!packages/skip'\n",
+      ".github/workflows/ci.yml": "on: push\n",
       "packages/core/package.json": JSON.stringify({ name: "@ex/core", version: "1.4.0" }),
       "packages/fresh/package.json": JSON.stringify({ name: "@ex/fresh", version: "0.1.0", dependencies: { "@ex/core": "workspace:*" } }),
       "packages/skip/package.json": JSON.stringify({ name: "@ex/skip", version: "1.0.0" }),
@@ -300,6 +301,9 @@ describe("collect with a mocked fetch", () => {
     // Only a submodule in a folder of the workspace counts
     expect(core?.submodules).toEqual(["packages/linked"]);
     expect(data.repos.find((r) => r.name === "app-repo")?.submodules).toBeUndefined();
+    // A workflow file on the default branch means that a push starts CI
+    expect(core?.ci).toBe(true);
+    expect(data.repos.find((r) => r.name === "app-repo")?.ci).toBe(false);
     expect(data.npm["@ex/fresh"]).toEqual({ exists: false, latest: null });
 
     const p = plan(buildGraph({ owner: "example-owner", repos: data.repos, npm: data.npm }));
