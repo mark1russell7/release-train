@@ -7,6 +7,7 @@ import { escapeRegExp as escapeRe } from "@mark1russell7/text";
 import { addSummaryJob, hasSummaryJob, pinWorkflow, RETIRED_FILES, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
 import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
 import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
+import { moveSetupPnpm, SETUP_PNPM_ACTION } from "./setup-pnpm.ts";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
 import { assignDays, configDay, pullRequestJobs, PRESET_DAY, renovateSchedule, usesSharedPreset, withSchedule, type DayInput, type RenovateConfig, type RenovateDay } from "./renovate.ts";
 
@@ -487,6 +488,50 @@ const pinsRule: SyncRule = {
   },
 };
 
+/** The files of a composite action of a repository. */
+const ACTION_FILE = /^\.github\/actions\/.+\/action\.ya?ml$/;
+
+/**
+ * The rule `setup-pnpm`: each step `pnpm/action-setup` of a workflow becomes the shared action `setup-pnpm` of the
+ * template, at `templateSha`. The rule `pins` moves the new pin later, with the others. A step with an input that the
+ * shared action does not have stays, and the rule asks for a hand. A step in a composite action of the repository stays
+ * too, because the rule `pins` moves no pin there. While a version is in flight, `release.yml` waits, as in `pins`.
+ */
+const setupPnpmRule: SyncRule = {
+  id: "setup-pnpm",
+  why: "The shared action `setup-pnpm` starts the pnpm that it installs and tries one more time, so one stalled fetch of pnpm does not fail a job.",
+  except: [TEMPLATE_REPO],
+  async check(files, f) {
+    if (f.templatePaths?.has(SETUP_PNPM_ACTION) !== true) return null;
+    const changes: string[] = [];
+    const needs: string[] = [];
+    const waits: string[] = [];
+    const write: Record<string, string> = {};
+    const uses = `${f.owner}/${TEMPLATE_REPO}/${SETUP_PNPM_ACTION}@${f.templateSha}`;
+    for (const path of files.paths) {
+      if (ACTION_FILE.test(path)) {
+        const lines = ((await files.read(path)) ?? "").split("\n");
+        if (lines.some((l) => /^\s*(?:-\s+)?uses:\s*["']?pnpm\/action-setup@/.test(l))) needs.push(`\`${path}\` uses \`pnpm/action-setup\`. A person must move it to the shared action, because the rule \`pins\` moves no pin in a composite action.`);
+        continue;
+      }
+      if (!WORKFLOW_FILE.test(path)) continue;
+      const text = await files.read(path);
+      if (text === null) continue;
+      const move = await moveSetupPnpm({ text, uses, read: (p) => files.read(p) });
+      for (const stay of move.stays) needs.push(`\`${path}\` line ${stay.line} keeps \`pnpm/action-setup\`, because ${stay.reason}.`);
+      if (move.moved === 0) continue;
+      if (f.releaseInFlight && RELEASE_FILES.has(path)) {
+        waits.push(`\`${path}\` keeps \`pnpm/action-setup\` while a version is in flight.`);
+        continue;
+      }
+      write[path] = move.text;
+      changes.push(`\`${path}\`: ${move.moved} ${move.moved === 1 ? "step uses" : "steps use"} the shared action \`setup-pnpm\` in place of \`pnpm/action-setup\`.`);
+    }
+    if (changes.length === 0 && needs.length === 0 && waits.length === 0) return null;
+    return { changes, ...(changes.length > 0 ? { edit: { write } } : {}), needs, waits };
+  },
+};
+
 /**
  * Rule 0: a repository keeps no retired file of the template (`RETIRED_FILES` of conventions). The template gives these
  * files to no new repository, and the rule `retired-files` of conventions breaks on each one. The conventions check has
@@ -826,7 +871,7 @@ const summaryJobRule: SyncRule = {
 };
 
 /** The sync rules, in the sequence of their application. A later rule reads the files after the changes of the earlier rules. */
-export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
+export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, setupPnpmRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
 
 /** This function gives the file of a `uses:` value for the job count. The file is a local workflow or a shared workflow of the template. */
 function usesReader(files: RepoFiles, f: RunFacts): (uses: string) => Promise<string | null> {
