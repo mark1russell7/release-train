@@ -19,6 +19,8 @@ import type { LagHold } from "./holds.ts";
 import { adoptWhy, moveSets } from "./plan.ts";
 import type { Action, ActionItem, Plan } from "./plan.ts";
 import { UPDATE_SCRIPT, type DepType, type LockKind, type RepoHooks } from "./types.ts";
+import { securityFixes } from "./security.ts";
+import type { AdvisoryReading, AdvisoryTarget, SecurityFix } from "./security.ts";
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
 import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, releaseInFlight, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
@@ -104,6 +106,8 @@ export interface RepoUpdate {
   ageScopes?: string[] | null;
   /** The packages of the update that a person named as urgent. A young version of such a package does not wait. */
   urgentDeps?: string[];
+  /** The security fixes that the train found in the items (security.ts). The pull request tells them. */
+  security?: SecurityFix[];
   fingerprint: string;
 }
 
@@ -393,7 +397,7 @@ export interface RepoResult {
   needs?: string[];
   /** This value is true when a push waits for a later run: for the limit of pushes, or a sync push for the busy runners. */
   paced?: boolean;
-  /** This value is true when the update changes a package of `urgent`. */
+  /** This value is true when the update changes a package of `urgent`, or when the train found a security fix in it. */
   urgent?: boolean;
   /** The count of the items of the repository that stay for a later run. A private repository gives only this count. */
   held?: number;
@@ -409,6 +413,23 @@ export function noReadLine(accounts: readonly string[]): string {
   return `No read: the run has no token for the accounts ${accounts.join(", ")}, so it did not read or change their repositories.`;
 }
 
+/** The security updates of a run. It names no repository, so the report stays public. */
+export interface SecurityReport {
+  /** The count of the public packages whose advisories the run asked for. */
+  packages: number;
+  /** The count of the ready updates with a security fix. */
+  updates: number;
+  /**
+   * The ids of the published advisories that the updates of public repositories correct. The list has no advisory that
+   * only a private repository is open to, because the report is public.
+   */
+  advisories: string[];
+  /** The count of the lists of advisories that the run did not read to the end. */
+  failed: number;
+  /** The count of the ranges with a form that the train cannot read. */
+  unreadable: number;
+}
+
 /** The result of one run of the train. */
 export interface ApplyReport {
   owner: string;
@@ -422,6 +443,8 @@ export interface ApplyReport {
   noRead?: string[];
   /** The public packages whose version on main is not on npm yet. The release workflow of each repository publishes them. */
   inFlight?: { name: string; version: string }[];
+  /** The security updates that the train found by itself. Absent: the run read no advisories. */
+  security?: SecurityReport;
   /** The count of the names of `urgent` that change no ready update. The report has only the count, so it stays public. */
   urgentUnused?: number;
   /** The count of the updates whose need had no known start, so their wait started at the start of the run. */
@@ -581,10 +604,16 @@ export interface ApplyOptions {
   /** A sync push waits while `runnersBusy` gives this number of jobs or more. The default is `BUSY_LIMIT`. An update push does not wait. */
   busyLimit?: number;
   /**
-   * The names of public packages with a security fix. A person gives them. An update of such a package goes first, does not
+   * The names of public packages with a security fix. A person gives them, and `advisories` finds the others. An update of such a package goes first, does not
    * wait for `maxPushes` and does not use its count. All other checks stay. A private package has no effect here.
    */
   urgent?: readonly string[] | null;
+  /**
+   * This function reads the advisories of the public packages that the ready updates change (security.ts). An update that
+   * takes a repository out of an advisory then goes first, as an update of `urgent` does. The age rule stays for it, because
+   * no person named its version. Absent or null: the train finds no security update by itself.
+   */
+  advisories?: ((targets: readonly AdvisoryTarget[]) => Promise<AdvisoryReading>) | null;
   /**
    * The repositories whose items go first in the queue of a run, as `account/name` (first.ts). The owner sets this list
    * from the priority of the work. An item of the list still waits for `maxPushes` and for all other checks. Only a public
@@ -959,6 +988,10 @@ export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unreso
   if (r && r.unresolved.length > 0) {
     lines.push("", `The lockfile does not hold the target version of: ${r.unresolved.map((d) => `\`${d}\``).join(", ")}. A next run tries again.`);
   }
+  if (u.security && u.security.length > 0) {
+    lines.push("", "This update corrects published security advisories, so it goes before the other updates of the train:", "");
+    for (const f of u.security) lines.push(`- \`${f.dep}\` ${f.from} -> ${f.to}: ${f.advisories.map((id) => `[${id}](https://github.com/advisories/${id})`).join(", ")}`);
+  }
   if (r?.urgentAge && r.urgentAge.length > 0) {
     const list = r.urgentAge.map((e) => `\`${e}\``).join(", ");
     lines.push("", `A person named these versions as urgent, so \`minimumReleaseAgeExclude\` of \`pnpm-workspace.yaml\` gets each exact version: ${list}.`);
@@ -1238,6 +1271,12 @@ export function applySummary(r: ApplyReport): string {
   if (urgent.length > 0) {
     const states = [...new Set(urgent.map((x) => x.state))].map((s) => `${s} ${urgent.filter((x) => x.state === s).length}`).join(", ");
     lines.push(`Urgent: ${urgent.length} (${states}). Public: ${urgent.filter((x) => !x.private).map((x) => x.repo).join(", ") || "none"}. Count of private repositories: ${urgent.filter((x) => x.private).length}.`);
+  }
+  if (r.security) {
+    const s = r.security;
+    lines.push(`Security updates that the train found: ${s.updates}${s.advisories.length > 0 ? ` (${s.advisories.join(", ")})` : ""}, in ${s.packages} packages.`);
+    if (s.failed > 0) lines.push(`No read: ${s.failed} lists of advisories. A security update can wait its usual time.`);
+    if (s.unreadable > 0) lines.push(`Advisory ranges with a form that the train cannot read: ${s.unreadable}.`);
   }
   if (r.urgentUnused) lines.push(`Urgent names with no ready update: ${r.urgentUnused}.`);
   if (r.startFallbacks) lines.push(`Updates with no known start of their need, which wait from the start of this run: ${r.startFallbacks}.`);
@@ -2214,7 +2253,24 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   // Only a public name counts: GitHub shows the input of a run, so a private name must not change what a run does.
   const publicPackages = new Set(o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate).map((n) => n.name));
   const urgentNames = new Set((o.urgent ?? []).filter((n) => publicPackages.has(n)));
-  const isUrgent = (u: RepoUpdate): boolean => u.items.some((i) => urgentNames.has(i.dep));
+  // The security updates that no person named. The requests hold only public names, as the urgent names do.
+  const fixesOf = new Map<string, SecurityFix[]>();
+  let security: SecurityReport | null = null;
+  if (o.advisories) {
+    const deps = new Set(sel.ready.flatMap((u) => u.items.map((i) => i.dep)));
+    const targets = o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate && deps.has(n.name)).map((n) => ({ package: n.name, repo: `${accountOf(n.repo)}/${n.repo}` }));
+    const read = targets.length > 0 ? await o.advisories(targets) : { ranges: [], failed: 0, unreadable: 0 };
+    for (const u of sel.ready) {
+      const fixes = securityFixes(u.items, read.ranges);
+      if (fixes.length > 0) fixesOf.set(u.actionId, fixes);
+    }
+    const shown = sel.ready.filter((u) => !u.private).flatMap((u) => fixesOf.get(u.actionId) ?? []);
+    const advisories = [...new Set(shown.flatMap((f) => f.advisories))].sort();
+    security = { packages: new Set(targets.map((t) => t.package)).size, updates: fixesOf.size, advisories, failed: read.failed, unreadable: read.unreadable };
+    if (fixesOf.size > 0) log(`Security updates that the train found: ${fixesOf.size}${advisories.length > 0 ? ` (${advisories.join(", ")})` : ""}. They go first.`);
+    if (read.failed > 0) log(`::warning::The run did not read ${read.failed} lists of advisories, so a security update can wait its usual time.`);
+  }
+  const isUrgent = (u: RepoUpdate): boolean => fixesOf.has(u.actionId) || u.items.some((i) => urgentNames.has(i.dep));
   // The same rule for the first list: the log of a run is public, so a private name must not change what a run does.
   const fullName = (repo: string): string => `${accountOf(repo)}/${repo}`;
   const firstRepos = new Set(o.plan.repos.filter((r) => !r.private && (o.first ?? []).includes(fullName(r.name))).map((r) => r.name));
@@ -2592,7 +2648,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       }
       const filesLine = updateFilesLine(label(u.repo, u.private), u.private, r.updateFiles ?? []);
       if (filesLine !== null) log(filesLine);
-      const shown: RepoUpdate = { ...u, items: u.items.filter((i) => !r.young.some((y) => y.dep === i.dep)) };
+      const isShown = (i: { dep: string }): boolean => !r.young.some((y) => y.dep === i.dep);
+      const shown: RepoUpdate = { ...u, items: u.items.filter(isShown), security: (fixesOf.get(u.actionId) ?? []).filter(isShown) };
       const pushed = r.status === "pushed";
       await publish({
         common,
@@ -2917,6 +2974,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     dryRun: o.dryRun,
     results,
     inFlight,
+    ...(security ? { security } : {}),
     ...(urgentUnused > 0 ? { urgentUnused } : {}),
     ...(startFallbacks > 0 ? { startFallbacks } : {}),
     ...(policy.mode !== "strict"

@@ -44,3 +44,4 @@ This file gives the items of the release train and their status. The Status page
 | RT36 | A pull request of the train that fails only the check `release-window` gets a new run of that check after the release run ends. On 12-03, client#852 stayed red for 1.3 days after the release run ended | Planned | |
 | RT37 | A check run that is queued or in progress for more than 6 hours is stuck. Its workflow run can be complete. On 12-05, three pull requests of the train waited 5 to 7 days for such a check run | Done | #302 |
 | RT38 | The train pushes each branch of a private repository one time a day at most, with all updates in one batch. A private repository always gets the candidate rules. On 12-06, fleet had 30 train runs in one day | In progress | |
+| RT39 | The train finds a security update by itself. An update that takes a repository out of a published advisory goes first, and it passes the limit of pushes | In progress | |
