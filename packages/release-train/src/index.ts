@@ -18,6 +18,7 @@ export * from "./renovate.ts";
 export * from "./tags.ts";
 export * from "./holds.ts";
 export * from "./first.ts";
+export * from "./security.ts";
 export * from "./keep.ts";
 export * from "./lag.ts";
 export * from "./attest.ts";

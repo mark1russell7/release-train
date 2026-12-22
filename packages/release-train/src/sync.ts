@@ -9,6 +9,7 @@ import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
 import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
 import { moveSetupPnpm, SETUP_PNPM_ACTION } from "./setup-pnpm.ts";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
+import { WORKFLOW_FILE } from "./types.ts";
 import { assignDays, configDay, pullRequestJobs, PRESET_DAY, renovateSchedule, usesSharedPreset, withSchedule, type DayInput, type RenovateConfig, type RenovateDay } from "./renovate.ts";
 
 /** The branch of each template sync pull request of the release train. */
@@ -150,7 +151,6 @@ export interface SyncResult {
   fingerprint: string;
 }
 
-const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/;
 
 function isComment(line: string): boolean {
   return line.trimStart().startsWith("#");

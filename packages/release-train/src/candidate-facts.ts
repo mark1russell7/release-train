@@ -1,6 +1,8 @@
 import { COMPARE_FILES_MAX, ciState, latestRuns } from "./apply.ts";
-import { commitHealth, jobMinutes, surfaceChanged, surfaceOf, treePathsChanged } from "./candidate-policy.ts";
-import type { CandidateCi, CandidateFacts, CandidateNeed, CandidatePolicy, CommitHealth, JobCost, MainHealth, RunHealth, TreeEntry } from "./candidate-policy.ts";
+import { BEHIND_MERGE_POLICY, baseAgeHours, readBehindMerge } from "./behind-merge.ts";
+import type { BehindMergePolicy, BehindMergeVerdict } from "./behind-merge.ts";
+import { commitHealth, jobMinutes } from "./candidate-policy.ts";
+import type { CandidateCi, CandidateFacts, CandidateNeed, CandidatePolicy, CommitHealth, JobCost, MainHealth, RunHealth } from "./candidate-policy.ts";
 import { accountFn, type AccountOf } from "./accounts.ts";
 import type { GhResponse, GitHub } from "./github.ts";
 
@@ -34,6 +36,18 @@ export interface CandidateCompare {
   /** This value is true when GitHub cut the list of files short. */
   cut: boolean;
   mergeBase: string | null;
+  /** The hours from the commit of the merge base to the run. Null: the compare gave no time. */
+  baseAgeHours: number | null;
+  /** The head of the default branch at the compare. Null: the compare gave none. */
+  mainHead: string | null;
+}
+
+/** The rule of behind-merge.ts for the readers of the candidate facts. */
+export interface CandidateBehind {
+  /** The policy of the rule. Null: the run has no policy, so each candidate that is behind gets a new build. */
+  policy: BehindMergePolicy | null;
+  /** The wait between two reads of the mergeable state. */
+  sleep(ms: number): Promise<void>;
 }
 
 /** The readers of the candidate facts in one run. Each reader keeps its GitHub responses for the rest of the run. */
@@ -91,8 +105,16 @@ export function stuckCi(runs: readonly CheckRun[], status: { state: string; tota
  * and the train reads them only when the policy has a bound for R4.
  *
  * @param owner - The account of each repository, or one account for each.
+ * @param behindRule - The rule for a candidate that is behind. The strict rule of the run uses the same policy.
  */
-export function candidateReader(gh: GitHub, owner: string | AccountOf, policy: CandidatePolicy, now: number, branches: readonly string[]): CandidateReader {
+export function candidateReader(
+  gh: GitHub,
+  owner: string | AccountOf,
+  policy: CandidatePolicy,
+  now: number,
+  branches: readonly string[],
+  behindRule: CandidateBehind = { policy: BEHIND_MERGE_POLICY, sleep: (ms) => new Promise<void>((done) => setTimeout(done, ms)) },
+): CandidateReader {
   const accountOf = accountFn(owner);
   const at = (repo: string): string => `/repos/${accountOf(repo)}/${repo}`;
   const cache = new Map<string, Promise<GhResponse<unknown>>>();
@@ -108,16 +130,44 @@ export function candidateReader(gh: GitHub, owner: string | AccountOf, policy: C
   };
 
   const compare = async (repo: string, sha: string, defaultBranch: string): Promise<CandidateCompare | null> => {
-    const res = await get<{ behind_by?: number; files?: { filename: string }[]; merge_base_commit?: { sha?: string } }>(`${at(repo)}/compare/${encodeURIComponent(defaultBranch)}...${sha}`);
+    const res = await get<{ behind_by?: number; files?: { filename: string }[]; merge_base_commit?: { sha?: string; commit?: { committer?: { date?: string } } }; base_commit?: { sha?: string } }>(`${at(repo)}/compare/${encodeURIComponent(defaultBranch)}...${sha}`);
     if (typeof res.data?.behind_by !== "number") return null;
     const files = (res.data.files ?? []).map((f) => f.filename);
-    return { behind: res.data.behind_by, files, cut: files.length >= COMPARE_FILES_MAX, mergeBase: res.data.merge_base_commit?.sha ?? null };
+    return {
+      behind: res.data.behind_by,
+      files,
+      cut: files.length >= COMPARE_FILES_MAX,
+      mergeBase: res.data.merge_base_commit?.sha ?? null,
+      baseAgeHours: baseAgeHours(res.data.merge_base_commit?.commit?.committer?.date ?? null, now),
+      mainHead: res.data.base_commit?.sha ?? null,
+    };
   };
 
-  /** One level of a git tree, by a commit, a tree or a branch. Null: the read failed, or GitHub cut the tree. */
-  const treeOf = (repo: string) => async (treeish: string): Promise<readonly TreeEntry[] | null> => {
-    const res = await get<{ tree?: TreeEntry[]; truncated?: boolean }>(`${at(repo)}/git/trees/${encodeURIComponent(treeish)}`);
-    return res.ok && Array.isArray(res.data?.tree) && res.data.truncated !== true ? res.data.tree : null;
+  /**
+   * This function gives the decision of the rule of behind-merge.ts. Each read of the pull request goes to GitHub, because
+   * the rule reads a mergeable state of null again. The other reads use the responses of the run.
+   */
+  const behindMergeOf = async (t: CandidateTarget, pr: CandidatePull): Promise<BehindMergeVerdict | null> => {
+    if (behindRule.policy === null) return null;
+    const c = await compare(t.repo, pr.head.sha, t.defaultBranch);
+    const pull = `${at(t.repo)}/pulls/${pr.number}`;
+    const io = {
+      get: <T>(path: string): Promise<GhResponse<T>> => {
+        if (path !== pull) return get<T>(path);
+        count += 1;
+        return gh.request<T>("GET", path);
+      },
+      sleep: behindRule.sleep,
+    };
+    return readBehindMerge(behindRule.policy, io, {
+      repoPath: at(t.repo),
+      number: pr.number,
+      behind: c?.behind ?? 0,
+      baseAgeHours: c?.baseAgeHours ?? null,
+      mergeBase: c?.mergeBase ?? null,
+      mainHead: c?.mainHead ?? null,
+      filesMax: COMPARE_FILES_MAX,
+    });
   };
 
   const runsOf = async (repo: string, sha: string): Promise<WorkflowRun[] | null> => {
@@ -155,25 +205,8 @@ export function candidateReader(gh: GitHub, owner: string | AccountOf, policy: C
       if (!t.pr) return { behind: 0 };
       return { behind: (await compare(t.repo, t.pr.head.sha, t.defaultBranch))?.behind ?? null };
     },
-    async surface(t) {
-      if (!t.pr) return { surfaceChanged: false };
-      const c = await compare(t.repo, t.pr.head.sha, t.defaultBranch);
-      if (c === null || c.mergeBase === null) return { surfaceChanged: true };
-      if (c.behind === 0) return { surfaceChanged: false };
-      const res = await get<{ files?: { filename: string }[] }>(`${at(t.repo)}/compare/${c.mergeBase}...${encodeURIComponent(t.defaultBranch)}`);
-      if (!res.ok || !res.data) return { surfaceChanged: true };
-      const main = (res.data.files ?? []).map((f) => f.filename);
-      const mainCut = main.length >= COMPARE_FILES_MAX;
-      if (mainCut && !c.cut) {
-        // GitHub cut the list of the default branch, but the surface is known. A surface file in the part of the list
-        // that GitHub gave is a real change. Else the git trees of the merge base and of the default branch tell it.
-        const surface = surfaceOf(c.files);
-        if (surfaceChanged({ files: c.files, cut: false }, { files: main, cut: false })) return { surfaceChanged: true };
-        const changed = await treePathsChanged(treeOf(t.repo), c.mergeBase, t.defaultBranch, surface);
-        if (changed !== null) return { surfaceChanged: changed };
-      }
-      // A cut list with no read of the trees counts as a change. The fact surfaceCut lets the reason tell this case from a real change.
-      return { surfaceChanged: surfaceChanged(c, { files: main, cut: mainCut }), ...(c.cut || mainCut ? { surfaceCut: true } : {}) };
+    async behindMerge(t) {
+      return { behindMerge: t.pr ? await behindMergeOf(t, t.pr) : null };
     },
     async otherRuns(t) {
       let n = 0;

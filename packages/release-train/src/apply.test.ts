@@ -10,6 +10,7 @@ import {
   COMPARE_FILES_MAX,
   ERROR_MARK,
   MERGE_LABEL,
+  NO_CI_WAIT,
   OTHERS_MARK,
   RENOVATE_REBASE_BOX,
   RUN_MS,
@@ -19,6 +20,8 @@ import {
   applySummary,
   bodyFingerprint,
   errorNote,
+  WAIT_MARK,
+  waitNote,
   ciState,
   hashName,
   latestRuns,
@@ -45,6 +48,7 @@ import { buildGraph, repoHooks } from "./graph.ts";
 import type { LagHold } from "./holds.ts";
 import { RateStop } from "./meter.ts";
 import { plan } from "./plan.ts";
+import type { AdvisoryReading, AdvisoryTarget } from "./security.ts";
 import { UPDATE_SCRIPT } from "./types.ts";
 import type { Manifest, NpmInfo, RepoSnapshot, Resolved } from "./types.ts";
 import { API_REPORT_PACKAGE, CLONE_EVENT_FILE, CONVENTIONS, ageExcluded, apiReportUpdateArgs, cloneEvent, editManifest, gitUpdater, lockChanges, releaseAgePolicy, replaceRange } from "./workspace.ts";
@@ -658,8 +662,8 @@ describe("apply", () => {
       expect(x.updated).toBe(false);
       expect(x.labels).toContain(BEHIND_LABEL);
       expect(x.calls.find((c) => c.method === "PUT" && c.path.endsWith("/merge"))?.body).toEqual({ merge_method: "merge", sha: "sha7" });
-      // The check before the rebuild and settle share one read of the rule.
-      expect(x.calls.filter((c) => c.path === `${base}/${R}/compare/base1...main1`)).toHaveLength(1);
+      // The check before the rebuild and settle share one read of the rule. The candidate rules read the same rule one time.
+      expect(x.calls.filter((c) => c.path === `${base}/${R}/compare/base1...main1`)).toHaveLength(2);
     });
 
     it("builds the branch again from main when the commits behind change the lockfile, and tells why", async () => {
@@ -1054,6 +1058,18 @@ ${RENOVATE_REBASE_BOX} If you want to rebase/retry this PR, check this box`,
     const patch = calls.find((c) => c.method === "PATCH" && c.path === `${base}/lib-repo/pulls/4`);
     expect(patch?.body?.["state"]).toBe("closed");
     expect(String(patch?.body?.["body"])).toContain("release-train:closed-by-train");
+  });
+
+  it("waits and keeps the open pull request when the tarball of a version is not ready", async () => {
+    const { gh, calls } = server({
+      [`GET ${base}/lib-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(4, "lib-repo")] : []],
+      [`GET ${base}/lib-repo/pulls/4`]: () => [200, pull(4, "lib-repo")],
+      [`GET ${base}/lib-repo`]: meta,
+    });
+    const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: updater({ status: "tarball", sha: null, tarballs: ["@ex/core@2.0.0"] }), dryRun: false, only: ["lib-repo"] });
+    expect(r.results[0]).toMatchObject({ state: "waiting", detail: "It waits for the tarball of @ex/core@2.0.0 on npm." });
+    expect(r.results[0]?.pr).not.toBeNull();
+    expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
   });
 
   it("opens a pull request again that the train closed itself", async () => {
@@ -1626,6 +1642,76 @@ describe("the pace of the update pushes", () => {
   });
 });
 
+/** A plan as `fan`, where each repository of `noCi` has no workflow file on its default branch. */
+function fanNoCi(names: readonly string[], noCi: readonly string[]) {
+  const repos = [
+    repo("tool-repo", { "": { name: "@ex/tool", version: "1.1.0" } }),
+    ...names.map((n) => ({ ...repo(n, { "": { name: n, private: true, devDependencies: { "@ex/tool": "^1.0.0" } } }, { resolved: { "": { "@ex/tool": "1.0.0" } } }), ci: !noCi.includes(n) })),
+  ];
+  return plan(buildGraph({ owner: OWNER, repos, npm: { "@ex/tool": npm("1.1.0") }, now: new Date("2026-01-01T00:00:00Z") }));
+}
+
+describe("a repository with no CI", () => {
+  const names = ["a-repo", "b-repo", "c-repo", "d-repo", "e-repo"];
+
+  it("keeps the flag of the snapshot in the plan", () => {
+    const p = fanNoCi(names, ["c-repo"]);
+    expect(p.repos.find((r) => r.name === "c-repo")?.ci).toBe(false);
+    expect(p.repos.find((r) => r.name === "a-repo")?.ci).toBe(true);
+    // A snapshot from before the field gives no flag, so its pushes count.
+    expect(fan(names).repos.find((r) => r.name === "a-repo")?.ci).toBeUndefined();
+  });
+
+  it("pushes a repository with no CI outside the limit of pushes, because its push starts no CI run", async () => {
+    const { gh } = memory(names);
+    const up = once();
+    const lines: string[] = [];
+    const r = await apply({ owner: OWNER, plan: fanNoCi(names, ["c-repo", "d-repo"]), gh, updater: up, dryRun: false, maxPushes: 2, now: slot(0), log: (l) => lines.push(l) });
+    expect([...up.pushed].sort()).toEqual(["a-repo", "b-repo", "c-repo", "d-repo"]);
+    expect(stateOf(r)).toEqual({ "a-repo": "opened", "b-repo": "opened", "c-repo": "opened", "d-repo": "opened", "e-repo": "waiting" });
+    expect(r.results.find((x) => x.repo === "c-repo")?.detail).toBe(NO_CI_WAIT);
+    expect(r.results.find((x) => x.repo === "a-repo")?.detail).toBe("The train merges it on green in a later run.");
+    expect(r.results.find((x) => x.repo === "e-repo")?.detail).toContain("This run pushed 2 branches, the most of one run");
+    // The log gives only a count, because the log of a run is public.
+    expect(lines).toContain("2 repositories of the plan have no CI workflow: their pushes are outside the limit of pushes, and their pull requests do not merge.");
+  });
+
+  it("counts the push of a repository with an unknown CI flag, as before", async () => {
+    const { gh } = memory(names);
+    const up = once();
+    await apply({ owner: OWNER, plan: fan(names), gh, updater: up, dryRun: false, maxPushes: 2, now: slot(0) });
+    expect(up.pushed).toEqual(["a-repo", "b-repo"]);
+  });
+
+  it("pushes each repository with no CI and at most the limit of the others (property over the sets and the limits)", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.subarray(names), fc.integer({ min: 0, max: 5 }), async (noCi, max) => {
+        const up = once();
+        await apply({ owner: OWNER, plan: fanNoCi(names, noCi), gh: memory(names).gh, updater: up, dryRun: false, maxPushes: max, now: slot(0) });
+        const withCi = up.pushed.filter((n) => !noCi.includes(n));
+        expect(withCi.length).toBe(Math.min(max, names.length - noCi.length));
+        for (const n of noCi) expect(up.pushed).toContain(n);
+      }),
+      { numRuns: 25, seed: 1221 },
+    );
+  });
+
+  it("tells that the pull request of a repository with no CI waits for a CI workflow", async () => {
+    const m = memory(["c-repo"]);
+    const p = fanNoCi(["c-repo"], ["c-repo"]);
+    await apply({ owner: OWNER, plan: p, gh: m.gh, updater: once(), dryRun: false, maxPushes: 2, now: slot(0) });
+    m.routes[`GET ${base}/c-repo/commits/sha10/check-runs`] = () => [200, { check_runs: [] }];
+    m.routes[`GET ${base}/c-repo/commits/sha10/status`] = () => [200, { state: "pending", total_count: 0 }];
+    const second = once();
+    second.pushed.push("c-repo");
+    const r = await apply({ owner: OWNER, plan: p, gh: m.gh, updater: second, dryRun: false, maxPushes: 2, now: slot(2) });
+    const row = r.results.find((x) => x.repo === "c-repo");
+    expect(row?.ci).toBe("none");
+    expect(row?.detail).toContain(NO_CI_WAIT);
+    expect(row?.detail).not.toContain("in a later run");
+  });
+});
+
 describe("an urgent update", () => {
   /** y-repo and z-repo adopt the fix of @ex/fix. They are the last of the plan. a-repo and b-repo adopt another package. */
   const mixed = (priv: readonly string[] = []) => {
@@ -1759,6 +1845,77 @@ describe("an urgent update", () => {
     expect(r.results.find((x) => x.repo === "a-repo")).toMatchObject({ state: "waiting", paced: true });
     expect(r.urgentUnused).toBe(1);
     expect(`${applySummary(publicReport(r, "key"))}\n${JSON.stringify(publicReport(r, "key"))}`).not.toContain("hidden");
+  });
+});
+
+describe("a security update that the train finds", () => {
+  const GHSA = "GHSA-aaaa-bbbb-cccc";
+  const ranges = [{ id: GHSA, package: "@ex/fix", range: "<1.0.1" }];
+  const all = ["a-repo", "b-repo", "y-repo", "z-repo"];
+  /** y-repo has the version that the advisory covers. z-repo already has the fix and gets a later version. */
+  const fixed = (more: { private?: boolean; hiddenFix?: boolean } = {}) => {
+    const dev = (n: string, dep: string, from: string, priv = false) => repo(n, { "": { name: n, private: true, devDependencies: { [dep]: "^1.0.0" } } }, { private: priv, resolved: { "": { [dep]: from } } });
+    const repos = [
+      repo("fix-repo", { "": { name: "@ex/fix", version: "1.0.2" } }, { private: more.hiddenFix ?? false }),
+      repo("other-repo", { "": { name: "@ex/other", version: "1.1.0" } }),
+      dev("a-repo", "@ex/other", "1.0.0"),
+      dev("b-repo", "@ex/other", "1.0.0"),
+      dev("y-repo", "@ex/fix", "1.0.0", more.private),
+      dev("z-repo", "@ex/fix", "1.0.1"),
+    ];
+    return plan(buildGraph({ owner: OWNER, repos, npm: { "@ex/fix": npm("1.0.2"), "@ex/other": npm("1.1.0") }, now: new Date("2026-01-01T00:00:00Z") }));
+  };
+  /** This function runs the train with no urgent name of a person. */
+  const run = async (p = fixed(), reading: Partial<AdvisoryReading> = {}) => {
+    const asked: AdvisoryTarget[][] = [];
+    const lines: string[] = [];
+    const seen: RepoUpdate[] = [];
+    const m = memory(all);
+    const up: Updater = { async update(u) { seen.push(u); return { status: "pushed", sha: "newsha", changes: [], unresolved: [], young: [], tool: "pnpm 12.0.0", error: null }; } };
+    const advisories = async (targets: readonly AdvisoryTarget[]) => { asked.push([...targets]); return { ranges, failed: 0, unreadable: 0, ...reading }; };
+    const r = await apply({ owner: OWNER, plan: p, gh: m.gh, updater: up, dryRun: false, maxPushes: 0, advisories, now: slot(0), log: (l) => lines.push(l) });
+    return { r, asked, lines, seen, calls: m.calls };
+  };
+
+  it("passes the limit of pushes, and an update with no fix waits", async () => {
+    const { r, seen } = await run();
+    expect(seen.map((u) => u.repo)).toEqual(["y-repo"]);
+    expect(r.results.find((x) => x.repo === "y-repo")).toMatchObject({ state: "opened", urgent: true });
+    expect(r.results.find((x) => x.repo === "z-repo")).toMatchObject({ state: "waiting", paced: true });
+    expect(r.results.find((x) => x.repo === "z-repo")).not.toHaveProperty("urgent");
+    expect(r.security).toEqual({ packages: 2, updates: 1, advisories: [GHSA], failed: 0, unreadable: 0 });
+    expect(applySummary(r)).toContain(`Security updates that the train found: 1 (${GHSA}), in 2 packages.`);
+  });
+
+  it("keeps the age rule, because no person named the version", async () => {
+    const { seen } = await run();
+    expect(seen[0]?.urgentDeps ?? []).toEqual([]);
+  });
+
+  it("tells the advisory in the pull request", async () => {
+    const { calls } = await run();
+    const body = JSON.stringify(calls.find((c) => c.method === "POST" && c.path.endsWith("/pulls"))?.body);
+    expect(body).toContain(`https://github.com/advisories/${GHSA}`);
+    expect(body).toContain("`@ex/fix` 1.0.0 -> 1.0.2");
+  });
+
+  it("asks only for public packages that a ready update changes", async () => {
+    expect((await run()).asked).toEqual([[{ package: "@ex/fix", repo: `${OWNER}/fix-repo` }, { package: "@ex/other", repo: `${OWNER}/other-repo` }]]);
+    const hidden = await run(fixed({ hiddenFix: true }));
+    expect(hidden.asked).toEqual([[{ package: "@ex/other", repo: `${OWNER}/other-repo` }]]);
+  });
+
+  it("gives an advisory that only a private repository has as a count", async () => {
+    const { r, lines } = await run(fixed({ private: true }));
+    expect(r.security).toMatchObject({ updates: 1, advisories: [] });
+    expect(`${lines.join("\n")}\n${JSON.stringify(publicReport(r, "key"))}\n${applySummary(r)}`).not.toContain(GHSA);
+  });
+
+  it("goes on after a failed read, and tells it", async () => {
+    const { r, lines } = await run(fixed(), { ranges: [], failed: 2 });
+    expect(r.results.find((x) => x.repo === "y-repo")).toMatchObject({ state: "waiting", paced: true });
+    expect(applySummary(r)).toContain("No read: 2 lists of advisories.");
+    expect(lines.some((l) => l.startsWith("::warning::The run did not read 2 lists"))).toBe(true);
   });
 });
 
@@ -2301,7 +2458,7 @@ describe("gitUpdater with pnpm", () => {
       if (cmd === "pnpm" && args[0] === "install") seen.push(specs(opts.cwd));
       return { code: 0, stdout: cmd === "pnpm" && args[0] === "--version" ? "10.0.0\n" : "", stderr: "" };
     };
-    const up = gitUpdater({ owner: OWNER, token: "t", author: { name: "a", email: "a@b" }, run });
+    const up = gitUpdater({ owner: OWNER, token: "t", author: { name: "a", email: "a@b" }, run, fetch: async () => new Response("{}", { status: 200 }) });
     await up.update(pnpmU, { defaultBranch: "main", rebuild: false });
     expect(cmds.some((c) => c.startsWith("pnpm update"))).toBe(false);
     expect(cmds.filter((c) => c.startsWith("pnpm install"))).toEqual([
@@ -2340,15 +2497,15 @@ describe("the candidate rules in a run of apply", () => {
   const fp = (repo: string = S): string => selectUpdates(fixture(), [repo]).ready[0]?.fingerprint ?? "";
   /**
    * The routes of a repository with the open candidate #7. The default repository is the private repository `S`. By
-   * default, the candidate is green, 2 commits behind and has no change of its surface.
+   * default, the candidate is green, 2 commits behind on a merge base 3 hours old, and the rule of behind-merge.ts merges it.
    */
-  const routes = (o: { repo?: string; body?: string; labels?: { name: string }[]; checks?: unknown[]; behind?: number; pushedAt?: string; merge?: Handler } = {}): Record<string, Handler> => {
+  const routes = (o: { repo?: string; body?: string; labels?: { name: string }[]; checks?: unknown[]; behind?: number; baseAt?: string; mainFiles?: string[]; pushedAt?: string; merge?: Handler } = {}): Record<string, Handler> => {
     const R = o.repo ?? S;
     const pr = pull(7, R, { body: o.body ?? `x <!-- release-train:fingerprint=${fp(R)} -->`, labels: o.labels ?? [{ name: TRAIN_LABEL }] });
     return {
       [`GET ${base}/${R}`]: meta,
       [`GET ${base}/${R}/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pr] : []],
-      [`GET ${base}/${R}/pulls/7`]: () => [200, { ...pr, mergeable: true }],
+      [`GET ${base}/${R}/pulls/7`]: () => [200, { ...pr, mergeable: true, merge_commit_sha: "tm1" }],
       [`PATCH ${base}/${R}/pulls/7`]: (b) => [200, { ...pr, ...b }],
       [`POST ${base}/${R}/labels`]: () => [201, {}],
       [`POST ${base}/${R}/issues/7/labels`]: () => [200, []],
@@ -2357,8 +2514,9 @@ describe("the candidate rules in a run of apply", () => {
       [`GET ${base}/${R}/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
       [`GET ${base}/${R}/commits/sha7`]: () => [200, { commit: { committer: { date: o.pushedAt ?? "2026-11-11T08:00:00Z" } } }],
       [`GET ${base}/${R}/actions/runs`]: () => [200, { workflow_runs: [] }],
-      [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.behind ?? 2, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1" } }],
-      [`GET ${base}/${R}/compare/mb1...main`]: () => [200, { files: [{ filename: "src/index.ts" }] }],
+      [`GET ${base}/${R}/compare/main...sha7`]: () => [200, { behind_by: o.behind ?? 2, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1", commit: { committer: { date: o.baseAt ?? "2026-11-11T09:00:00Z" } } }, base_commit: { sha: "main1" } }],
+      [`GET ${base}/${R}/compare/mb1...main1`]: () => [200, { files: (o.mainFiles ?? ["src/index.ts"]).map((filename) => ({ filename })) }],
+      [`GET ${base}/${R}/commits/tm1`]: () => [200, { parents: [{ sha: "main1" }, { sha: "sha7" }] }],
       [`GET ${base}/${R}/commits/main`]: () => [200, { sha: "head1" }],
       [`PUT ${base}/${R}/pulls/7/merge`]: o.merge ?? (() => [200, { merged: true }]),
       [`DELETE ${base}/${R}/git/refs/heads/${TRAIN_BRANCH}`]: () => [204, null],
@@ -2378,21 +2536,21 @@ describe("the candidate rules in a run of apply", () => {
   const patched = (calls: Call[]): string => String(calls.find((c) => c.method === "PATCH" && c.path === `${base}/${S}/pulls/7`)?.body?.["body"]);
 
   it("in the mode shadow acts as the strict rule, and counts and logs the decision of the candidate rules", async () => {
-    const s = server(routes());
+    const s = server(routes({ mainFiles: ["pnpm-lock.yaml"] }));
     const { up, rebuilds } = recorder();
     const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: false, only: [S], now: NOW, candidatePolicy: SHADOW });
-    // The strict rule builds the branch again because it is behind. The candidate rules merge it: its surface did not change.
+    // The commits behind change the lockfile. One rule (behind-merge.ts) decides in each mode, so both build the branch again.
     expect(rebuilds).toEqual([true]);
     expect(r.results[0]).toMatchObject({ state: "updated" });
     expect(s.calls.some((c) => c.method === "PUT")).toBe(false);
     expect(r.candidates?.mode).toBe("shadow");
-    // Each row of the pairs has the code of the decision. The routes have no run of the default branch, so the merge has no read of it.
-    expect(r.candidates?.pairs).toEqual([{ today: "push", next: "merge", rule: "R2", code: "green-behind-main-no-read", count: 1 }]);
+    // Each row of the pairs has the code of the decision.
+    expect(r.candidates?.pairs).toEqual([{ today: "push", next: "push", rule: "R2", code: "behind-blocked-file", count: 1 }]);
     expect(r.candidates?.requests).toBeGreaterThan(0);
     const summary = applySummary(publicReport(r));
     expect(summary).toContain(`Candidate rules (mode shadow, share ${SHADOW.share}): 0 decisions applied, 1 decisions compared`);
     expect(summary).toContain("| Strict rule | Candidate rules | Rule | Code | Count |");
-    expect(summary).toContain("| push | merge | R2 | green-behind-main-no-read | 1 |");
+    expect(summary).toContain("| push | push | R2 | behind-blocked-file | 1 |");
     // The marks of the body: the attempt and the items. CI was green before the push, so the attempt starts at 1 again.
     // The mode shadow tells nothing of the retry label.
     const body = patched(s.calls);
@@ -2477,20 +2635,21 @@ describe("the candidate rules in a run of apply", () => {
   });
 
   it("in the mode strict reads no fact of the candidate rules and writes no mark", async () => {
-    const s = server(routes());
+    const s = server(routes({ mainFiles: ["pnpm-lock.yaml"] }));
     const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: recorder().up, dryRun: false, only: [S], now: NOW, candidatePolicy: { ...CANDIDATE_POLICY, mode: "strict" } });
     expect(r.candidates).toBeUndefined();
-    expect(s.calls.some((c) => c.path.includes("/actions/runs") || c.path.includes("/compare/mb1"))).toBe(false);
+    // The strict rule reads the runs of the head for the CI state. Only the candidate rules read the runs of other branches (R0) and the head of main (R4).
+    expect(s.calls.some((c) => c.path.includes("/actions/runs?status=") || c.path.endsWith("/commits/main"))).toBe(false);
     expect(patched(s.calls)).not.toContain("release-train:attempt");
   });
 
-  it("in the mode one-candidate merges a green candidate that is behind when its surface did not change, with no push", async () => {
+  it("in the mode one-candidate merges a green candidate that is behind when the rule of behind-merge.ts merges it, with no push", async () => {
     const s = server(routes());
     const { up, rebuilds } = recorder();
     const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: false, only: [S], now: NOW, candidatePolicy: one });
     expect(rebuilds).toEqual([]);
     expect(r.results[0]).toMatchObject({ state: "merged", ci: "green", mergedBehind: 2 });
-    expect(r.results[0]?.detail).toContain("2 commit(s) behind, with no change of its surface");
+    expect(r.results[0]?.detail).toContain("2 commit(s) behind on a merge base 3.0 hours old");
     // The count is not a name, so the public report keeps it for a private repository.
     expect(publicReport(r).results[0]).toMatchObject({ private: true, mergedBehind: 2 });
     expect(s.calls.find((c) => c.method === "PUT")?.body).toEqual({ merge_method: "merge", sha: "sha7" });
@@ -2536,6 +2695,77 @@ describe("the candidate rules in a run of apply", () => {
     const r2 = await apply({ owner: OWNER, plan: fixture(), gh: moved.gh, updater: b.up, dryRun: false, only: [S], now: NOW, candidatePolicy: one });
     expect(b.rebuilds).toEqual([]);
     expect(r2.results[0]?.detail).toContain("next retry at 2026-11-11T12:30");
+  });
+
+  describe("the wait note on a pull request", () => {
+    const P = "lib-repo";
+    const red = [{ status: "completed", conclusion: "failure" }];
+    /** A run on the open pull request 7 of `repo`. GitHub cannot merge it, or its CI is red. Its last push was 30 minutes ago. */
+    const run = async (o: { repo?: string; red?: boolean; only?: boolean; comments?: { id: number; body: string }[]; listed?: boolean; dryRun?: boolean; pushedAt?: string } = {}) => {
+      const R = o.repo ?? P;
+      const all = routes({ repo: R, behind: 3, pushedAt: o.pushedAt ?? "2026-11-11T11:30:00Z", ...(o.red ? { checks: red } : {}) });
+      const s = server({
+        ...all,
+        [`GET ${base}/${R}/pulls/7`]: () => [200, { ...pull(7, R), mergeable: o.red === true }],
+        [`GET ${base}/${R}/issues/7/comments`]: () => (o.listed === false ? [500, { message: "Server Error" }] : [200, o.comments ?? []]),
+        [`POST ${base}/${R}/issues/7/comments`]: () => [201, {}],
+        [`PATCH ${base}/${R}/issues/comments/55`]: () => [200, {}],
+      });
+      const { up, rebuilds } = recorder();
+      const lines: string[] = [];
+      const r = await apply({ owner: OWNER, plan: fixture(), gh: s.gh, updater: up, dryRun: o.dryRun ?? false, ...(o.only ? { only: [R] } : {}), now: NOW, log: (l) => lines.push(l), candidatePolicy: one });
+      const notes = s.calls.filter((c) => c.method !== "GET" && c.path.startsWith(`${base}/${R}/issues/`) && c.path.includes("/comments"));
+      return { r, lines, rebuilds, notes, body: String(notes[0]?.body?.["body"]), read: s.calls.some((c) => c.method === "GET" && c.path.startsWith(`${base}/${R}/issues/7/comments`)) };
+    };
+
+    it("tells the rule, the reason and the time when the pace of R3 holds a pull request with a conflict", async () => {
+      const { r, notes, body, lines } = await run();
+      expect(r.results.find((x) => x.repo === P)).toMatchObject({ state: "unchanged" });
+      expect(notes.map((c) => `${c.method} ${c.path}`)).toEqual([`POST ${base}/${P}/issues/7/comments`]);
+      expect(body).toContain("- Rule: R3 (`pace-wait`)");
+      expect(body).toContain("- Reason: GitHub cannot merge the candidate, but the pace of the branch permits the next push at");
+      expect(body).toMatch(/- The wait ends at: 2026-11-1\dT\d\d:\d\d:00\.000Z/);
+      expect(body).toContain(`start the train with \`only=${P}\``);
+      expect(body).toMatch(/<!-- release-train:wait rule=R3 code=pace-wait until=2026-11-1\dT\d\d:\d\d:00\.000Z -->/);
+      expect(body).toContain(CLAUDE_LINE);
+      expect(lines).toContain(`${P}: the wait note on the pull request tells the reason.`);
+    });
+
+    it("writes nothing for the same wait, and edits the note for a new wait", async () => {
+      const { body } = await run();
+      const comments = [{ id: 9, body: "a comment of a person" }, { id: 55, body }];
+      expect((await run({ comments })).notes).toEqual([]);
+      const next = await run({ comments, pushedAt: "2026-11-11T11:45:00Z" });
+      expect(next.notes.map((c) => `${c.method} ${c.path}`)).toEqual([`PATCH ${base}/${P}/issues/comments/55`]);
+      expect(next.body).not.toBe(body);
+    });
+
+    it("tells the backoff of R5, also with only, and keeps the name of a private repository out of the log", async () => {
+      const { notes, body, lines } = await run({ repo: S, red: true, only: true });
+      expect(notes).toHaveLength(1);
+      expect(body).toContain("- Rule: R5 (`red-backoff`)");
+      expect(body).toContain("- The wait ends at: 2026-11-11T12:30:00.000Z");
+      expect(body).toContain(`To pass the wait, add the label \`${RETRY}\`.`);
+      expect(lines).toContain(`${hashName(S)}: the wait note on the pull request tells the reason.`);
+      for (const line of lines) expect(line).not.toContain(S);
+    });
+
+    it("writes no note when only passes the pace, in a dry run, or when GitHub does not list the comments", async () => {
+      const passed = await run({ only: true });
+      expect(passed.rebuilds).toEqual([true]);
+      expect(passed.read).toBe(false);
+      expect((await run({ dryRun: true })).read).toBe(false);
+      const unlisted = await run({ listed: false });
+      expect(unlisted.read).toBe(true);
+      expect(unlisted.notes).toEqual([]);
+    });
+
+    it("gives no note for a decision with no end time", () => {
+      const wait = { action: "wait", rule: "R1", code: "building", reason: "building" } as const;
+      expect(waitNote(wait, P, RETRY)).toBeNull();
+      expect(waitNote({ ...wait, until: NOW.getTime() }, P, RETRY)?.mark).toBe(`${WAIT_MARK} rule=R1 code=building until=${NOW.toISOString()} -->`);
+      expect(waitNote({ ...wait, action: "push", until: NOW.getTime() }, P, RETRY)).toBeNull();
+    });
   });
 
   it("in the mode one-candidate does not push a new plan while CI runs", async () => {

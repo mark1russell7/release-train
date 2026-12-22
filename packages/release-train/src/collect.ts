@@ -3,7 +3,7 @@ import type { Backoff } from "@mark1russell7/service/backoff";
 import { accountOfPath, authorizationOf, repositoryIdOf, runAccounts, type Accounts } from "./accounts.ts";
 import { attestationsUrl, workflowProvenance, type Attestations } from "./attest.ts";
 import { RateStop } from "./meter.ts";
-import { DEP_TYPES } from "./types.ts";
+import { DEP_TYPES, hasCiWorkflow } from "./types.ts";
 import type { DepType, LockKind, Manifest, ManifestFile, NpmInfo, Provenance, PullVersion, RepoSnapshot } from "./types.ts";
 import { manifestWorkspaces, matchWorkspaces, parseNpmLock, parsePnpmLock, parsePnpmWorkspace } from "./parse.ts";
 import type { NpmTimes } from "./state.ts";
@@ -545,6 +545,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     else if (blobs.has("package-lock.json")) [lockKind, lockPath] = ["npm", "package-lock.json"];
     else if (blobs.has("yarn.lock")) lockKind = "yarn";
     snap.lockKind = lockKind;
+    snap.ci = hasCiWorkflow(blobs.keys());
     snap.pendingChangesets = [...blobs.keys()].filter((b) => b.startsWith(".changeset/") && b.endsWith(".md") && b !== ".changeset/README.md").length;
     return { snap, lockPath, blobs };
   });

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { addSummaryJob, withOneJob } from "@mark1russell7/conventions";
-import { BUSY_LIMIT, RUN_MS, TRAIN_LABEL, apply, applySummary, bodyFingerprint, busyRunners, publicReport, syncKeepsBuild, syncPrBody } from "./apply.ts";
+import { BUSY_LIMIT, NO_CI_WAIT, RUN_MS, TRAIN_LABEL, apply, applySummary, bodyFingerprint, busyRunners, publicReport, syncKeepsBuild, syncPrBody } from "./apply.ts";
 import type { Updater } from "./apply.ts";
 import { CANDIDATE_POLICY } from "./candidate-policy.ts";
 import type { FetchFn } from "./collect.ts";
@@ -1002,17 +1002,18 @@ describe("apply with the template sync", () => {
     const files = mem({ ".github/workflows/ci.yml": ci(OLD), "package.json": rootPkg({ package: CLI_COPY_SCRIPT }), "packages/cli/package.json": JSON.stringify({ name: "@demo/cli", private: true }) });
     const fp = (await syncRepo(files, facts(), undefined, false)).fingerprint;
     const pr = { number: 6, html_url: "u6", node_id: "PR_6", title: "t", body: `x <!-- release-train:fingerprint=${fp} -->`, state: "open", auto_merge: null, head: { sha: "s6", ref: SYNC_BRANCH }, base: { ref: "main" }, labels: [{ name: TRAIN_LABEL }] };
-    const run = async (mode: "shadow" | "one-candidate") => {
+    const run = async (mode: "shadow" | "one-candidate", mainFile: string) => {
       const s = server(
         repoRoutes("demo-repo", {
           [`GET ${base}/demo-repo/pulls`]: (_b, u) => [200, u.searchParams.get("head")?.endsWith(SYNC_BRANCH) && u.searchParams.get("state") === "open" ? [pr] : []],
-          [`GET ${base}/demo-repo/pulls/6`]: () => [200, { ...pr, mergeable: true }],
+          [`GET ${base}/demo-repo/pulls/6`]: () => [200, { ...pr, mergeable: true, merge_commit_sha: "tm6" }],
           [`PATCH ${base}/demo-repo/pulls/6`]: (b) => [200, { ...pr, ...b }],
           [`GET ${base}/demo-repo/commits/s6/check-runs`]: () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }],
           [`GET ${base}/demo-repo/commits/s6/status`]: () => [200, { state: "pending", total_count: 0 }],
           [`GET ${base}/demo-repo/actions/runs`]: () => [200, { workflow_runs: [] }],
-          [`GET ${base}/demo-repo/compare/main...s6`]: () => [200, { behind_by: 2, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1" } }],
-          [`GET ${base}/demo-repo/compare/mb1...main`]: () => [200, { files: [{ filename: "src/index.ts" }] }],
+          [`GET ${base}/demo-repo/compare/main...s6`]: () => [200, { behind_by: 2, files: [{ filename: "package.json" }], merge_base_commit: { sha: "mb1", commit: { committer: { date: new Date().toISOString() } } }, base_commit: { sha: "main1" } }],
+          [`GET ${base}/demo-repo/compare/mb1...main1`]: () => [200, { files: [{ filename: mainFile }] }],
+          [`GET ${base}/demo-repo/commits/tm6`]: () => [200, { parents: [{ sha: "main1" }, { sha: "s6" }] }],
           [`GET ${base}/demo-repo/commits/main`]: () => [200, { sha: "head1" }],
           [`POST /graphql`]: () => [200, { errors: [{ message: "Auto merge is not allowed for this repository" }] }],
           [`PATCH ${base}/demo-repo`]: () => [403, { message: "no" }],
@@ -1025,25 +1026,25 @@ describe("apply with the template sync", () => {
       const r = await apply({ owner: OWNER, plan: onePlan("demo-repo"), gh: s.gh, updater: noUpdates, dryRun: false, log: (l) => lines.push(l), candidatePolicy: { ...CANDIDATE_POLICY, mode, share: 1 }, sync: { updater: up, facts: runFacts(), workflows: "no" } });
       return { r, up, lines, calls: s.calls };
     };
-    // Shadow: the strict rule builds the branch again, and the candidate rules would merge it.
-    const shadow = await run("shadow");
+    // Shadow: the commits behind change a workflow file. The strict rule and the candidate rules use one rule, so no rule merges it. The pace of R3 holds the push of the candidate rules.
+    const shadow = await run("shadow", ".github/workflows/other.yml");
     expect(shadow.up.jobs).toHaveLength(1);
     expect(shadow.r.results[0]).toMatchObject({ kind: SYNC_KIND, state: "updated" });
-    expect(shadow.r.candidates?.pairs).toEqual([{ today: "push", next: "merge", rule: "R2", code: "green-behind-main-no-read", count: 1 }]);
-    expect(shadow.lines.some((l) => l.startsWith("demo-repo: candidate rules (sync): strict push, candidate merge by R2 [green-behind-main-no-read]: green and 2 commit(s) behind"))).toBe(true);
+    expect(shadow.r.candidates?.pairs).toEqual([{ today: "push", next: "wait", rule: "R3", code: "pace-wait", count: 1 }]);
+    expect(shadow.lines.some((l) => l.startsWith("demo-repo: candidate rules (sync): strict push, candidate wait by R3 [pace-wait]: the candidate is behind, and it does not merge as it is: the commits behind change .github/workflows/other.yml"))).toBe(true);
     const body = String(shadow.calls.find((c) => c.method === "PATCH" && c.path === `${base}/demo-repo/pulls/6`)?.body?.["body"]);
     // CI was green before the push, so the attempt starts at 1 again.
     expect(body).toContain("<!-- release-train:attempt=1 -->");
     expect(body).not.toContain("release-train:items");
     // One candidate: the candidate merges with no clone and no push.
-    const one = await run("one-candidate");
+    const one = await run("one-candidate", "src/index.ts");
     expect(one.up.jobs).toEqual([]);
     expect(one.r.results[0]).toMatchObject({ kind: SYNC_KIND, state: "merged", ci: "green" });
     expect(one.calls.find((c) => c.method === "PUT")?.body).toMatchObject({ sha: "s6" });
     // The applied decision has a record on the sync branch too, and the pairs of the mode shadow stay empty.
     expect(one.r.candidates?.pairs).toEqual([]);
     expect(one.r.candidates?.acted).toEqual([{ action: "merge", rule: "R2", code: "green-behind-main-no-read", held: null, state: "merged", count: 1 }]);
-    expect(one.lines.some((l) => l.startsWith("demo-repo: candidate rules (sync): acted merge by R2 [green-behind-main-no-read], result merged: green and 2 commit(s) behind"))).toBe(true);
+    expect(one.lines.some((l) => l.startsWith("demo-repo: candidate rules (sync): acted merge by R2 [green-behind-main-no-read], result merged: green, and it is 2 commit(s) behind"))).toBe(true);
   });
 
   it("waits for the next run after maxPushes pushes, and while the runners are busy", async () => {
@@ -1065,6 +1066,25 @@ describe("apply with the template sync", () => {
       expect(free.up.jobs).toHaveLength(1);
       expect(free.r.results[0]).toMatchObject({ state: "opened" });
     }
+  });
+
+  it("pushes the sync of a repository with no CI outside the limit and the busy runners, unless the sync writes a workflow", async () => {
+    const run = async (workflows: "yes" | "no") => {
+      const { gh } = server(repoRoutes("demo-repo"));
+      const up = syncer([]);
+      const p = onePlan("demo-repo");
+      for (const r of p.repos) r.ci = false;
+      const r = await apply({ owner: OWNER, plan: p, gh, updater: noUpdates, dryRun: false, sync: { updater: up, facts: runFacts(), workflows }, maxPushes: 0, runnersBusy: async () => BUSY_LIMIT });
+      return { up, r };
+    };
+    const free = await run("no");
+    expect(free.up.jobs).toHaveLength(1);
+    expect(free.r.results[0]).toMatchObject({ kind: SYNC_KIND, state: "opened" });
+    expect(free.r.results[0]?.detail).toContain(NO_CI_WAIT);
+    // The sync writes a workflow file, so its push starts CI: the limit holds it.
+    const pins = await run("yes");
+    expect(pins.up.jobs).toEqual([]);
+    expect(pins.r.results[0]).toMatchObject({ kind: SYNC_KIND, state: "waiting", paced: true });
   });
 
   it("shares one limit with the update pushes, and the longer wait goes first in each slot", async () => {
