@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import semver from "semver";
+import type { SpacePolicy } from "@mark1russell7/boundaries";
 import type { FetchFn } from "./collect.ts";
 import type { GitHub } from "./github.ts";
 import { matchWorkspaces, parsePnpmWorkspace } from "./parse.ts";
@@ -9,6 +10,7 @@ import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
 import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
 import { moveSetupPnpm, SETUP_PNPM_ACTION } from "./setup-pnpm.ts";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
+import { BOUNDARIES, BOUNDARIES_CONFIG, IMPORT_POLICIES_URL, importPoliciesFrom, lockedBoundaries, refusedDependencies, SPACES_BOUNDARIES, SPACES_COMMENT, SPACES_PATH, withSpaces, type PackageNeeds } from "./spaces.ts";
 import { WORKFLOW_FILE } from "./types.ts";
 import { assignDays, configDay, pullRequestJobs, PRESET_DAY, renovateSchedule, usesSharedPreset, withSchedule, type DayInput, type RenovateConfig, type RenovateDay } from "./renovate.ts";
 
@@ -72,6 +74,11 @@ export interface RunFacts {
    * `renovate-day` changes nothing.
    */
   renovateDay?(repo: string): RenovateDay | null;
+  /**
+   * The import policy of each repository, by its name `owner/name` in lower case, from `IMPORT_POLICIES_URL`. Without it,
+   * the rule `spaces` changes nothing.
+   */
+  importPolicies?: ReadonlyMap<string, SpacePolicy> | undefined;
 }
 
 /** The facts that the rules read for one repository. */
@@ -401,6 +408,8 @@ interface RootManifest {
   scripts?: Record<string, string>;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
 }
 
 async function readJson(files: RepoFiles, path: string): Promise<{ text: string; value: RootManifest } | null> {
@@ -870,8 +879,64 @@ const summaryJobRule: SyncRule = {
   },
 };
 
+/** This function gives the workspace packages of a pnpm repository with their run-time dependencies. The root is not one of them. */
+async function packageNeeds(files: RepoFiles): Promise<PackageNeeds[]> {
+  const globs = parsePnpmWorkspace((await files.read("pnpm-workspace.yaml")) ?? "");
+  const folders = files.paths.filter((path) => path.endsWith("/package.json")).map((path) => path.slice(0, -"/package.json".length));
+  const found: PackageNeeds[] = [];
+  for (const folder of matchWorkspaces(globs, folders)) {
+    const manifest = (await readJson(files, `${folder}/package.json`))?.value;
+    if (manifest === undefined) continue;
+    const dependencies = Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies, ...manifest.optionalDependencies });
+    found.push({ name: manifest.name ?? folder, dependencies });
+  }
+  return found;
+}
+
+/**
+ * Rule 9: a repository with a boundaries config gets its import policy from the spaces of canon. The policy goes into
+ * `spaces.json` at the root, and the config gives it to the option `spaces` of `boundaries`. The check of the boundaries
+ * then refuses an import from a less strict space with no vet.
+ *
+ * The rule waits while the lockfile has a version of `boundaries` before `SPACES_BOUNDARIES`. It holds while a workspace
+ * package has a run-time dependency that the policy refuses. Else its own pull request has a red check.
+ */
+const spacesRule: SyncRule = {
+  id: "spaces",
+  why: "The check of the import boundaries refuses an import from a space with fewer guards, unless a vet permits the exact version.",
+  except: [TEMPLATE_REPO],
+  async check(files, f) {
+    const policy = f.importPolicies?.get(`${f.account ?? f.owner}/${f.repo}`.toLowerCase());
+    const config = files.paths.includes(BOUNDARIES_CONFIG) ? await files.read(BOUNDARIES_CONFIG) : null;
+    if (policy === undefined || config === null) return null;
+    const next = withSpaces(config);
+    if (next === null) return { changes: [], needs: [`The option \`spaces\` of \`boundaries()\` in \`${BOUNDARIES_CONFIG}\` needs a hand: give it the data of \`${SPACES_PATH}\`.`] };
+    const old = files.paths.includes(SPACES_PATH) ? await files.read(SPACES_PATH) : null;
+    const text = formatJson(old ?? "{\n}\n", { $comment: SPACES_COMMENT, ...policy }, await jsonWidthOf(files, SPACES_PATH));
+    const write: Record<string, string> = {};
+    const changes: string[] = [];
+    if (text !== old) {
+      write[SPACES_PATH] = text;
+      changes.push(`\`${SPACES_PATH}\` gets the import policy of the space \`${policy.space}\`.`);
+    }
+    if (next !== config) {
+      write[BOUNDARIES_CONFIG] = next;
+      changes.push(`\`${BOUNDARIES_CONFIG}\` gives \`${SPACES_PATH}\` to the option \`spaces\` of \`boundaries()\`.`);
+    }
+    if (changes.length === 0) return null;
+    const lockfile = (await files.read("pnpm-lock.yaml")) ?? "";
+    const version = lockedBoundaries(lockfile);
+    if (version === null || semver.lt(version, SPACES_BOUNDARIES)) {
+      return { changes: [], waits: [`The import policy waits for the update of \`${BOUNDARIES}\` to ${SPACES_BOUNDARIES} or later. The lockfile has ${version ?? "no version of it"}.`] };
+    }
+    const refused = refusedDependencies(policy, await packageNeeds(files), lockfile);
+    if (refused.length === 0) return { changes, edit: { write } };
+    return { changes, edit: { write }, hold: true, needs: [`The import policy refuses a dependency: ${refused.join(", ")}. Add a vet of the version to canon, or remove the dependency.`] };
+  },
+};
+
 /** The sync rules, in the sequence of their application. A later rule reads the files after the changes of the earlier rules. */
-export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, setupPnpmRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule];
+export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, setupPnpmRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule, spacesRule];
 
 /** This function gives the file of a `uses:` value for the job count. The file is a local workflow or a shared workflow of the template. */
 function usesReader(files: RepoFiles, f: RunFacts): (uses: string) => Promise<string | null> {
@@ -1094,6 +1159,9 @@ export const SURFACE_WALK = 30;
  * shared workflows (`.github/workflows/reusable-*.yml`), their `sparse-checkout` paths and `.github/actions`. Thus a
  * change of the docs of the template moves no target. An open sync pull request then gets no new push and no new CI.
  * When the surface is not known, the commit of the pins is the head.
+ *
+ * It also reads the import policies of the spaces from the site of canon. When the site does not answer, the rule `spaces`
+ * changes nothing in this run.
  */
 export async function syncFacts(o: { gh: GitHub; owner: string; fetch?: FetchFn; registry?: string }): Promise<RunFacts | null> {
   const f: FetchFn = o.fetch ?? ((u, i) => fetch(u, i));
@@ -1173,6 +1241,13 @@ export async function syncFacts(o: { gh: GitHub; owner: string; fetch?: FetchFn;
   } catch {
     cliVersion = null;
   }
+  let importPolicies: ReadonlyMap<string, SpacePolicy> | undefined;
+  try {
+    const res = await f(IMPORT_POLICIES_URL, { headers: { accept: "application/json" } });
+    if (res.ok) importPolicies = importPoliciesFrom(await res.json());
+  } catch {
+    importPolicies = undefined;
+  }
   const known = new Map<string, Promise<boolean>>();
   const contains = (sha: string): Promise<boolean> => {
     let p = known.get(sha);
@@ -1187,7 +1262,7 @@ export async function syncFacts(o: { gh: GitHub; owner: string; fetch?: FetchFn;
   const changedSince = (sha: string): Promise<string[] | null> => changed(sha, templateSha);
   const readTemplate = (path: string): Promise<string | null> => readAt(path, templateSha);
   const readTemplateAt = (path: string, sha: string): Promise<string | null> => readAt(path, sha);
-  return { owner: o.owner, templateSha, templatePaths, cliVersion, contains, changedSince, readTemplate, readTemplateAt };
+  return { owner: o.owner, templateSha, templatePaths, cliVersion, contains, changedSince, readTemplate, readTemplateAt, importPolicies };
 }
 
 /** The work of one template sync in a clone of a repository. */

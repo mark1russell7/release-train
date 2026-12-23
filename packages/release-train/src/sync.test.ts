@@ -1374,6 +1374,21 @@ describe("syncFacts", () => {
     expect(calls.filter((c) => c.path.includes("/compare/")).length).toBe(2);
   });
 
+  it("reads the import policies from the site of canon, and gives none when the site does not answer", async () => {
+    const template: Record<string, Handler> = {
+      [`GET ${base}/template/commits/main`]: () => [200, { sha: NEW }],
+      [`GET ${base}/template/git/trees/${NEW}`]: () => [200, { tree: [] }],
+    };
+    const policy = { space: "core", guards: { core: ["ci"] }, packages: { stray: null }, vets: [] };
+    const read = async (more: Record<string, Handler>) => {
+      const { gh, f } = server({ ...template, ...more });
+      return (await syncFacts({ gh, owner: OWNER, fetch: f, registry: "https://registry.example" }))?.importPolicies;
+    };
+    expect(await read({ "GET /canon/data/spaces.json": () => [200, { "example-owner/demo-repo": policy }] })).toEqual(new Map([["example-owner/demo-repo", policy]]));
+    expect(await read({})).toBeUndefined();
+    expect(await read({ "GET /canon/data/spaces.json": () => { throw new Error("offline"); } })).toBeUndefined();
+  });
+
   it("pins the oldest first-parent commit of main with the surface of the head, so a docs commit moves no target", async () => {
     const wf = ["jobs:", "  ci:", "    steps:", "      - with:", "          repository: ${{ job.workflow_repository }}", "          sparse-checkout: scripts/release", ""].join("\n");
     const { gh, f } = server({

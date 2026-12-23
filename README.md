@@ -519,6 +519,12 @@ The template sync keeps the files from the repository `template` current in each
   - The rule compares the config of the file with the config of the old inputs (`resolveSiteConfig`). When they differ, the rule changes nothing.
   - The move waits while the root `package.json` gives `@mark1russell7/conventions` before 0.42.0. The rule `roadmap-parses` of those versions reads the roadmap only in the Pages workflow, so after the move it fails each pull request. The update of the conventions check ends the wait.
   - A form that the rule cannot change safely goes under "Needs a hand". Examples are an expression of the workflow in a site value, a `ci.yml` with no `CI OK` and a job `ci-ok`, and two deploys.
+- `spaces`: a repository with a `.dependency-cruiser.ts` gets its import policy from the spaces of canon (`src/spaces.ts`). A space is a set of repositories with the same guards.
+  - The run reads the policies from `https://metrograph-labs.github.io/canon/data/spaces.json`. When the site does not answer, or it has no policy of the repository, the rule changes nothing.
+  - The policy goes into `spaces.json` at the root. The config gives it to the option `spaces` of `boundaries()`. The check of the boundaries then refuses an import from a space with fewer guards, unless a vet permits the exact version.
+  - The rule waits while the lockfile has `@mark1russell7/boundaries` before 0.4.2. Those versions do not have the option.
+  - The rule holds while a workspace package has a run-time dependency that the policy refuses. Each such dependency goes under "Needs a hand". Canon gets a vet of the version, or the package loses the dependency.
+  - A config with two calls of `boundaries()`, or with its own value of `spaces`, goes under "Needs a hand".
 
 A rule writes a JSON file in the layout of Prettier, so the check `prettier --check` of the repository passes on it (`formatJson`). It keeps the indent and the line ends of the file. `package.json`, `package-lock.json` and `composer.json` get the layout of `JSON.stringify`, as with the parser `json-stringify` of Prettier. In another JSON file, an array goes on one line when it has no object and fits in the `printWidth`. The `printWidth` comes from the Prettier config of the repository, and it is 80 when no config sets it.
 
