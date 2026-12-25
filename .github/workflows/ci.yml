@@ -25,7 +25,7 @@ defaults:
 
 jobs:
   ci:
-    uses: mark1russell7/template/.github/workflows/reusable-ci.yml@a2a880b353b5c334a6994277e181c8742141eb3a # main
+    uses: mark1russell7/template/.github/workflows/reusable-ci.yml@3b2e240571cda469f8606a3d9e2cec98b1da72d8 # main
 
   # Each preset of `pnpm package add` makes a package, and that package passes its typecheck and its tests.
   # The tests of the preset service hold its entry to describe() and lint() of @mark1russell7/service (OTH-5).
@@ -49,15 +49,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mark1russell7/template/.github/actions/setup-pnpm@a2a880b353b5c334a6994277e181c8742141eb3a # main
+      - uses: mark1russell7/template/.github/actions/setup-pnpm@3b2e240571cda469f8606a3d9e2cec98b1da72d8 # main
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: pnpm
-      - uses: mark1russell7/template/.github/actions/pnpm-install@a2a880b353b5c334a6994277e181c8742141eb3a # main
+      - uses: mark1russell7/template/.github/actions/pnpm-install@3b2e240571cda469f8606a3d9e2cec98b1da72d8 # main
       - run: pnpm package add "$PACKAGE" --preset="$PRESET"
       # The new package changes the lockfile
-      - uses: mark1russell7/template/.github/actions/pnpm-install@a2a880b353b5c334a6994277e181c8742141eb3a # main
+      - uses: mark1russell7/template/.github/actions/pnpm-install@3b2e240571cda469f8606a3d9e2cec98b1da72d8 # main
         with:
           args: --no-frozen-lockfile
       - run: pnpm --filter "@template/$PACKAGE" typecheck
@@ -66,7 +66,7 @@ jobs:
   # The site of .github/site.json: the build, the site check and the probe, with no deploy (CI.md of the
   # template, "The site config"). The Pages workflow deploys the same site from main.
   site:
-    uses: mark1russell7/template/.github/workflows/reusable-pages-check.yml@a2a880b353b5c334a6994277e181c8742141eb3a # main
+    uses: mark1russell7/template/.github/workflows/reusable-pages-check.yml@3b2e240571cda469f8606a3d9e2cec98b1da72d8 # main
     permissions:
       contents: read
 
