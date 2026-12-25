@@ -466,6 +466,16 @@ A release can wait on purpose. Without a hold, the gate then stays red, and a ne
 - `lag-flip.ts` is the flip test. In one job, a new package over the limit fails while another is held. A date in the past fails, and a held row alone passes. A hold 3 days before its date passes with a warning. The workflows `lag.yml` and `lag-holds.yml` start it.
 - `--from-report <file>` reads a saved report in place of the repositories, and `--now <time>` sets the time of the run. The flip test uses both.
 
+### The weekly measure
+
+The function `trainWeek` tells if the packages stay current. It takes the open and the merged pull requests of the train, and it reads no clock. It gives these numbers:
+
+- The count of the open pull requests, their median age and their maximum age. `overLimit` counts each one older than 2 days.
+- The count of the repositories with an open pull request.
+- The count of the merges in the week, and the median time from the opening to the merge.
+
+An age is null, not 0, when no pull request gives one. `mergedComplete` is false when the search did not give each merge. The function `trainWeekDue` tells if the last measure is a week old.
+
 ## The gate of a move
 
 A package can move to another repository with its npm name. The command `move-check` examines the release after the move against the last release before it.

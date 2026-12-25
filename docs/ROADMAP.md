@@ -47,3 +47,4 @@ This file gives the items of the release train and their status. The Status page
 | RT39 | The template sync moves each workflow step `pnpm/action-setup` to the shared action `setup-pnpm`, which tries a failed install one more time. The conventions check fails on the old step since 2026-12-21 | In progress | |
 | RT40 | After a red CI, each breaking step of a repository gets its own pull request, with the break text of the changelog, and the other updates merge without it. In the 30 days before 2026-12-22, 53 of 2,291 updates were red for more than a day, and 42 of the 53 had a breaking step | In progress | |
 | RT41 | The train finds a security update by itself. An update that takes a repository out of a published advisory goes first, and it passes the limit of pushes | In progress | |
+| RT43 | The weekly measure: the open update pull requests, their age, the repositories behind and the time to a merge, as one pure function | Done | |
