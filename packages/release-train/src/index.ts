@@ -26,3 +26,4 @@ export * from "./move.ts";
 export * from "./version-fix.ts";
 export * from "./meter.ts";
 export * from "./budget.ts";
+export * from "./train-week.ts";
