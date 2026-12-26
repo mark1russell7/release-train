@@ -582,6 +582,17 @@ describe("renovate-day", () => {
     expect(text.endsWith("}\n")).toBe(true);
   });
 
+  it("writes the day into .github/renovate.json, and only into the file that Renovate reads when both are there", async () => {
+    const day = facts({ renovateDay: () => "thursday" });
+    const moved = await syncRepo(mem({ ".github/renovate.json": renovate() }), day);
+    expect(outcome(moved, "renovate-day")).toMatchObject({ state: "applied", changes: [expect.stringContaining("`.github/renovate.json` gets the schedule")] });
+    expect(Object.keys(moved.writes)).toEqual([".github/renovate.json"]);
+    expect(JSON.parse(moved.writes[".github/renovate.json"] ?? "")).toMatchObject({ schedule: ["before 6am on thursday"] });
+    const both = await syncRepo(mem({ "renovate.json": renovate(), ".github/renovate.json": renovate() }), day);
+    expect(Object.keys(both.writes)).toEqual(["renovate.json"]);
+    expect(await renovateInput("demo-repo", mem({ ".github/renovate.json": renovate() }), day)).toMatchObject({ repo: "demo-repo", current: null });
+  });
+
   it("changes nothing when the day is already there, with no day, or for a schedule of another form", async () => {
     const day = facts({ renovateDay: () => "monday" });
     expect(outcome(await syncRepo(mem({ "renovate.json": renovate({ schedule: ["before 6am on monday"] }) }), day), "renovate-day")).toBeUndefined();
