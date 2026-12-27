@@ -170,12 +170,18 @@ export function parseUnshipped(text: string): Unshipped[] {
 /** The words of a report line: a text in quotes, a name, or one other character. */
 const REPORT_WORDS = /"[^"]*"|'[^']*'|[\p{L}_$][\p{L}\p{N}_$]*|[^]/gu;
 /** The heading of a declaration in an API report, for example `### build/index.d.ts#Rect$1`. */
-const REPORT_HEADING = /^### ([^\s#]+)#\S+$/;
+const REPORT_HEADING = /^### ([^\s#]+)#(\S+)$/;
 /** The line of an exported name in an API report, for example `Rect: build/index.d.ts#Rect$1` or `type Rect: other#Rect (external)`. */
 const REPORT_EXPORT = /^([^:]+): ([^\s#]+)#(\S+)(\s.*)?$/;
 
 /** This function gives a name without the number that a bundler adds, for example `Rect` for `Rect$1`. */
 const plainName = (name: string): string => name.replace(/(?<=[^$])\$\d+$/, "");
+
+/** This function gives each declaration that the lines of a report have, as `file#name`. */
+const declarationsOf = (lines: readonly string[]): Set<string> => new Set(lines.flatMap((line) => {
+  const heading = REPORT_HEADING.exec(line);
+  return heading === null ? [] : [`${heading[1] ?? ""}#${heading[2] ?? ""}`];
+}));
 
 /**
  * This function tells if two API reports differ only in generated names. When two declarations of one file have the same
@@ -186,6 +192,8 @@ const plainName = (name: string): string => name.replace(/(?<=[^$])\$\d+$/, "");
  * - The reports have the same count of lines, and each line has the same words apart from the number.
  * - In one file, each old name becomes one new name, and two old names do not become one. So a reference that goes from `Rect`
  *   to the different type `Rect$1` is an API change.
+ * - Each report declares its form of a changed name, or the two forms have a number. A report has no imports, so `Event$1` in
+ *   place of `Event` can be a move from a global to a type of a dependency. A global has no number.
  * - The exported name and each text in quotes stay the same.
  */
 export function onlyGeneratedNames(before: string, after: string): boolean {
@@ -195,9 +203,13 @@ export function onlyGeneratedNames(before: string, after: string): boolean {
   /** The new name of each old name and the old name of each new name, by file. */
   const forth = new Map<string, string>();
   const back = new Map<string, string>();
+  const [oldNames, newNames] = [declarationsOf(old), declarationsOf(now)];
   const renames = (file: string, from: string, to: string): boolean => {
     if (from !== to && plainName(from) !== plainName(to)) return false;
     const [oldKey, newKey] = [`${file}#${from}`, `${file}#${to}`];
+    const declared = oldNames.has(oldKey) && newNames.has(newKey);
+    const numbered = plainName(from) !== from && plainName(to) !== to;
+    if (from !== to && !declared && !numbered) return false;
     if ((forth.get(oldKey) ?? to) !== to || (back.get(newKey) ?? from) !== from) return false;
     forth.set(oldKey, to);
     back.set(newKey, from);

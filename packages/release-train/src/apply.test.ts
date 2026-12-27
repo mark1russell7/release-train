@@ -398,8 +398,10 @@ describe("apply", () => {
       [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
       [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
       [`GET ${base}/secret-repo`]: meta,
-      [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [] }],
+      [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }],
       [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
+      [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: 0 }],
+      [`PUT ${base}/secret-repo/pulls/7/merge`]: () => [200, { merged: true, sha: "m7" }],
     };
     for (const dryRun of [true, false]) {
       const up = updater();
@@ -408,6 +410,8 @@ describe("apply", () => {
       expect(r.results.find((x) => x.repo === "secret-repo")).toMatchObject({ state: "waiting", pr: { number: 7 }, detail: expect.stringContaining("The plan is not complete") as string });
       expect(up.seen).toEqual([]);
       expect(calls.filter((c) => c.method === "PATCH")).toEqual([]);
+      // CI is green, but a release in flight of the skipped repository is not known, so the run does not merge.
+      expect(calls.filter((c) => c.method === "PUT")).toEqual([]);
     }
     // With a complete plan, the same pull request gets the update.
     const up = updater();

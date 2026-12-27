@@ -2811,14 +2811,12 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       }
       if (existing && !complete && !urgent && bodyFingerprint(existing.body) !== u.fingerprint) {
         // The plan has no package of a skipped repository, so its update can have fewer changes than the pull request. The
-        // pull request keeps its changes, and it still merges on green. The next complete plan updates it.
+        // pull request keeps its changes. It does not merge in this run, because a release in flight can hold a range that
+        // the plan does not show. The next complete plan updates it.
         const why = "The plan is not complete, because the reads of a repository failed. The run does not replace the changes of the pull request.";
         if (!o.dryRun) await disableAutoMerge(existing, u.repo);
-        const s = o.dryRun ? null : await settle(u.repo, existing, meta, branch);
-        const state: RepoState = !s || s.state === "unchanged" ? "waiting" : s.state;
-        record.cause = state === "waiting" ? "skip" : (s?.held ?? null);
-        record.caughtUp = s?.caughtUp === true;
-        result({ ...common, state, pr: prRef(existing), autoMerge: s ? "train" : null, ci: s?.ci ?? null, detail: s ? `${s.detail} ${why}` : why, ...(s ? mergedOf(s) : {}) });
+        record.cause = "skip";
+        result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: why });
         return;
       }
       const mode = modeOf(u.repo, u.private);

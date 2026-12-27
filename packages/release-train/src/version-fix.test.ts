@@ -211,10 +211,11 @@ describe("onlyGeneratedNames", () => {
     expect(onlyGeneratedNames(apiReport(), apiReport().replaceAll("Point$1", "Point$3"))).toBe(true);
     expect(onlyGeneratedNames(apiReport(), apiReport())).toBe(true);
     // Two names of one file can exchange their numbers.
-    const both = "### a.d.ts#f\nexport declare function f(a: Rect, b: Rect$1): void;\n";
-    expect(onlyGeneratedNames(both, both.replace("a: Rect, b: Rect$1", "a: Rect$1, b: Rect"))).toBe(true);
+    const both = (a: string, b: string): string => `### a.d.ts#${a}\ninterface ${a} {}\n### a.d.ts#${b}\ntype ${b} = 1;\n### a.d.ts#f\nexport declare function f(a: ${a}, b: ${b}): void;\n`;
+    expect(onlyGeneratedNames(both("Rect", "Rect$1"), both("Rect$1", "Rect"))).toBe(true);
     // Each file has its own names.
-    expect(onlyGeneratedNames("### a.d.ts#x\nlet x: T;\n### b.d.ts#x\nlet x: T;\n", "### a.d.ts#x\nlet x: T$1;\n### b.d.ts#x\nlet x: T;\n")).toBe(true);
+    const files = (a: string): string => `### a.d.ts#${a}\nlet x: ${a};\n### b.d.ts#T\nlet x: T;\n`;
+    expect(onlyGeneratedNames(files("T"), files("T$1"))).toBe(true);
   });
 
   it("refuses a removed export, a new export and a new name of an export", () => {
@@ -242,6 +243,13 @@ describe("onlyGeneratedNames", () => {
     expect(onlyGeneratedNames(apiReport(), next.replace('"Rect"', '"Rect$1"'))).toBe(false);
     expect(onlyGeneratedNames(apiReport(), next.replace(" at: Point$1", " to: Point$1"))).toBe(false);
     expect(onlyGeneratedNames(apiReport(), apiReport({ local: "Rect$1", own: "<T>" }))).toBe(false);
+  });
+
+  it("refuses a new number on a name that the report does not declare", () => {
+    // The report has no imports. So `Event$1` can be the type of a dependency in place of the global `Event`.
+    const on = (type: string): string => apiReport({ extra: `### build/index.d.ts#area\nexport declare function area(): ${type};\n` });
+    expect(onlyGeneratedNames(on("Event"), on("Event$1"))).toBe(false);
+    expect(onlyGeneratedNames(on("{ id$1: string }"), on("{ id: string }"))).toBe(false);
   });
 
   it("refuses a reference that goes to a different type with the same plain name", () => {
@@ -625,7 +633,7 @@ describe("the API report in the commit of the version fix", () => {
   const PAGE = "docs/reference.md";
   const BRANCH = "renovate/lock-file-maintenance";
   /** A branch of the lock file with a report. The command `api-report update` of the fixture writes `built`, or it fails. */
-  async function branch(built: string | null, o: { report?: string; scripts?: Record<string, string>; onVersion?: (cwd: string) => void; page?: string; noList?: string } = {}) {
+  async function branch(built: string | null, o: { report?: string; scripts?: Record<string, string>; onVersion?: (cwd: string) => void; page?: string; noList?: string; noInstall?: boolean } = {}) {
     const fx = await fixture({
       ...(o.page === undefined ? {} : { [PAGE]: "old page\n" }),
       "package.json": manifest("@ex/lib", "1.2.0", { ...(o.page === undefined ? {} : { apiReport: { pages: [{ package: ".", pages: [], reference: PAGE }] } }), scripts: { build: "tsdown", "check:api": "api-report check", ...o.scripts } }),
@@ -641,6 +649,7 @@ describe("the API report in the commit of the version fix", () => {
         writeFileSync(join(opts.cwd, REPORT), built);
         if (o.page !== undefined) writeFileSync(join(opts.cwd, PAGE), o.page);
       }
+      if (o.noInstall === true && cmd === "pnpm" && args[0] === "install") return { code: 1, stdout: "", stderr: "ERR_PNPM_META_FETCH_FAIL\n" };
       if (o.noList !== undefined && cmd === "git" && args.join(" ").startsWith(o.noList)) return { code: 128, stdout: "", stderr: "fatal: index file corrupt\n" };
       if (cmd === "pnpm" && args.join(" ") === "run version") o.onVersion?.(opts.cwd);
       return fx.run(cmd, args, opts);
@@ -710,9 +719,12 @@ describe("the API report in the commit of the version fix", () => {
   it("commits nothing when no report changes, or when a step fails", async () => {
     const same = await branch(apiReport());
     expect(await same.fix(need)).toMatchObject({ status: "no-change", left: [{ name: "API report", reason: "api-report update changes no report, so check:api fails for another reason" }] });
+    // The report gives the same error for the same head, so a person decides. An install can pass in the next run.
     const broken = await branch(null);
-    expect(await broken.fix(need)).toMatchObject({ status: "failed", error: expect.stringContaining("pnpm exec api-report update failed (exit 1)") as string });
-    expect([...same.pushes(), ...broken.pushes()]).toEqual([]);
+    expect(await broken.fix(need)).toMatchObject({ status: "no-change", left: [{ name: REPORT_LEFT, reason: expect.stringContaining("pnpm exec api-report update failed (exit 1)") as string }] });
+    const offline = await branch(apiReport(), { noInstall: true });
+    expect(await offline.fix(need)).toMatchObject({ status: "failed", error: expect.stringContaining("pnpm install --frozen-lockfile --ignore-scripts failed (exit 1)") as string });
+    expect([...same.pushes(), ...broken.pushes(), ...offline.pushes()]).toEqual([]);
   }, 60_000);
 
   it("tells the cause of a refused report one time, and does not build that head again", async () => {

@@ -561,9 +561,10 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
     if (inGit.code !== 0) return { ...none, error: `git ls-files failed (exit ${inGit.code}): ${tail(inGit.stderr || inGit.stdout)}` };
     const tracked = inGit.stdout.split("\n").filter((file) => isReport(file) && existsSync(join(dir, file)));
     const before = new Map(tracked.map((file) => [file, readFileSync(join(dir, file), "utf8")]));
-    for (const [cmd, args] of reportBuildSteps(dir, { lockKind }, tracked)) {
+    for (const [step, [cmd, args]] of reportBuildSteps(dir, { lockKind }, tracked).entries()) {
       const result = await run(cmd, [...args], { cwd: dir, env: e });
-      if (result.code !== 0) return { ...none, error: `${cmd} ${args.join(" ")} failed (exit ${result.code}): ${tail(errorLines(`${result.stdout}\n${result.stderr}`).slice(0, 5).join("\n") || result.stderr || result.stdout, 500)}` };
+      // The install reads npm, so it can pass in a next run. The build and the report give the same result for one head.
+      if (result.code !== 0) return { ...none, [step === 0 ? "error" : "reason"]: `${cmd} ${args.join(" ")} failed (exit ${result.code}): ${tail(errorLines(`${result.stdout}\n${result.stderr}`).slice(0, 5).join("\n") || result.stderr || result.stdout, 500)}` };
     }
     const listed = await run("git", ["ls-files", "--modified", "--others", "--exclude-standard"], { cwd: dir, env: e });
     if (listed.code !== 0) return { ...none, error: `git ls-files --modified failed (exit ${listed.code}): ${tail(listed.stderr || listed.stdout)}` };
