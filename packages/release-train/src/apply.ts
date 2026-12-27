@@ -2637,6 +2637,15 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     result({ repo, actionId: null, kind: null, wave: null, state: "closed", items: 0, pr: { number: pr.number, url: pr.html_url }, autoMerge: null, ci: null, detail: "The plan has no update for the repository." });
   }
 
+  // In a plan that is not complete, such a pull request stays as it is. The skipped repository can have a release in flight
+  // that holds its ranges, so the run does not merge it. The report names it.
+  for (const [repo, prs] of complete ? [] : [...[...open].map(([name, pr]) => [name, [pr]] as const), ...opened.breaking]) {
+    for (const pr of prs) {
+      if (pr === open.get(repo) ? sel.needed.has(repo) : branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
+      result({ repo, actionId: null, kind: null, wave: null, state: "waiting", items: 0, pr: prRef(pr), autoMerge: null, ci: null, detail: "The plan is not complete, because the reads of a repository failed. It has no update for this pull request, so the pull request waits for a complete plan." });
+    }
+  }
+
   // 2. The adoptions that wait for a release. An open pull request of the train in such a repository still merges on green,
   // except when a release in flight holds its ranges.
   for (const w of sel.waiting) {
@@ -2918,6 +2927,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   async function syncQueue(s: SyncOptions, tie0: number): Promise<Turn[]> {
     if (!s.facts) {
       log("Template sync: the template is not readable, so the sync waits.");
+      return [];
+    }
+    if (!complete) {
+      // The Renovate days balance the load of all repositories. With no read of one of them, a day can move for no reason.
+      log("Template sync: the plan is not complete, so the sync waits.");
       return [];
     }
     const rules = s.rules ?? SYNC_RULES;

@@ -27,7 +27,7 @@ import { parseNpmLock, parsePnpmLock } from "./parse.ts";
 import { SYNC_BRANCH, syncCommitMessage, syncRepo, workflowsRefused } from "./sync.ts";
 import type { RepoFiles, SyncJob, SyncPush, SyncResult, SyncUpdater } from "./sync.ts";
 import { UPDATE_SCRIPT, manifestKey, type LockKind, type Resolved } from "./types.ts";
-import { FIX_TEXT, fixCommitMessage, fixFingerprint, fixTrailer, parseFixMarks, patchTarget, onlyGeneratedNames } from "./version-fix.ts";
+import { FIX_TEXT, REPORT_LEFT, fixCommitMessage, fixFingerprint, fixTrailer, parseFixMarks, patchTarget, onlyGeneratedNames } from "./version-fix.ts";
 import type { FixDone, FixJob, FixMark, FixResult, VersionFixer } from "./version-fix.ts";
 
 /** The result of one command. */
@@ -537,10 +537,18 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
     return { reports: listed.stdout.split("\n").filter(isReport), error: null };
   };
 
+  /** This function gives the reference pages that `api-report update` writes from the reports, from the root `package.json`. */
+  const referencePages = (manifest: string): Set<string> => {
+    const pages = (JSON.parse(readFileSync(manifest, "utf8")) as { apiReport?: { pages?: unknown } }).apiReport?.pages;
+    const files = (Array.isArray(pages) ? pages : []).map((page) => (page as { reference?: unknown } | null)?.reference);
+    return new Set(files.filter((file): file is string => typeof file === "string").map((file) => file.replace(/^\.\//, "")));
+  };
+
   /**
    * This function writes the API reports of a clone again, for a version fix. It gives the new text of each report that
    * changed, and the clone keeps its old files. A report that differs in more than generated names is an API change.
-   * Then the function gives a reason and no text, so the check stays red and a person decides.
+   * Then the function gives a reason and no text, so the check stays red and a person decides. A reference page comes from
+   * a report, so it goes with the reports.
    */
   const renamedReports = async (dir: string, lockKind: LockKind, e: NodeJS.ProcessEnv): Promise<{ texts: Map<string, string>; reason: string | null; error: string | null }> => {
     const none = { texts: new Map<string, string>(), reason: null, error: null };
@@ -548,21 +556,27 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
     if (typeof readScripts(manifest)?.[API_SCRIPT] !== "string") return { ...none, reason: `the root package.json has no script ${API_SCRIPT}` };
     const report = reportFile(manifest);
     const isReport = (file: string): boolean => file === report || file.endsWith(`/${report}`);
-    const tracked = (await run("git", ["ls-files"], { cwd: dir, env: e })).stdout.split("\n").filter((file) => isReport(file) && existsSync(join(dir, file)));
+    const pages = referencePages(manifest);
+    const inGit = await run("git", ["ls-files"], { cwd: dir, env: e });
+    if (inGit.code !== 0) return { ...none, error: `git ls-files failed (exit ${inGit.code}): ${tail(inGit.stderr || inGit.stdout)}` };
+    const tracked = inGit.stdout.split("\n").filter((file) => isReport(file) && existsSync(join(dir, file)));
     const before = new Map(tracked.map((file) => [file, readFileSync(join(dir, file), "utf8")]));
     for (const [cmd, args] of reportBuildSteps(dir, { lockKind }, tracked)) {
       const result = await run(cmd, [...args], { cwd: dir, env: e });
       if (result.code !== 0) return { ...none, error: `${cmd} ${args.join(" ")} failed (exit ${result.code}): ${tail(errorLines(`${result.stdout}\n${result.stderr}`).slice(0, 5).join("\n") || result.stderr || result.stdout, 500)}` };
     }
-    const listed = (await run("git", ["ls-files", "--modified", "--others", "--exclude-standard"], { cwd: dir, env: e })).stdout.split("\n").filter(isReport);
+    const listed = await run("git", ["ls-files", "--modified", "--others", "--exclude-standard"], { cwd: dir, env: e });
+    if (listed.code !== 0) return { ...none, error: `git ls-files --modified failed (exit ${listed.code}): ${tail(listed.stderr || listed.stdout)}` };
+    const changed = new Set(listed.stdout.split("\n"));
     const texts = new Map<string, string>();
-    for (const file of new Set(listed)) {
+    for (const file of [...changed].filter(isReport)) {
       const old = before.get(file);
       const text = existsSync(join(dir, file)) ? readFileSync(join(dir, file), "utf8") : null;
       if (old === undefined || text === null || !onlyGeneratedNames(old, text)) return { ...none, reason: `${file} differs in more than generated names, so a person decides` };
       texts.set(file, text);
     }
     if (texts.size === 0) return { ...none, reason: `api-report update changes no report, so ${API_SCRIPT} fails for another reason` };
+    for (const file of pages) if (changed.has(file) && existsSync(join(dir, file))) texts.set(file, readFileSync(join(dir, file), "utf8"));
     // The build can change other files of git. Only the reports go into the commit.
     const back = await run("git", ["checkout", "--quiet", "--", "."], { cwd: dir, env: e });
     if (back.code !== 0) return { ...none, error: `git checkout failed (exit ${back.code}): ${tail(back.stderr || back.stdout)}` };
@@ -1170,7 +1184,7 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         const e = await scriptEnv(dir, job.repo, job.branch);
         const again = job.report === true ? await renamedReports(dir, lockKind, e) : null;
         if (again !== null && again.error !== null) return { status: "failed", sha: null, done: [], left, error: again.error };
-        if (again !== null && again.reason !== null) return { status: "no-change", sha: head, done: [], left: [...left, { name: "API report", reason: again.reason }], error: null };
+        if (again !== null && again.reason !== null) return { status: "no-change", sha: head, done: [], left: [...left, { name: REPORT_LEFT, reason: again.reason }], error: null };
         // The reports are in the clone before the version scripts, because such a script can write its version into a report.
         const reports = [...(again?.texts ?? [])].map(([file, text]) => {
           writeFileSync(join(dir, file), text);

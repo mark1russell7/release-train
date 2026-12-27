@@ -1,7 +1,7 @@
 import { accountOfRepos } from "./accounts.ts";
 import { createHash } from "node:crypto";
 import semver from "semver";
-import { ciState, latestRuns } from "./apply.ts";
+import { CLAUDE_LINE, ciState, latestRuns } from "./apply.ts";
 import { pool } from "./collect.ts";
 import type { GhResponse, GitHub } from "./github.ts";
 import { RESULT, summaryResult } from "./summary-forms.ts";
@@ -514,7 +514,15 @@ export interface FixRow {
   reason: string;
   /** The names of the packages. A public report only. */
   packages: string[];
+  /** The cause of the action, for the summary. A row of a private repository has none. */
+  detail?: string;
 }
+
+/** The name of the API report in the parts that the writer leaves for a person. */
+export const REPORT_LEFT = "API report";
+
+/** The mark of the comment that names a head whose API report needs a person. The next run does not build that head again. */
+export const REPORT_MARK = "<!-- release-train:api-report";
 
 /** The options of a run of the version fix. */
 export interface FixRunOptions {
@@ -566,15 +574,15 @@ export async function versionFixRun(o: FixRunOptions): Promise<FixRow[]> {
   // A rate limit stops the run: each next read fails too, and only spends the time of the job. The next run continues.
   const stop: { by: GhResponse<unknown> | null; repos: number } = { by: null, repos: 0 };
   const gh = {
-    async request<T>(method: string, path: string): Promise<GhResponse<T>> {
-      const res = await o.gh.request<T>(method, path);
+    async request<T>(method: string, path: string, body?: unknown): Promise<GhResponse<T>> {
+      const res = await o.gh.request<T>(method, path, body);
       if (stop.by === null && (res.refusal === "primary" || res.refusal === "secondary")) stop.by = res;
       return res;
     },
     text: o.gh.text?.bind(o.gh),
   };
   const row = (r: FixRow, detail?: string): void => {
-    rows.push(r);
+    rows.push(r.private || !detail ? r : { ...r, detail });
     const name = r.private ? label(r.repo, true) : `${r.repo}#${r.pr}`;
     const extra = r.private ? (r.packages.length > 0 ? ` Packages: ${r.packages.length}.` : "") : `${r.packages.length > 0 ? ` Packages: ${r.packages.join(", ")}.` : ""}${detail ? ` (${detail})` : ""}`;
     log(`version fix ${name}: ${r.action}, ${r.reason}.${extra}`);
@@ -660,6 +668,18 @@ export async function versionFixRun(o: FixRunOptions): Promise<FixRow[]> {
           row({ ...one, action: "planned", reason: `a dry run, the run ${[...(d.needs.length > 0 ? [`adds the PATCH to ${d.needs.length} ${d.needs.length === 1 ? "package" : "packages"}`] : []), ...(d.report ? ["writes the API report again if only generated names differ"] : [])].join(" and ")}`, packages: names });
           continue;
         }
+        // The build of a report is slow, and its result for one head stays the same. So a refused report gets a comment.
+        const mark = `${REPORT_MARK} ${p.head.sha} -->`;
+        const comments = `${at(r.name)}/issues/${p.number}/comments`;
+        const seen = d.report ? await gh.request<{ body?: string }[]>("GET", `${comments}?per_page=100`) : null;
+        if (seen !== null && stop.by !== null) {
+          stop.repos++;
+          break;
+        }
+        if ((seen?.data ?? []).some((c) => (c.body ?? "").includes(mark))) {
+          row({ ...one, action: "no-change", reason: "the API report needs a person, and a comment tells the cause", packages: names });
+          continue;
+        }
         const w = await o.fixer.versionFix({ repo: r.name, branch: p.head.ref, sha: p.head.sha, needs: d.needs, ...(d.report ? { report: true as const } : {}) });
         const done = w.done.map((x) => (x.via === "changeset" ? `${x.name} (changeset)` : `${x.name} ${x.from ?? "?"} -> ${x.to ?? "?"}`));
         const leftDetail = w.left.map((x) => `${x.name}: ${x.reason}`).join("; ");
@@ -668,7 +688,12 @@ export async function versionFixRun(o: FixRunOptions): Promise<FixRow[]> {
         if (w.status === "pushed") row({ ...one, action: "fixed", reason: `${what.join(" and ")} ${what.length > 1 || (w.done.length === 0 && reports > 1) ? "are" : "is"} pushed (${w.sha?.slice(0, 7) ?? "?"})`, packages: done }, leftDetail || undefined);
         else if (w.status === "failed") row({ ...one, action: "error", reason: "the writer failed", packages: names }, w.error ?? undefined);
         else if (w.status === "moved") row({ ...one, action: "skipped", reason: "the branch has a new head, so a next run reads its CI", packages: [] });
-        else row({ ...one, action: "no-change", reason: "the head needs no change", packages: names }, leftDetail || undefined);
+        else {
+          const report = w.left.find((x) => x.name === REPORT_LEFT);
+          row({ ...one, action: "no-change", reason: report ? "the API report needs a person" : "the head needs no change", packages: names }, leftDetail || undefined);
+          // A failed read of the comments writes no comment, so a later run does not write a second one.
+          if (report && seen?.ok) await gh.request("POST", comments, { body: `The release train did not write the API report again: ${report.reason}.\n\n${mark}\n\n${CLAUDE_LINE}` });
+        }
       } catch (e) {
         row({ ...one, action: "error", reason: "a read failed", packages: [] }, e instanceof Error ? e.message : String(e));
       }
@@ -688,7 +713,7 @@ export function versionFixSummary(rows: readonly FixRow[], dryRun: boolean): str
   const lines = [`Version fix${dryRun ? " (dry run)" : ""}: ${rows.length} open pull requests, ${count("fixed")} fixed, ${count("planned")} planned, ${count("no-change")} with no change, ${count("error")} errors.`];
   for (const r of rows) {
     if (r.action === "skipped") continue;
-    lines.push(r.private ? `- a private repository: ${r.action}, ${r.reason}.` : `- ${r.repo}#${r.pr}: ${r.action}, ${r.reason}.${r.packages.length > 0 ? ` ${r.packages.join(", ")}.` : ""}`);
+    lines.push(r.private ? `- a private repository: ${r.action}, ${r.reason}.` : `- ${r.repo}#${r.pr}: ${r.action}, ${r.reason}.${r.packages.length > 0 ? ` ${r.packages.join(", ")}.` : ""}${r.detail ? ` (${r.detail})` : ""}`);
   }
   return lines.join("\n");
 }

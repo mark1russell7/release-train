@@ -388,7 +388,7 @@ describe("apply", () => {
       [`GET ${base}/secret-repo`]: meta,
     });
     const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: updater(), dryRun: true, skipped: 1 });
-    expect(r.results.map((x) => x.repo)).not.toContain("stale-repo");
+    expect(r.results.filter((x) => x.repo === "stale-repo")).toMatchObject([{ state: "waiting", pr: { number: 3 }, detail: expect.stringContaining("The plan is not complete") as string }]);
     expect(r.results.map((x) => x.state)).not.toContain("closed");
     expect(applySummary({ ...r, skipped: 2 })).toContain("No read: the reads of 2 repositories failed");
   });

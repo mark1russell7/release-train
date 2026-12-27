@@ -821,6 +821,14 @@ describe("apply with the template sync", () => {
     expect(applySummary(r)).toContain("Needs a hand (template sync):");
   });
 
+  it("waits when the collector skipped a repository, because the Renovate days need each repository", async () => {
+    const { gh } = server(repoRoutes("demo-repo"));
+    const lines: string[] = [];
+    const r = await apply({ owner: OWNER, plan: onePlan("demo-repo"), gh, updater: noUpdates, dryRun: true, skipped: 1, log: (l) => lines.push(l), sync: { updater: syncer([]), facts: runFacts(), workflows: "no" } });
+    expect(r.results).toEqual([]);
+    expect(lines.join("\n")).toContain("the plan is not complete, so the sync waits");
+  });
+
   it("holds the pins with the cause permissions when a called workflow that it reads from GitHub asks for more than its caller grants", async () => {
     const run = async (asksActions: boolean) => {
       const { gh, calls, f } = server(

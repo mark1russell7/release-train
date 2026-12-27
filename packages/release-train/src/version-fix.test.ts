@@ -12,6 +12,8 @@ import {
   CRASH_REASONS,
   FIX_TEXT,
   FIX_TRAILER,
+  REPORT_LEFT,
+  REPORT_MARK,
   decideFix,
   fixCommitMessage,
   fixTrailer,
@@ -611,11 +613,13 @@ describe("the writer of the version fix", () => {
 
 describe("the API report in the commit of the version fix", () => {
   const REPORT = "test/api/public-api.txt";
+  const PAGE = "docs/reference.md";
   const BRANCH = "renovate/lock-file-maintenance";
   /** A branch of the lock file with a report. The command `api-report update` of the fixture writes `built`, or it fails. */
-  async function branch(built: string | null, o: { report?: string; scripts?: Record<string, string>; onVersion?: (cwd: string) => void } = {}) {
+  async function branch(built: string | null, o: { report?: string; scripts?: Record<string, string>; onVersion?: (cwd: string) => void; page?: string; noList?: string } = {}) {
     const fx = await fixture({
-      "package.json": manifest("@ex/lib", "1.2.0", { scripts: { build: "tsdown", "check:api": "api-report check", ...o.scripts } }),
+      ...(o.page === undefined ? {} : { [PAGE]: "old page\n" }),
+      "package.json": manifest("@ex/lib", "1.2.0", { ...(o.page === undefined ? {} : { apiReport: { pages: [{ package: ".", pages: [], reference: PAGE }] } }), scripts: { build: "tsdown", "check:api": "api-report check", ...o.scripts } }),
       "build/index.js": "export {};\n",
       [REPORT]: o.report ?? apiReport(),
     });
@@ -626,7 +630,9 @@ describe("the API report in the commit of the version fix", () => {
       if (cmd === "pnpm" && args.join(" ") === "exec api-report update") {
         if (built === null) return { code: 1, stdout: "Errors:\n  .: no file build/index.d.ts\n", stderr: "" };
         writeFileSync(join(opts.cwd, REPORT), built);
+        if (o.page !== undefined) writeFileSync(join(opts.cwd, PAGE), o.page);
       }
+      if (o.noList !== undefined && cmd === "git" && args.join(" ").startsWith(o.noList)) return { code: 128, stdout: "", stderr: "fatal: index file corrupt\n" };
       if (cmd === "pnpm" && args.join(" ") === "run version") o.onVersion?.(opts.cwd);
       return fx.run(cmd, args, opts);
     };
@@ -648,6 +654,21 @@ describe("the API report in the commit of the version fix", () => {
     const message = await fx.message(BRANCH);
     expect(message).toContain(`${FIX_TRAILER}: @ex/lib 1.2.0 -> 1.2.1`);
     expect(message).toContain(`- ${REPORT}`);
+  }, 60_000);
+
+  it("commits the reference page that comes from the report", async () => {
+    const { fx, fix } = await branch(apiReport({ local: "Rect$1" }), { page: "new page\n" });
+    expect(await fix(need)).toMatchObject({ status: "pushed" });
+    expect(await fx.show(BRANCH, PAGE)).toBe("new page\n");
+    expect(await fx.show(BRANCH, "build/index.js")).toBe("export {};\n");
+  }, 60_000);
+
+  it("fails with the error of git when a list of the files fails", async () => {
+    for (const noList of ["ls-files --modified", "ls-files"]) {
+      const { fix, pushes } = await branch(apiReport({ local: "Rect$1" }), { noList });
+      expect(await fix(need)).toMatchObject({ status: "failed", error: expect.stringContaining("index file corrupt") as string });
+      expect(pushes()).toEqual([]);
+    }
   }, 60_000);
 
   it("keeps the version that a version script writes into the report", async () => {
@@ -684,6 +705,38 @@ describe("the API report in the commit of the version fix", () => {
     expect(await broken.fix(need)).toMatchObject({ status: "failed", error: expect.stringContaining("pnpm exec api-report update failed (exit 1)") as string });
     expect([...same.pushes(), ...broken.pushes()]).toEqual([]);
   }, 60_000);
+
+  it("tells the cause of a refused report one time, and does not build that head again", async () => {
+    for (const isPrivate of [false, true]) {
+      const comments: { body: string }[] = [];
+      const routes = repoRoutes("lib-repo", { pulls: [openPull(1, BRANCH, "renovate[bot]", "lib-repo")], release: API_RED });
+      const f: FetchFn = async (url, init) => {
+        const path = new URL(url).pathname;
+        if (path === `/repos/${OWNER}/lib-repo/issues/1/comments`) {
+          if (init?.method === "POST") comments.push(JSON.parse(String(init.body)) as { body: string });
+          return new Response(JSON.stringify(comments), { status: 200 });
+        }
+        return new Response(JSON.stringify(routes[path] ?? { message: "Not Found" }), { status: routes[path] === undefined ? 404 : 200 });
+      };
+      const jobs: FixJob[] = [];
+      const fixer: VersionFixer = {
+        versionFix: async (job) => {
+          jobs.push(job);
+          return { status: "no-change", sha: SHA, done: [], left: [{ name: REPORT_LEFT, reason: "the cause" }], error: null };
+        },
+      };
+      const run = () => versionFixRun({ gh: gitHub({ token: "t", fetch: f }), owner: OWNER, repos: [{ name: "lib-repo", private: isPrivate }], fixer, trainLogin: null });
+      const first = versionFixSummary(await run(), false);
+      expect(first).toContain("no-change, the API report needs a person");
+      expect(first.includes("the cause")).toBe(!isPrivate);
+      expect(comments).toHaveLength(1);
+      expect(comments[0]?.body).toContain("the cause");
+      expect(comments[0]?.body).toContain(`${REPORT_MARK} ${SHA} -->`);
+      expect(versionFixSummary(await run(), false)).toContain("a comment tells the cause");
+      expect(jobs).toHaveLength(1);
+      expect(comments).toHaveLength(1);
+    }
+  });
 
   it("gives the writer the report only for the branch of the lock file, and logs it", async () => {
     const jobOf = async (ref: string, dry = false) => {
