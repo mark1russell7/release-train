@@ -175,7 +175,7 @@ describe("the table of the summary forms", () => {
       const line = sampleOf(f.form);
       expect(summaryResult(line), f.form).toBe(f.kind === "result");
       const reading = readCheck({ name: "Gate OK", annotations: ["Process completed with exit code 1.", line] });
-      if (f.kind === "result") expect(reading, f.form).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+      if (f.kind === "result") expect(reading, f.form).toEqual({ unshipped: [], missing: [], aggregate: true, api: [], other: [], crash: null });
       else expect(reading.other, f.form).toEqual([line]);
     }
   });

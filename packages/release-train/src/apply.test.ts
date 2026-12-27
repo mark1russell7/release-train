@@ -381,6 +381,44 @@ describe("apply", () => {
     expect(states).toEqual({ "stale-repo": "closed", "app-repo": "waiting", "lib-repo": "planned", "secret-repo": "planned" });
   });
 
+  it("closes no pull request when the collector skipped a repository, because the plan is not complete", async () => {
+    const { gh } = server({
+      [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],
+      [`GET ${base}/lib-repo`]: meta,
+      [`GET ${base}/secret-repo`]: meta,
+    });
+    const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: updater(), dryRun: true, skipped: 1 });
+    expect(r.results.filter((x) => x.repo === "stale-repo")).toMatchObject([{ state: "waiting", pr: { number: 3 }, detail: expect.stringContaining("The plan is not complete") as string }]);
+    expect(r.results.map((x) => x.state)).not.toContain("closed");
+    expect(applySummary({ ...r, skipped: 2 })).toContain("No read: the reads of 2 repositories failed");
+  });
+
+  it("keeps the changes of an open pull request when the collector skipped a repository", async () => {
+    const routes: Record<string, Handler> = {
+      [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
+      [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
+      [`GET ${base}/secret-repo`]: meta,
+      [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }],
+      [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
+      [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: 0 }],
+      [`PUT ${base}/secret-repo/pulls/7/merge`]: () => [200, { merged: true, sha: "m7" }],
+    };
+    for (const dryRun of [true, false]) {
+      const up = updater();
+      const { gh, calls } = server(routes);
+      const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: up, dryRun, skipped: 1, only: ["secret-repo"] });
+      expect(r.results.find((x) => x.repo === "secret-repo")).toMatchObject({ state: "waiting", pr: { number: 7 }, detail: expect.stringContaining("The plan is not complete") as string });
+      expect(up.seen).toEqual([]);
+      expect(calls.filter((c) => c.method === "PATCH")).toEqual([]);
+      // CI is green, but a release in flight of the skipped repository is not known, so the run does not merge.
+      expect(calls.filter((c) => c.method === "PUT")).toEqual([]);
+    }
+    // With a complete plan, the same pull request gets the update.
+    const up = updater();
+    await apply({ owner: OWNER, plan: fixture(), gh: server(routes).gh, updater: up, dryRun: false, only: ["secret-repo"] });
+    expect(up.seen.map((u) => u.repo)).toEqual(["secret-repo"]);
+  });
+
   it("opens one pull request, updates an existing one and closes a stale one", async () => {
     const { gh, calls } = server({
       [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],

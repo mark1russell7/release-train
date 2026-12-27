@@ -16,6 +16,19 @@ A package is a `package.json` with a name and without `"private": true`. An edge
 
 The prefix of `GH_TOKEN` gives the list of the repositories. An installation token (`ghs_`) reads the list of its installation. The token of the owner reads each repository of the owner. Another token reads the public repositories. A failed read of the list stops the command, because a different list is not a correct answer.
 
+### A failed read
+
+- A read of GitHub gets up to 4 tries. A network error, a 5xx and a rate limit with `retry-after` start a new try. The read of the body is a part of each try.
+- The last error names the method, the path, the count of tries and the cause, for example `fetch failed (ECONNRESET)`.
+- When a read of one repository fails after its tries, the run skips that repository. The log names it with the error. The report and the summary give the count.
+- When more than 3 repositories fail (`MAX_SKIPPED_REPOS`), the run fails and names each one. A run that read no repository also fails.
+- A rate limit and a permission error are not faults of one repository, so they do not skip it.
+- A run with a skip has no complete plan. So it closes no pull request for a missing update, and `--write-db` moves no action to `done`. The state of the skipped repository stays.
+- The plan can have other changes than an open pull request of the train, or no update for it. Then the pull request keeps its changes and waits. The report names it. Only a security update replaces the changes.
+- Such a pull request does not merge in that run, because a release in flight can hold its ranges.
+- The template sync also waits, because the Renovate days need the files of each repository.
+- The gate of the command `lag` fails when a repository has no read, because its lag is not known.
+
 ### Several accounts
 
 The home account (`--owner`) has the template, the npm scope and the GitHub App of the train. Each other account (`--also-owner <account>`, one or more times) has only repositories.
@@ -566,6 +579,10 @@ node packages/release-train/src/bin.ts version-fix --owner <owner> --author "<na
 - The command reads the open pull requests of each repository of the token. It acts only on the Renovate groups `npm-patch`, `npm-minor`, `npm-dev-minor` and `lock-file-maintenance`, and on an update of the train that is not a breaking adoption. A 0.x minor update, a major update, the template sync and a pull request of a person stay as they are.
 - It acts only when CI of the head is complete. Each failed check must give the message of the release check or of the changeset check, or only the results of other jobs. When the annotations of a job give only its last line, the command reads the log of the job. Each other error stops the fix.
 - A repository with `.changeset/config.json` gets one patch changeset. Another repository gets the PATCH of the version on npm in `package.json`, and a section in `CHANGELOG.md` when the file exists. The `version` script of the package starts, as for a release of the cascade. The command refuses a PATCH that npm has, or a PATCH that is not greater than the `latest` version on npm.
+- On the branch `renovate/lock-file-maintenance`, a failed `check:api` does not stop the fix. The command builds the packages and writes the API report again with `api-report update`. The report goes into the commit of the PATCH, with each reference page of `apiReport.pages`.
+- The report goes into the commit only when it differs in generated names, for example `Rect` and `Rect$1` (`onlyGeneratedNames`). Each report must declare its form of the name, or the two forms must have a number. Each old name must have one new name in the full file. A removed export, a new export or a changed declaration is a change of the API. Then the command commits nothing, also no PATCH, and the check stays red for a person.
+- A failed build and a failed `api-report update` also stay for a person. A failed install does not, and the next run tries it again.
+- A comment on the pull request tells the cause and names the head. The next run reads the comment and does not build that head again. To start the build again, remove the comment.
 - The fix is one commit of the App on the head branch, pushed with no force. Its message has one trailer line for each package (`Release-Train-Version-Fix:`). A second run reads the trailers in the commits of the pull request and does not raise a version two times. When the head has a new commit, the command does nothing.
 - When the train builds its branch again, the update keeps each fix of the head commit. It keeps a version while the default branch has the old version and npm does not have the new one. Thus the next run does not push the branch back without the fix. The body of the pull request shows the fix under "Version fix".
 - The command writes one log line for each open pull request. It gives a private repository only as a hash, with no package name and no detail.

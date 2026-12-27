@@ -3,6 +3,7 @@ import { nextLink } from "./collect.ts";
 import type { FetchFn, PageRead } from "./collect.ts";
 import type { GateRecord, GuardRecord } from "./budget.ts";
 import { refusalKind } from "./meter.ts";
+import { namedRequest } from "./network-error.ts";
 import type { MeterSample, OutsideUse, RefusalKind, Refusals, RouteCount } from "./meter.ts";
 
 /** The result of one request to the GitHub API. */
@@ -46,7 +47,10 @@ export const TREE_QUERY = `query($owner: String!, $name: String!, $expr: String!
   }
 }`;
 
-/** This function makes a GitHub client that uses the given `fetch` function and token. */
+/**
+ * This function makes a GitHub client that uses the given `fetch` function and token. A request with no complete answer
+ * throws a `NetworkError`, which names the method, the path and the cause.
+ */
 export function gitHub(opts: { token: string | null; fetch?: FetchFn; apiBase?: string }): GitHub {
   const f: FetchFn = opts.fetch ?? ((u, i) => fetch(u, i));
   const api = opts.apiBase ?? "https://api.github.com";
@@ -65,8 +69,11 @@ export function gitHub(opts: { token: string | null; fetch?: FetchFn; apiBase?: 
     async request<T>(method: string, path: string, body?: unknown): Promise<GhResponse<T>> {
       const init: RequestInit = { method, headers: headers() };
       if (body !== undefined) init.body = JSON.stringify(body);
-      const res = await f(path.startsWith("http") ? path : `${api}${path}`, init);
-      const text = res.status === 204 ? "" : await res.text();
+      const url = path.startsWith("http") ? path : `${api}${path}`;
+      const { res, text } = await namedRequest(method, url, async () => {
+        const answer = await f(url, init);
+        return { res: answer, text: answer.status === 204 ? "" : await answer.text() };
+      });
       let data: unknown = null;
       try {
         data = text ? JSON.parse(text) : null;
@@ -79,17 +86,24 @@ export function gitHub(opts: { token: string | null; fetch?: FetchFn; apiBase?: 
     },
     async text(path: string): Promise<GhResponse<string>> {
       // GitHub sends a job log as a redirect to a signed URL. The fetch follows it.
-      const res = await f(path.startsWith("http") ? path : `${api}${path}`, { method: "GET", headers: { ...headers(), accept: "application/vnd.github+json, text/plain" } });
-      const text = await res.text();
+      const url = path.startsWith("http") ? path : `${api}${path}`;
+      const { res, text } = await namedRequest("GET", url, async () => {
+        const answer = await f(url, { method: "GET", headers: { ...headers(), accept: "application/vnd.github+json, text/plain" } });
+        return { res: answer, text: await answer.text() };
+      });
       return { status: res.status, ok: res.ok, data: res.ok ? text : null, message: res.ok ? null : text.slice(0, 200) };
     },
     async graphql<T>(query: string, variables: Record<string, unknown>): Promise<{ data: T | null; errors: string[] }> {
-      const res = await f(`${api}/graphql`, { method: "POST", headers: headers(), body: JSON.stringify({ query, variables }) });
+      const url = `${api}/graphql`;
+      const { res, text } = await namedRequest("POST", url, async () => {
+        const answer = await f(url, { method: "POST", headers: headers(), body: JSON.stringify({ query, variables }) });
+        return { res: answer, text: await answer.text() };
+      });
       let doc: { data?: T; errors?: { message?: string }[]; message?: string } = {};
       try {
-        doc = (await res.json()) as typeof doc;
+        doc = JSON.parse(text) as typeof doc;
       } catch {
-        // An empty body gives no data.
+        // An empty body, or a page of a proxy, gives no data.
       }
       const errors = (doc.errors ?? []).map((e) => e.message ?? "GraphQL error")
         .concat(!res.ok && doc.message ? [doc.message] : []);
