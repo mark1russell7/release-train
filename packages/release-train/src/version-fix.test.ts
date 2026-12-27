@@ -226,6 +226,15 @@ describe("onlyGeneratedNames", () => {
     expect(onlyGeneratedNames(apiReport(), apiReport().replace("type Point: @ex/shapes#Point", "type Point: @ex/other#Point"))).toBe(false);
   });
 
+  it("reads a long line with many marks in a short time", () => {
+    const start = performance.now();
+    for (const head of ["### ", "9: "]) {
+      const line = `${head}${"!#".repeat(100_000)}`;
+      expect(onlyGeneratedNames(`${line} `, `${line}  `)).toBe(false);
+    }
+    expect(performance.now() - start).toBeLessThan(5_000);
+  });
+
   it("refuses each other change of a declaration, also next to a new number", () => {
     const next = apiReport({ local: "Rect$1" });
     expect(onlyGeneratedNames(apiReport(), next.replace("number;", "string;"))).toBe(false);

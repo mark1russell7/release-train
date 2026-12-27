@@ -739,7 +739,7 @@ describe("the retries of the GitHub reads", () => {
     let known: readonly string[] | null = null;
     let early = 0;
     const f: FetchFn = async (url, init) => {
-      if (url.startsWith(REG) && known === null) early++;
+      if (url.startsWith(`${REG}/`) && known === null) early++;
       return inner(url, init);
     };
     await run(f, { onPrivatePackages: (names) => (known = names) }).data;

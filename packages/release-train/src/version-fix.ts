@@ -170,9 +170,9 @@ export function parseUnshipped(text: string): Unshipped[] {
 /** The words of a report line: a text in quotes, a name, or one other character. */
 const REPORT_WORDS = /"[^"]*"|'[^']*'|[\p{L}_$][\p{L}\p{N}_$]*|[^]/gu;
 /** The heading of a declaration in an API report, for example `### build/index.d.ts#Rect$1`. */
-const REPORT_HEADING = /^### (\S+)#\S+$/;
+const REPORT_HEADING = /^### ([^\s#]+)#\S+$/;
 /** The line of an exported name in an API report, for example `Rect: build/index.d.ts#Rect$1` or `type Rect: other#Rect (external)`. */
-const REPORT_EXPORT = /^([^:]+): (\S+)#(\S+)(.*)$/;
+const REPORT_EXPORT = /^([^:]+): ([^\s#]+)#(\S+)(\s.*)?$/;
 
 /** This function gives a name without the number that a bundler adds, for example `Rect` for `Rect$1`. */
 const plainName = (name: string): string => name.replace(/(?<=[^$])\$\d+$/, "");
