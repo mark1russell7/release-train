@@ -22,7 +22,7 @@ import { accountsGitHub, type GitHub, gitHub, pageRead, readRateLimit } from "./
 import { moveCheck, moveSummary } from "./move.ts";
 import { addProgress } from "./progress.ts";
 import type { Progress } from "./progress.ts";
-import { publicRanges, rangesOver, rangesSummary } from "./ranges.ts";
+import { publicRanges, rangesOver, rangesSummary, readApps } from "./ranges.ts";
 import { awaitRelease, dispatchReleased } from "./release.ts";
 import { readAdvisories } from "./security.ts";
 import { takeReplaced } from "./urgent.ts";
@@ -95,8 +95,10 @@ export interface CliOptions {
   write: boolean;
   /** `lag` and `ranges`: the command exits with 1 when a row is over its limit, or when `ranges` has a part with no read. */
   gate: boolean;
-  /** `lag`, `holds` and `apply`: the file of the holds. */
+  /** `lag`, `holds`, `apply` and `ranges`: the file of the holds. */
   holds?: string;
+  /** `ranges`: the file of the app list. */
+  apps?: string;
   /** `apply`: the file of the first list (first.ts). The items of its repositories go first in the push queue. */
   first?: string;
   /** `apply`: the state file of the train. The run reads it at the start and writes it at the end. */
@@ -188,6 +190,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     else if (a === "--write") o.write = true;
     else if (a === "--gate") o.gate = true;
     else if (a === "--holds") o.holds = value();
+    else if (a === "--apps") o.apps = value();
     else if (a === "--first") o.first = value();
     else if (a === "--state") o.state = value();
     else if (a === "--kept") o.kept = value();
@@ -783,8 +786,9 @@ export interface RangesCliDeps {
  * The ranges command: it lists each range that excludes the newest npm version of a package of the owner (ranges.ts). It is
  * the command line of the procedure `train.ranges`. It makes no write.
  *
- * Its output and its log give each private repository only as a hash, except with `--show-private`. With `--gate`, a part
- * with no read gives the exit code 1. A failed run gives the exit code 1 also with no `--gate`.
+ * Its output and its log give each private repository only as a hash, except with `--show-private`. With `--gate`, the
+ * exit code is 1 when a range misses an old repair with no hold, or when a part has no read. A failed run gives the exit code 1
+ * also with no `--gate`. The files of the apps and of the holds are input data.
  */
 export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promise<number> {
   const key = runKey(o);
@@ -802,9 +806,17 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
   try {
     // The procedure client loads only for this command, so the other commands start as fast as before.
     const { callRanges } = await import("./ranges-procedure.ts");
+    const now = o.now ?? new Date();
     const report = await callRanges(
-      { owner: o.owner, publicOnly: o.publicOnly, now: o.now?.toISOString() ?? null },
       {
+        owner: o.owner,
+        publicOnly: o.publicOnly,
+        now: now.toISOString(),
+        apps: o.apps === undefined ? [] : readApps(JSON.parse(readFileSync(o.apps, "utf8"))),
+        holds: o.holds === undefined ? { holds: [], faults: [] } : holdsFromFile(o.holds, now),
+      },
+      {
+        ...(o.showPrivate ? {} : { label: (repo: string) => hashName(repo, key) }),
         accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
         log: (line) => void process.stderr.write(`${redact(line)}\n`),

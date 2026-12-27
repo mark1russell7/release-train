@@ -6,8 +6,9 @@ import type { Accounts } from "./accounts.ts";
 import { collect } from "./collect.ts";
 import type { CollectOptions, FetchFn } from "./collect.ts";
 import { buildGraph, publicView } from "./graph.ts";
+import type { HoldReading } from "./holds.ts";
 import { rangeReport, rangesOver } from "./ranges.ts";
-import type { RangeReport } from "./ranges.ts";
+import type { RangeApp, RangeReport } from "./ranges.ts";
 import { DEP_TYPES } from "./types.ts";
 
 /** The input of the procedure `train.ranges`. */
@@ -18,6 +19,10 @@ export interface RangesInput {
   publicOnly: boolean;
   /** The time of the run, as an ISO 8601 text, or null for the time of the call. */
   now: string | null;
+  /** The apps whose normal dependencies the run reads too. */
+  apps: RangeApp[];
+  /** The holds with the reason of a range, after `readHolds`. */
+  holds: HoldReading;
 }
 
 /** The parts of the procedure `train.ranges` that are not data: the accounts with their tokens, the network and the log. */
@@ -25,6 +30,8 @@ export interface RangesDeps {
   accounts: Accounts;
   fetch?: FetchFn;
   log?: (line: string) => void;
+  /** This function gives the hash of a private repository, as a public file of the holds names it. */
+  label?: (repo: string) => string;
   onRepos?: NonNullable<CollectOptions["onRepos"]>;
   onPrivatePackages?: NonNullable<CollectOptions["onPrivatePackages"]>;
 }
@@ -37,13 +44,19 @@ export const RangesInputSchema: z.ZodType<RangesInput> = z.object({
   owner: z.string().min(1),
   publicOnly: z.boolean(),
   now: z.iso.datetime().nullable(),
+  apps: z.array(z.object({ repo: z.string().min(1), path: z.string().exactOptional() })),
+  holds: z.object({
+    holds: z.array(z.object({ package: z.string(), repo: z.string().exactOptional(), reason: z.string(), ruling: z.string(), until: z.string() })),
+    faults: z.array(z.string()),
+  }),
 });
 
 /** The schema of the output of `train.ranges`. */
 export const RangeReportSchema: z.ZodType<RangeReport> = z.object({
   owner: z.string(),
   generatedAt: z.string(),
-  packages: z.number(),
+  manifests: z.number(),
+  apps: z.number(),
   ranges: z.number(),
   rows: z.array(
     z.object({
@@ -54,6 +67,10 @@ export const RangeReportSchema: z.ZodType<RangeReport> = z.object({
       source: z.enum(["main", "npm"]),
       latest: z.string(),
       step: z.enum(["major", "minor", "patch"]),
+      app: z.boolean(),
+      repair: z.object({ version: z.string(), publishedAt: z.string(), ageDays: z.number() }).nullable(),
+      over: z.boolean(),
+      held: z.object({ reason: z.string(), ruling: z.string(), until: z.string() }).nullable(),
     }),
   ),
   kept: z.array(z.object({ ...PLACE, range: z.string(), latest: z.string(), reason: z.string() })),
@@ -61,6 +78,8 @@ export const RangeReportSchema: z.ZodType<RangeReport> = z.object({
   unread: z.array(z.object({ name: z.string(), private: z.boolean(), detail: z.string() })),
   noRead: z.array(z.string()),
   skipped: z.number(),
+  faults: z.array(z.string()),
+  warnings: z.array(z.string()),
 });
 
 /** The path of the procedure. */
@@ -68,7 +87,7 @@ export const RANGES_PATH: readonly string[] = ["train", "ranges"];
 
 /** This function writes the counts of a report to the active span and to the gauge `release_train.ranges`. */
 function record(report: RangeReport): void {
-  const counts = { compared: report.ranges, missed: report.rows.length, unread: report.unread.length + report.noRead.length + report.skipped };
+  const counts = { compared: report.ranges, missed: report.rows.length, over: report.rows.filter((row) => row.over && row.held === null).length, unread: report.unread.length + report.noRead.length + report.skipped };
   const gauge = metrics.getMeter("release-train").createGauge("release_train.ranges", { description: "The ranges of the last check, by state.", unit: "{range}" });
   const span = trace.getActiveSpan();
   for (const [state, value] of Object.entries(counts)) {
@@ -97,6 +116,9 @@ async function readRanges(input: RangesInput, deps: RangesDeps): Promise<RangeRe
     now: input.now === null ? new Date() : new Date(input.now),
     noRead: data.noRead ?? [],
     skipped: data.skipped?.length ?? 0,
+    apps: input.apps,
+    holds: input.holds,
+    ...(deps.label ? { label: deps.label } : {}),
   });
   record(report);
   return report;

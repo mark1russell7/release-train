@@ -49,3 +49,4 @@ This file gives the items of the release train and their status. The Status page
 | RT41 | The train finds a security update by itself. An update that takes a repository out of a published advisory goes first, and it passes the limit of pushes | In progress | |
 | RT43 | The weekly measure: the open update pull requests, their age, the repositories behind and the time to a merge, as one pure function | Done | |
 | RT44 | The command `ranges` lists each peer range and each dev range that excludes the newest npm version of a package of the owner. Its daily run waits for the workflow in `notes/ranges-workflow.patch` | In progress | |
+| RT45 | The command `ranges` reads the normal dependencies of each app too. A repair that a range misses for more than 3 days fails the gate, and a hold gives the reason of a range that stays | In progress | |

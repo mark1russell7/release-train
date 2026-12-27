@@ -1,11 +1,12 @@
 diff --git a/.github/workflows/ranges.yml b/.github/workflows/ranges.yml
 new file mode 100644
-index 0000000..97a9709
+index 0000000..8c6079c
 --- /dev/null
 +++ b/.github/workflows/ranges.yml
-@@ -0,0 +1,64 @@
-+# The ranges that exclude the newest npm version of a package of the owner. The run changes no repository. It fails when it
-+# cannot read a part, for example when npm gives no answer.
+@@ -0,0 +1,65 @@
++# The ranges that exclude the newest npm version of a package of the owner. The run changes no repository. It fails when a
++# range misses a repair that is older than 3 days with no valid hold in range-holds.json. It also fails when it cannot read a
++# part, for example when npm gives no answer. The file range-apps.json lists the apps.
 +# The App token reads the private repositories too, with the permission to read contents only. The log, the summary and the
 +# artifact show each private repository only as a hash, with the key RELEASE_TRAIN_HASH_KEY.
 +name: Ranges
@@ -61,7 +62,7 @@ index 0000000..97a9709
 +          GH_TOKEN: ${{ steps.app.outputs.token }}
 +          GH_TOKENS: ${{ format('{{"{0}":"{1}"}}', env.ALSO_OWNER, steps.app_also.outputs.token) }}
 +          RELEASE_TRAIN_HASH_KEY: ${{ secrets.RELEASE_TRAIN_HASH_KEY }}
-+        run: node --no-warnings packages/release-train/src/bin.ts ranges --owner "$GITHUB_REPOSITORY_OWNER" --also-owner "$ALSO_OWNER" --gate --out ranges.json
++        run: node --no-warnings packages/release-train/src/bin.ts ranges --owner "$GITHUB_REPOSITORY_OWNER" --also-owner "$ALSO_OWNER" --apps range-apps.json --holds range-holds.json --gate --out ranges.json
 +      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
 +        if: always()
 +        with:
