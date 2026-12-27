@@ -18,12 +18,14 @@ The prefix of `GH_TOKEN` gives the list of the repositories. An installation tok
 
 ### A failed read
 
-- A read of GitHub gets up to 4 tries. A network error, a 5xx and a rate limit with `retry-after` start a new try.
+- A read of GitHub gets up to 4 tries. A network error, a 5xx and a rate limit with `retry-after` start a new try. The read of the body is a part of each try.
 - The last error names the method, the path, the count of tries and the cause, for example `fetch failed (ECONNRESET)`.
 - When a read of one repository fails after its tries, the run skips that repository. The log names it with the error. The report and the summary give the count.
 - When more than 3 repositories fail (`MAX_SKIPPED_REPOS`), the run fails and names each one. A run that read no repository also fails.
 - A rate limit and a permission error are not faults of one repository, so they do not skip it.
 - A run with a skip has no complete plan. So it closes no pull request for a missing update, and `--write-db` moves no action to `done`. The state of the skipped repository stays.
+- An open pull request of the train then keeps its changes, and it still merges on green. Only a security update replaces them.
+- The gate of the command `lag` fails when a repository has no read, because its lag is not known.
 
 ### Several accounts
 
