@@ -381,6 +381,18 @@ describe("apply", () => {
     expect(states).toEqual({ "stale-repo": "closed", "app-repo": "waiting", "lib-repo": "planned", "secret-repo": "planned" });
   });
 
+  it("closes no pull request when the collector skipped a repository, because the plan is not complete", async () => {
+    const { gh } = server({
+      [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],
+      [`GET ${base}/lib-repo`]: meta,
+      [`GET ${base}/secret-repo`]: meta,
+    });
+    const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: updater(), dryRun: true, skipped: 1 });
+    expect(r.results.map((x) => x.repo)).not.toContain("stale-repo");
+    expect(r.results.map((x) => x.state)).not.toContain("closed");
+    expect(applySummary({ ...r, skipped: 2 })).toContain("No read: the reads of 2 repositories failed");
+  });
+
   it("opens one pull request, updates an existing one and closes a stale one", async () => {
     const { gh, calls } = server({
       [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],

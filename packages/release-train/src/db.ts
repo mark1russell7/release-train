@@ -47,13 +47,16 @@ function removeStale(dir: string, collection: string, keep: ReadonlySet<string>)
 /**
  * This function writes the plan as documents of the tracker site. It writes `meta/summary`, a document in `nodes` for each node
  * and a document in `actions` for each action. An action of the last run that is not in this run goes to `done`.
+ *
+ * @param partial - True when the collector skipped a repository. Then a missing node or action did not end, so each old
+ *   document stays.
  */
-export function writeDb(dir: string, p: Plan, progress: Readonly<Record<string, Progress>> = {}, now: Date = new Date()): void {
+export function writeDb(dir: string, p: Plan, progress: Readonly<Record<string, Progress>> = {}, now: Date = new Date(), partial = false): void {
   const at = now.toISOString();
   const previous = readCollection(dir, "actions");
   const actionIds = new Set(p.actions.map((a) => docId(a.id)));
 
-  for (const [id, old] of previous) {
+  for (const [id, old] of partial ? [] : previous) {
     if (actionIds.has(id)) continue;
     writeDoc(dir, "done", id, { ...old, doneAt: at, progress: { state: "done", detail: "The action is no longer necessary.", url: null } });
   }
@@ -82,12 +85,12 @@ export function writeDb(dir: string, p: Plan, progress: Readonly<Record<string, 
     nodeIds.add(docId(n.id));
     writeDoc(dir, "nodes", n.id, { ...n, deps, updatedAt: at });
   }
-  removeStale(dir, "nodes", nodeIds);
+  if (!partial) removeStale(dir, "nodes", nodeIds);
 
   for (const a of p.actions) {
     writeDoc(dir, "actions", a.id, { ...a, progress: progress[a.id] ?? { state: "todo", detail: "No pull request yet.", url: null }, updatedAt: at });
   }
-  removeStale(dir, "actions", actionIds);
+  if (!partial) removeStale(dir, "actions", actionIds);
 
   // A pull request with red CI gets an alert. The maintainer relays each alert to the role that owns the repository.
   const alertIds = new Set<string>();
@@ -107,7 +110,8 @@ export function writeDb(dir: string, p: Plan, progress: Readonly<Record<string, 
       updatedAt: at,
     });
   }
-  removeStale(dir, "alerts", alertIds);
+  // In a partial run, only an alert of an action of this run can end.
+  removeStale(dir, "alerts", partial ? new Set([...alertIds, ...[...readCollection(dir, "alerts").keys()].filter((id) => !actionIds.has(id))]) : alertIds);
 
   writeDoc(dir, "meta", "summary", {
     owner: p.owner,

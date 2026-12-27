@@ -103,6 +103,8 @@ export interface LagReport {
   holdWarnings?: string[];
   /** The accounts that the run did not read, because they have no token. Their packages are not in the rows. */
   noRead?: string[];
+  /** The count of the repositories that the collector skipped after a failed read. Their packages are not in the rows. */
+  skipped?: number;
   /** The pins of the template that miss a change of their surface. Absent: the run read no pin. */
   pins?: PinRow[];
   /** The repositories and pins that the run could not read. */
@@ -653,6 +655,7 @@ export function lagSummary(r: LagReport): string {
     `# Release lag of ${r.owner} at ${r.generatedAt}`,
     "",
     ...(r.noRead !== undefined && r.noRead.length > 0 ? [`No read: the run has no token for the accounts ${r.noRead.join(", ")}, so their packages are not in this report.`, ""] : []),
+    ...(r.skipped !== undefined && r.skipped > 0 ? [`No read: the reads of ${r.skipped} ${r.skipped === 1 ? "repository" : "repositories"} failed, so the packages of ${r.skipped === 1 ? "it" : "them"} are not in this report. The log names each one.`, ""] : []),
     gateLine(r),
     "",
     `${r.packages} published packages: ${over.length} over the limit of ${days(LAG_LIMIT_MS)} days, ${held.length} held over it, ${watch.length} under it, ${r.unread.length} not read. ${r.red.filter((x) => x.over).length} of ${r.red.length} red train pull requests are over ${days(RED_LIMIT_MS)} day.`,

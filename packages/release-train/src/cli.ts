@@ -6,7 +6,7 @@ import type { HoldReading, LagHold } from "./holds.ts";
 import { applyHolds, lagOver, lagReport, lagSummary } from "./lag.ts";
 import type { LagReport } from "./lag.ts";
 import { accountOfRepos, authorizationOf, needShares, parseTokens, runAccounts, type Accounts } from "./accounts.ts";
-import { apply, applySummary, busyRunners, hashName, MAX_PUSHES, noReadLine, pendingVersions, publicReport, redactName } from "./apply.ts";
+import { apply, applySummary, busyRunners, hashName, MAX_PUSHES, noReadLine, pendingVersions, publicReport, redactName, skippedLine } from "./apply.ts";
 
 export { redactName };
 import type { ApplyReport } from "./apply.ts";
@@ -458,10 +458,11 @@ async function runPlan(o: CliOptions): Promise<number> {
   const progress = o.progress ? await addProgress(p, { owner: o.owner, token: tok, accounts }) : {};
   const sync = o.sync ? await planSync(p, accounts, o.workflows, log) : null;
   const noRead = data.noRead ?? [];
-  const full = { ...p, progress, ...(sync ? { sync } : {}), ...(noRead.length > 0 ? { noRead } : {}) };
+  const skipped = data.skipped?.length ?? 0;
+  const full = { ...p, progress, ...(sync ? { sync } : {}), ...(noRead.length > 0 ? { noRead } : {}), ...(skipped > 0 ? { skipped } : {}) };
   if (o.out) writeFileSync(o.out, `${JSON.stringify(full, null, 2)}\n`);
-  if (o.writeDb) writeDb(o.writeDb, p, progress);
-  const text = `${summary(p, progress)}${noRead.length > 0 ? `\n${noReadLine(noRead)}` : ""}${sync ? `\n${syncSummary(sync)}` : ""}`;
+  if (o.writeDb) writeDb(o.writeDb, p, progress, new Date(), skipped > 0);
+  const text = `${summary(p, progress)}${noRead.length > 0 ? `\n${noReadLine(noRead)}` : ""}${skipped > 0 ? `\n${skippedLine(skipped)}` : ""}${sync ? `\n${syncSummary(sync)}` : ""}`;
   process.stdout.write(o.json ? `${JSON.stringify(full, null, 2)}\n` : `${text}\n`);
   return 0;
 }
@@ -669,13 +670,14 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
     // The collection turns a failed read of a repository into a warning, so a stop of the guard can end it without a throw.
     const collected = guard.stopped();
     if (collected) return await stopEarly(collected);
+    const skipped = data.skipped ?? [];
     const graph = buildGraph({ owner: o.owner, repos: data.repos, npm: data.npm, warnings: data.warnings });
     hide(graph.importers.filter((i) => i.repoPrivate).map((i) => i.name ?? ""));
     const p = plan(graph);
     // Without a state file the train keeps no first sight of a need, so the run gives no start for a need with no publish time.
     const starts = read ? needStarts(data.npm, read.state.seen, (o.now ?? new Date()).toISOString(), (k) => hashName(k, key)) : null;
     // The sync need of each listed repository stays in the state, also in a run with no sync or with --only.
-    starts?.keepSync(data.repos.map((r) => r.name));
+    starts?.keepSync([...data.repos, ...skipped].map((r) => r.name));
     const accountOf = accountOfRepos(o.owner, data.repos);
     // The updater writes the commits with this author, and apply reads it to find a commit of another author on a branch.
     const author = parseAuthor(o.author);
@@ -696,6 +698,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       advisories: (targets) => readAdvisories(gh, targets),
       runnersBusy: busyRunners(gh, accountOf, data.repos.map((r) => r.name)),
       dryRun: o.dryRun,
+      skipped: skipped.length,
       only: o.only,
       releaseDispatch: o.releaseDispatch,
       breakApart: o.breakApart,
@@ -709,6 +712,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
     });
     report.rateLimit = await rateReport();
     if ((data.noRead ?? []).length > 0) report.noRead = data.noRead ?? [];
+    if (skipped.length > 0) report.skipped = skipped.length;
     // A stop of the guard during the writes keeps the report: each write before the stop is in it.
     const applied = guard.stopped();
     if (applied && inActions) process.stdout.write(`::notice::${applied.message}\n`);
@@ -718,12 +722,16 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       const requests = meter.routes().reduce((sum, r) => sum + r.count - r.notModified, 0);
       const prior = read?.state.costs ?? [];
       const costs = !o.dryRun && o.only === null && !applied ? addCost(prior, requests) : prior;
-      writeFileSync(o.state, `${JSON.stringify({ version: 1, npm: data.npmTimes ?? {}, seen: starts.seen(), costs, spent: spentNow() })}\n`);
+      // A skipped repository has no need and no package in this run, so its entries of the state before stay.
+      const before = skipped.length > 0 ? read?.state : undefined;
+      const npm = { ...before?.npm, ...data.npmTimes };
+      const seen = { ...before?.seen, ...starts.seen() };
+      writeFileSync(o.state, `${JSON.stringify({ version: 1, npm, seen, costs, spent: spentNow() })}\n`);
       const c = starts.counts();
       log(`need starts: ${c.npm} from npm, ${c.state} from the state, ${c.sync} sync waits from the state`);
     }
     // A complete run asked for each answer that it needs again, so the store keeps only the entries of this run.
-    keptComplete = o.only === null && !applied;
+    keptComplete = o.only === null && !applied && skipped.length === 0;
     return finish(report);
   } catch (e) {
     if (e instanceof RateStop && guardStop !== null) return await guardStop(e);
@@ -841,7 +849,8 @@ async function readLag(o: CliOptions): Promise<LagReport> {
     repos: data.repos.map((r) => ({ name: r.name, private: r.private })),
     log,
   });
-  return noRead.length > 0 ? { ...report, noRead } : report;
+  const skipped = data.skipped?.length ?? 0;
+  return { ...report, ...(noRead.length > 0 ? { noRead } : {}), ...(skipped > 0 ? { skipped } : {}) };
 }
 
 async function runTags(o: CliOptions): Promise<number> {

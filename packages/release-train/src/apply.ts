@@ -426,6 +426,14 @@ export function noReadLine(accounts: readonly string[]): string {
   return `No read: the run has no token for the accounts ${accounts.join(", ")}, so it did not read or change their repositories.`;
 }
 
+/**
+ * This function gives the summary line of the repositories that the collector skipped after a failed read. It has only the
+ * count, so it stays public. The log of the run names each one.
+ */
+export function skippedLine(count: number): string {
+  return `No read: the reads of ${count} ${count === 1 ? "repository" : "repositories"} failed, so the run did not read or change ${count === 1 ? "it" : "them"}. The log names each one.`;
+}
+
 /** The security updates of a run. It names no repository, so the report stays public. */
 export interface SecurityReport {
   /** The count of the public packages whose advisories the run asked for. */
@@ -454,6 +462,8 @@ export interface ApplyReport {
    * names are of accounts, not of repositories, so the report stays public. The command `apply` adds them.
    */
   noRead?: string[];
+  /** The count of the repositories that the collector skipped after a failed read. The report has only the count, so it stays public. */
+  skipped?: number;
   /** The public packages whose version on main is not on npm yet. The release workflow of each repository publishes them. */
   inFlight?: { name: string; version: string }[];
   /** The security updates that the train found by itself. Absent: the run read no advisories. */
@@ -589,6 +599,11 @@ export interface ApplyOptions {
   gh: GitHub;
   updater: Updater;
   dryRun: boolean;
+  /**
+   * The count of the repositories that the collector skipped after a failed read. The plan does not have their packages, so it
+   * cannot tell that an update is not necessary. With a count of more than 0, the run closes no pull request for that reason.
+   */
+  skipped?: number;
   only?: readonly string[] | null;
   log?: (line: string) => void;
   /** This function gives the name of a repository for the log. The default hides each private name. */
@@ -1307,6 +1322,7 @@ export function publicReport(r: ApplyReport, key = ""): ApplyReport {
 export function applySummary(r: ApplyReport): string {
   const lines = [`Release train apply for ${r.owner} at ${r.at}${r.dryRun ? " (dry run)" : ""}`];
   if (r.noRead !== undefined && r.noRead.length > 0) lines.push(noReadLine(r.noRead));
+  if (r.skipped !== undefined && r.skipped > 0) lines.push(skippedLine(r.skipped));
   const prStates = new Set<RepoState>(["planned", "opened", "updated", "unchanged", "merged", "blocked"]);
   const isPr = (x: RepoResult): boolean => prStates.has(x.state) && x.kind !== SYNC_KIND && x.kind !== MERGE_KIND;
   const waves = [...new Set(r.results.filter(isPr).map((x) => x.wave ?? 0))].sort((a, b) => a - b);
@@ -2600,8 +2616,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const branches = new Set(sel.ready.flatMap((u) => (u.breaking ? [`${u.repo}@${u.breaking.branch}`] : [])));
   const waits = new Set(sel.waiting.map((w) => w.repo));
 
-  // 1. Close each open pull request of the train that the plan no longer needs.
-  for (const [repo, prs] of opened.breaking) {
+  // 1. Close each open pull request of the train that the plan no longer needs. A plan with a skipped repository is not complete, so
+  // it closes none: the update can be for a package of that repository.
+  const complete = (o.skipped ?? 0) === 0;
+  for (const [repo, prs] of complete ? opened.breaking : []) {
     for (const pr of prs) {
       if (branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
       const base0 = { repo, actionId: null, kind: null, wave: null, items: 0, pr: prRef(pr), autoMerge: null, ci: null };
@@ -2609,7 +2627,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       result({ ...base0, state: "closed", detail: o.dryRun ? "The run closes this pull request: the plan has no such breaking step." : "The plan has no such breaking step for the repository." });
     }
   }
-  for (const [repo, pr] of open) {
+  for (const [repo, pr] of complete ? open : []) {
     if (sel.needed.has(repo)) continue;
     if (o.dryRun) {
       result({ repo, actionId: null, kind: null, wave: null, state: "closed", items: 0, pr: { number: pr.number, url: pr.html_url }, autoMerge: null, ci: null, detail: "The run closes this pull request: the plan has no update for the repository." });

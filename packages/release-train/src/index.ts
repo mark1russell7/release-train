@@ -10,6 +10,7 @@ export * from "./behind-merge.ts";
 export * from "./candidate-policy.ts";
 export * from "./candidate-facts.ts";
 export * from "./github.ts";
+export * from "./network-error.ts";
 export * from "./workspace.ts";
 export * from "./cli.ts";
 export * from "./sync.ts";

@@ -1,15 +1,18 @@
 // All names in these tests are made up. No test uses the network.
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs, runApply, summary } from "./cli.ts";
 import { retryAfterDelay, type Clock } from "@mark1russell7/service";
-import { collect, HttpError, listRepos, manifestFolder, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
+import { collect, HttpError, listRepos, manifestFolder, MAX_SKIPPED_REPOS, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
 import type { FetchFn, GhRepo, PageRead } from "./collect.ts";
 import { docId, writeDb } from "./db.ts";
 import { keptGitHubFetch } from "./kept.ts";
+import { gitHub } from "./github.ts";
+import { RateStop } from "./meter.ts";
+import { NetworkError, networkReason } from "./network-error.ts";
 import { keptStore } from "polite-crawler/api";
 import { buildGraph, publicView } from "./graph.ts";
 import { matchWorkspaces, parseNpmLock, parsePnpmLock, parseSpec } from "./parse.ts";
@@ -425,10 +428,17 @@ describe("writeDb", () => {
     const summaryDoc = JSON.parse(readFileSync(join(dir, "db", "meta", "summary.json"), "utf8")) as { owner: string };
     expect(summaryDoc.owner).toBe("example-owner");
 
-    const p2 = { ...p1, actions: p1.actions.filter((a) => a.id !== "update:app-repo") };
+    const p2 = { ...p1, actions: p1.actions.filter((a) => a.id !== "update:app-repo"), nodes: p1.nodes.filter((n) => n.id !== "app-repo:.") };
+    // The collector skipped a repository, so an action or a node that is missing did not end.
+    writeDb(dir, p2, {}, new Date("2026-01-01T12:00:00Z"), true);
+    expect(readdirSync(join(dir, "db", "actions")).sort()).toEqual(actions);
+    expect(readdirSync(join(dir, "db", "nodes"))).toContain(`${docId("app-repo:.")}.json`);
+    expect(existsSync(join(dir, "db", "done"))).toBe(false);
+
     writeDb(dir, p2, {}, new Date("2026-01-02T00:00:00Z"));
     expect(readdirSync(join(dir, "db", "done"))).toEqual([`${docId("update:app-repo")}.json`]);
-    expect(readdirSync(join(dir, "db", "history"))).toHaveLength(2);
+    expect(readdirSync(join(dir, "db", "nodes"))).not.toContain(`${docId("app-repo:.")}.json`);
+    expect(readdirSync(join(dir, "db", "history"))).toHaveLength(3);
   });
 
   it("writes an alert for red CI, keeps its first date and removes it when CI is green", async () => {
@@ -443,6 +453,9 @@ describe("writeDb", () => {
     const alert = JSON.parse(readFileSync(file, "utf8")) as { since: string; url: string; relay: string };
     expect([alert.since, alert.url]).toEqual(["2026-01-01T00:00:00.000Z", red["update:app-repo"].url]);
     expect(alert.relay).toContain("maintainer");
+    // The run skipped the repository of the alert: the alert stays. Then CI is green, and the alert ends.
+    writeDb(dir, { ...p, actions: p.actions.filter((a) => a.id !== "update:app-repo") }, {}, new Date("2026-01-02T12:00:00Z"), true);
+    expect(readdirSync(join(dir, "db", "alerts"))).toHaveLength(1);
     writeDb(dir, p, {}, new Date("2026-01-03T00:00:00Z"));
     expect(readdirSync(join(dir, "db", "alerts"))).toEqual([]);
   });
@@ -623,6 +636,92 @@ describe("the retries of the GitHub reads", () => {
     expect(n).toBe(2);
   });
 
+  /** The error of the fetch of Node.js: the reason is only in its cause. */
+  const reset = () => new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) });
+  /** This function gives a fetch whose reads of the paths of `match` fail. */
+  const lossy = (repos: FakeRepo[], match: (path: string) => boolean, fail: () => Response = () => { throw reset(); }): FetchFn => {
+    const inner = fakeFetch(repos, { "@ex/core": "1.4.0" });
+    return async (url, init) => (match(new URL(url).pathname) ? fail() : inner(url, init));
+  };
+  const run = (f: FetchFn, more: Partial<Parameters<typeof collect>[0]> = {}) => {
+    const lines: string[] = [];
+    return { lines, data: collect({ owner: "example-owner", token: null, fetch: f, retry: { ...noWait(), attempts: 3 }, log: (line) => lines.push(line), ...more }) };
+  };
+  const tree = (name: string) => `/repos/example-owner/${name}/git/trees/main`;
+
+  it("names the method, the path and the cause of a network error in the last error", async () => {
+    const list = await run(async () => { throw reset(); }).data.catch((e: unknown) => e);
+    expect(list).toBeInstanceOf(NetworkError);
+    expect((list as Error).message).toBe(`GET ${LIST_PATH} after 3 tries: fetch failed (ECONNRESET)`);
+    const client = gitHub({ token: "t", fetch: async () => { throw reset(); } });
+    await expect(client.request("PATCH", "/repos/o/r/pulls/7", {})).rejects.toThrow("PATCH /repos/o/r/pulls/7: fetch failed (ECONNRESET)");
+    await expect(client.text?.("/repos/o/r/actions/jobs/1/logs")).rejects.toThrow("GET /repos/o/r/actions/jobs/1/logs: fetch failed (ECONNRESET)");
+    await expect(client.graphql("query", {})).rejects.toThrow("POST /graphql: fetch failed (ECONNRESET)");
+    // A body that breaks off is a network error too.
+    const cut = new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
+    await expect(gitHub({ token: "t", fetch: async () => cut }).request("GET", "/user")).rejects.toThrow("GET /user: fetch failed (ECONNRESET)");
+  });
+
+  it("does not change a stop of the guard of the run", async () => {
+    const stop = new RateStop("The guard stops the run.", "2026-01-01T00:00:00.000Z");
+    await expect(gitHub({ token: "t", fetch: async () => { throw stop; } }).request("GET", "/user")).rejects.toBe(stop);
+    await expect(run(lossy(REPOS, (p) => p === tree("app-repo"), () => { throw stop; })).data).rejects.toBe(stop);
+  });
+
+  it("finds the reason in the chain of causes", () => {
+    expect(networkReason(reset())).toBe("fetch failed (ECONNRESET)");
+    expect(networkReason(new TypeError("fetch failed", { cause: new Error("outer", { cause: new Error("bad port") }) }))).toBe("fetch failed (bad port)");
+    expect(networkReason(new TypeError("fetch failed"))).toBe("fetch failed");
+    expect(networkReason("down")).toBe("down");
+    const loop = new Error("again");
+    loop.cause = loop;
+    expect(networkReason(loop)).toBe("again");
+  });
+
+  it("skips a repository whose read fails after its retries, and names it in the log", async () => {
+    const { data, lines } = run(lossy(REPOS, (p) => p === tree("app-repo")));
+    const got = await data;
+    expect(got.repos.map((r) => r.name)).not.toContain("app-repo");
+    expect(got.repos.map((r) => r.name)).toContain("core-repo");
+    const path = `${tree("app-repo")}?recursive=1`;
+    expect(got.skipped).toEqual([{ name: "app-repo", private: false, reason: `GET ${path} after 3 tries: fetch failed (ECONNRESET)` }]);
+    expect(lines).toContain(`skipped the repository app-repo, because a read failed: GET ${path} after 3 tries: fetch failed (ECONNRESET)`);
+    expect(lines).toContain(`retry 1 of 2: fetch failed (ECONNRESET) for ${API}${path}`);
+    // A run with no failed read has no such field.
+    expect(await run(fakeFetch(REPOS, { "@ex/core": "1.4.0" })).data).not.toHaveProperty("skipped");
+  });
+
+  it("skips a repository with a 5xx after the retries, or with no read of its lockfile", async () => {
+    const down = await run(lossy(REPOS, (p) => p === tree("app-repo"), () => new Response("down", { status: 502 }))).data;
+    expect(down.skipped).toMatchObject([{ name: "app-repo", reason: expect.stringMatching(/^HTTP 502 for .* after 3 tries$/) as string }]);
+    // The manifests are read, but the plan cannot know the resolved versions.
+    const lock = await run(lossy(REPOS, (p) => p === "/repos/example-owner/app-repo/contents/pnpm-lock.yaml")).data;
+    expect(lock.skipped).toMatchObject([{ name: "app-repo" }]);
+    expect(lock.repos.map((r) => r.name)).not.toContain("app-repo");
+  });
+
+  it("fails when more repositories than the limit have a failed read, and names each one", async () => {
+    const some = (n: number): FakeRepo[] => Array.from({ length: n + 1 }, (_, i) => ({ name: `repo-${i}`, files: { "package.json": JSON.stringify({ name: `p${i}`, private: true }) } }));
+    const lost = (p: string): boolean => p.includes("/git/trees/") && p !== tree("repo-0");
+    expect(MAX_SKIPPED_REPOS).toBe(3);
+    const atLimit = await run(lossy(some(3), lost)).data;
+    expect(atLimit.skipped?.map((s) => s.name)).toEqual(["repo-1", "repo-2", "repo-3"]);
+    const over = await run(lossy(some(4), lost)).data.catch((e: unknown) => e);
+    expect(over).toBeInstanceOf(Error);
+    expect((over as Error).message).toMatch(/^The reads of 4 repositories failed, and the limit is 3: /);
+    for (const name of ["repo-1", "repo-2", "repo-3", "repo-4"]) expect((over as Error).message).toContain(`${name} (GET ${tree(name)}`);
+    await expect(run(lossy(some(1), lost), { maxSkipped: 0 }).data).rejects.toThrow("The reads of 1 repositories failed, and the limit is 0");
+    // The limit does not hide a run that read nothing.
+    await expect(run(lossy(some(1), (p) => p.includes("/git/trees/"))).data).rejects.toThrow("The run read no repository: repo-0 (");
+  });
+
+  it("does not skip a repository with a permission error or a rate limit", async () => {
+    for (const [status, headers] of [[403, {}], [429, { "retry-after": "1" }]] as const) {
+      const f = lossy(REPOS, (p) => p === tree("app-repo"), () => new Response("no", { status, headers }));
+      await expect(run(f).data).rejects.toThrow(`HTTP ${status} for ${tree("app-repo")}`);
+    }
+  });
+
   it("reads the seconds and the date forms of Retry-After with retryAfterDelay of the service", () => {
     const now = Date.parse("2026-01-01T00:00:00Z");
     expect(retryAfterDelay("5", now)).toBe(5000);
@@ -726,6 +825,44 @@ describe("listRepos", () => {
     expect((await listRepos(read, opts(null))).map((r) => r.name)).toEqual(["a", "secret-app"]);
     expect(seen).toEqual([PUBLIC, PUBLIC]);
   });
+});
+
+describe("runApply with a skipped repository", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  // The run has the real backoff, so this test takes some seconds.
+  it("keeps the state of the run before, counts the skip in the report and shows no private name", async () => {
+    for (const [name, value] of [["GH_TOKEN", "example-token"], ["RELEASE_TRAIN_HASH_KEY", "example-key"], ["GITHUB_ACTIONS", ""], ["GITHUB_STEP_SUMMARY", ""]] as const) vi.stubEnv(name, value);
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const dir = mkdtempSync(join(tmpdir(), "skipped-"));
+    dirs.push(dir);
+    const report = join(dir, "apply.json");
+    const state = join(dir, "state.json");
+    const kept = { modified: "2026-01-01T00:00:00.000Z", times: { "1.0.0": "2026-01-01T00:00:00.000Z" } };
+    writeFileSync(state, JSON.stringify({ version: 1, npm: { "@ex/hidden": kept }, seen: { "a-key": "2026-01-01T00:00:00.000Z" }, costs: [] }));
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0", "vendored-lib": "1.0.0" });
+    const fetch: FetchFn = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.includes("/hidden-repo/")) throw new TypeError("fetch failed", { cause: Object.assign(new Error("read"), { code: "ECONNRESET" }) });
+      if (path === "/rate_limit") return new Response(JSON.stringify({ resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } }), { status: 200 });
+      if (path.endsWith("/pulls") || path.includes("advisories")) return new Response("[]", { status: 200 });
+      const answer = await inner(url, init);
+      return answer.status === 500 ? new Response("{}", { status: 404 }) : answer;
+    };
+    const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0", "--report", report, "--state", state]), { fetch });
+    const text = (spy: typeof stderr): string => spy.mock.calls.map((c) => String(c[0])).join("");
+    expect({ code, log: text(stderr) }).toMatchObject({ code: 0, log: expect.stringMatching(/skipped the repository .*ECONNRESET/) as string });
+    expect(text(stdout)).toContain("No read: the reads of 1 repository failed, so the run did not read or change it.");
+    expect(`${text(stderr)}${text(stdout)}${readFileSync(report, "utf8")}`).not.toContain("hidden");
+    expect(JSON.parse(readFileSync(report, "utf8"))).toMatchObject({ skipped: 1 });
+    expect(JSON.parse(readFileSync(state, "utf8"))).toMatchObject({ npm: { "@ex/hidden": kept }, seen: { "a-key": "2026-01-01T00:00:00.000Z" } });
+  }, 60_000);
 });
 
 describe("runApply and the published advisories", () => {
