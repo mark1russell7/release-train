@@ -13,17 +13,23 @@ import { SYNC_BRANCH } from "./sync.ts";
  * has. Then the release check of the template fails ("The release skips a version that is on npm"), or in a repository with
  * Changesets the changeset check fails. This module finds such a pull request of Renovate or of the train, and decides if
  * the train can add the missing PATCH. The writer (`versionFix` of `gitUpdater` in `workspace.ts`) adds it.
+ *
+ * A new lockfile can also move the bundler of the types. Then only generated names of the API report change, for example from
+ * `Rect` to `Rect$1`. On the branch of the lock file, the fix writes such a report again. A true API change stays red.
  */
 
 /** The login of the Renovate app on GitHub. */
 export const RENOVATE_LOGIN = "renovate[bot]";
+
+/** The branch of the lock file maintenance of Renovate. Only on this branch the version fix writes an API report again. */
+export const LOCK_FILE_BRANCH = "renovate/lock-file-maintenance";
 
 /**
  * The branches of the Renovate groups with no breaking update. The shared preset `renovate/base.json` of the template
  * makes these groups. They are the patch updates, the minor updates, the minor updates of the development dependencies,
  * and the lock file maintenance.
  */
-export const FIX_BRANCHES: readonly string[] = ["renovate/npm-patch", "renovate/npm-minor", "renovate/npm-dev-minor", "renovate/lock-file-maintenance"];
+export const FIX_BRANCHES: readonly string[] = ["renovate/npm-patch", "renovate/npm-minor", "renovate/npm-dev-minor", LOCK_FILE_BRANCH];
 
 /** The branch of the group of the 0.x minor updates. Before 1.0.0 a minor update can break, so a person reviews it. */
 export const ZERO_MINOR_BRANCH = "renovate/npm-zero-minor";
@@ -42,6 +48,12 @@ const PENDING_HEAD = "A pending changeset raises the version of these packages";
 
 /** The message of the changeset check (`.github/actions/changeset-check/check.ts` of the template). */
 const MISSING_CHANGESET = /These published packages change and have no changeset: (.+?)\. Add one with "pnpm changeset"/;
+
+/**
+ * The error lines of the shared CI of the template (`reusable-ci.yml`) for a job where only the script `check:api` failed. A
+ * job with a second failed script names it too, so its line does not have this form.
+ */
+const API_CHECK = /^(?:These scripts failed: check:api|pnpm(?: run)? check:api failed \(exit code \d+\)\.)$/;
 
 /** The last line of each failed job of GitHub Actions. It tells no reason. */
 const GENERIC_EXIT = /^Process completed with exit code \d+\.?$/;
@@ -155,6 +167,76 @@ export function parseUnshipped(text: string): Unshipped[] {
   return [...found.values()];
 }
 
+/** The words of a report line: a text in quotes, a name, or one other character. */
+const REPORT_WORDS = /"[^"]*"|'[^']*'|[\p{L}_$][\p{L}\p{N}_$]*|[^]/gu;
+/** The heading of a declaration in an API report, for example `### build/index.d.ts#Rect$1`. */
+const REPORT_HEADING = /^### (\S+)#\S+$/;
+/** The line of an exported name in an API report, for example `Rect: build/index.d.ts#Rect$1` or `type Rect: other#Rect (external)`. */
+const REPORT_EXPORT = /^([^:]+): (\S+)#(\S+)(.*)$/;
+
+/** This function gives a name without the number that a bundler adds, for example `Rect` for `Rect$1`. */
+const plainName = (name: string): string => name.replace(/(?<=[^$])\$\d+$/, "");
+
+/**
+ * This function tells if two API reports differ only in generated names. When two declarations of one file have the same
+ * name, a bundler adds `$` and a number to one of them, for example `Rect$1`. The number can change with no change of the API.
+ *
+ * The rule is strict, because a wrong yes hides an API change:
+ *
+ * - The reports have the same count of lines, and each line has the same words apart from the number.
+ * - In one file, each old name becomes one new name, and two old names do not become one. So a reference that goes from `Rect`
+ *   to the different type `Rect$1` is an API change.
+ * - The exported name and each text in quotes stay the same.
+ */
+export function onlyGeneratedNames(before: string, after: string): boolean {
+  const old = before.split(/\r?\n/);
+  const now = after.split(/\r?\n/);
+  if (old.length !== now.length) return false;
+  /** The new name of each old name and the old name of each new name, by file. */
+  const forth = new Map<string, string>();
+  const back = new Map<string, string>();
+  const renames = (file: string, from: string, to: string): boolean => {
+    if (from !== to && plainName(from) !== plainName(to)) return false;
+    const [oldKey, newKey] = [`${file}#${from}`, `${file}#${to}`];
+    if ((forth.get(oldKey) ?? to) !== to || (back.get(newKey) ?? from) !== from) return false;
+    forth.set(oldKey, to);
+    back.set(newKey, from);
+    return true;
+  };
+  let file = "";
+  let inside = false;
+  for (const [i, was] of old.entries()) {
+    const is = now[i] ?? "";
+    if (was.startsWith("## ")) inside = false;
+    const heading = REPORT_HEADING.exec(was);
+    if (heading !== null) {
+      file = heading[1] ?? "";
+      inside = true;
+    }
+    const exported = inside ? null : REPORT_EXPORT.exec(was);
+    if (exported !== null) {
+      const next = REPORT_EXPORT.exec(is);
+      const [, name, from, local, rest] = exported;
+      if (next === null || next[1] !== name || next[2] !== from || next[4] !== rest) return false;
+      if (!renames(from ?? "", local ?? "", next[3] ?? "")) return false;
+      continue;
+    }
+    // Outside the declarations, a line has no generated name.
+    if (!inside) {
+      if (was !== is) return false;
+      continue;
+    }
+    if (heading !== null && REPORT_HEADING.exec(is)?.[1] !== file) return false;
+    const [a, b] = [was.match(REPORT_WORDS) ?? [], is.match(REPORT_WORDS) ?? []];
+    if (a.length !== b.length) return false;
+    for (const [at, word] of a.entries()) {
+      const other = b[at] ?? "";
+      if (/^[\p{L}_$]/u.test(word) ? !renames(file, word, other) : word !== other) return false;
+    }
+  }
+  return true;
+}
+
 /** This function reads the message of the changeset check. It gives the published packages that change and have no changeset. */
 export function parseMissingChangesets(text: string): string[] {
   const names = new Set<string>();
@@ -181,6 +263,8 @@ export interface CheckReading {
   missing: string[];
   /** True when the check only gives the results of other jobs, for example the summary job `CI OK`. */
   aggregate: boolean;
+  /** The error lines that tell only a failed `check:api`: an API report differs from the build. */
+  api: string[];
   /** The error lines that are not a known message. */
   other: string[];
   /** The kind of crash of the job, from its exit code or from a line of its log. Null when the job did not crash. */
@@ -203,7 +287,7 @@ function resultLine(line: string): boolean {
  * of a log with a result form is a result, as in an annotation.
  */
 export function readCheck(c: FailedCheck): CheckReading {
-  const reading: CheckReading = { unshipped: [], missing: [], aggregate: false, other: [], crash: null };
+  const reading: CheckReading = { unshipped: [], missing: [], aggregate: false, api: [], other: [], crash: null };
   const add = (text: string): void => {
     reading.unshipped.push(...parseUnshipped(text));
     reading.missing.push(...parseMissingChangesets(text));
@@ -214,6 +298,7 @@ export function readCheck(c: FailedCheck): CheckReading {
     if (GENERIC_EXIT.test(t)) continue;
     if (known(t)) add(t);
     else if (resultLine(t)) reading.aggregate = true;
+    else if (API_CHECK.test(t)) reading.api.push(t);
     else reading.other.push(t);
   }
   if (c.log) {
@@ -225,6 +310,7 @@ export function readCheck(c: FailedCheck): CheckReading {
       const t = (checkLines(raw.slice(at))[0] ?? "").trim();
       if (GENERIC_EXIT.test(t) || known(t)) continue;
       if (resultLine(t)) reading.aggregate = true;
+      else if (API_CHECK.test(t)) reading.api.push(t);
       else reading.other.push(t);
     }
     if (checkLines(c.log).some((line) => RESULT_LIST.test(line.trim()) && line.includes(": failure"))) reading.aggregate = true;
@@ -244,9 +330,9 @@ export interface PullInfo {
   body: string | null;
 }
 
-/** The decision of a pull request. A skip has a reason with no name, and a detail that only a public repository shows. */
+/** The decision of a pull request. With `report`, the writer also writes the API reports again. A skip has a reason with no name, and a detail that only a public repository shows. */
 export type FixDecision =
-  | { act: true; source: "renovate" | "train"; needs: FixNeed[] }
+  | { act: true; source: "renovate" | "train"; needs: FixNeed[]; report?: true }
   | { act: false; reason: string; detail?: string };
 
 const skip = (reason: string, detail?: string): FixDecision => (detail === undefined ? { act: false, reason } : { act: false, reason, detail });
@@ -295,26 +381,32 @@ export interface CiFacts {
  * This function decides if the version fix acts on a pull request in scope. It acts only when each failed check tells a
  * known message, or only gives the results of other jobs. A version fix can be in the commits of the pull request. When
  * that fix has a package of the check, the function stops. Thus a second run does not raise a version two times.
+ *
+ * @param lockFile - True for the branch of the lock file. Only then a failed `check:api` is a known message, and the decision
+ *   has `report`. It can have no package, because the release check can pass while the API report differs.
  */
-export function decideFix(source: "renovate" | "train", ci: CiFacts, marks: readonly FixMark[]): FixDecision {
+export function decideFix(source: "renovate" | "train", ci: CiFacts, marks: readonly FixMark[], lockFile = false): FixDecision {
   if (ci.state === "running") return skip("CI runs");
   if (ci.state === "none") return skip("the head has no CI result");
   if (ci.state === "green") return skip("CI is green");
   if (ci.state === "unread") return skip("no read of the CI state");
   if (ci.statusFailed) return skip("a commit status failed");
   const needs = new Map<string, FixNeed>();
+  let report = false;
   for (const c of ci.failed) {
     const r = readCheck(c);
     if (r.crash !== null) return skip(CRASH_REASONS[r.crash], c.name);
-    if (r.other.length > 0) return skip("a check failed with another error", `${c.name}: ${r.other[0]?.slice(0, 200) ?? ""}`);
-    if (r.unshipped.length === 0 && r.missing.length === 0 && !r.aggregate) return skip("a check failed with no known message", c.name);
+    const other = lockFile ? r.other : [...r.other, ...r.api];
+    if (other.length > 0) return skip("a check failed with another error", `${c.name}: ${other[0]?.slice(0, 200) ?? ""}`);
+    if (r.api.length > 0) report = true;
+    if (r.unshipped.length === 0 && r.missing.length === 0 && r.api.length === 0 && !r.aggregate) return skip("a check failed with no known message", c.name);
     for (const u of r.unshipped) needs.set(u.name, u);
     for (const name of r.missing) if (!needs.has(name)) needs.set(name, { name, version: null });
   }
-  if (needs.size === 0) return skip("no failed check names a package");
+  if (needs.size === 0 && !report) return skip("no failed check names a package");
   const marked = [...needs.keys()].filter((name) => marks.some((m) => m.name === name));
   if (marked.length > 0) return skip("the head has a version fix for a package already, so a person decides", marked.join(", "));
-  return { act: true, source, needs: [...needs.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+  return { act: true, source, needs: [...needs.values()].sort((a, b) => a.name.localeCompare(b.name)), ...(report ? { report: true as const } : {}) };
 }
 
 /** The versions of a package on npm. */
@@ -356,11 +448,17 @@ export function parseFixMarks(messages: readonly string[]): FixMark[] {
   return [...found.values()];
 }
 
-/** This function gives the commit message of a version fix. The trailers let the train keep the fix when it builds the branch again. */
-export function fixCommitMessage(marks: readonly FixMark[]): string {
+/**
+ * This function gives the commit message of a version fix. The trailers let the train keep the fix when it builds the branch again.
+ *
+ * @param reports - The API reports that the commit writes again. A commit can have only reports.
+ */
+export function fixCommitMessage(marks: readonly FixMark[], reports: readonly string[] = []): string {
+  const again = reports.length > 0 ? ["The API report changes only in names that the bundler makes, so the API is the same.", "", ...reports.map((file) => `- ${file}`)] : [];
+  if (marks.length === 0) return ["chore(api): write the API report again", "", ...again].join("\n");
   const what = marks.length === 1 ? (marks[0]?.name ?? "") : `${marks.length} packages`;
   const rows = marks.map((m) => (m.from !== null && m.to !== null ? `- ${m.name}: ${m.from} -> ${m.to} (package.json)` : `- ${m.name}: a patch changeset`));
-  return [`chore(release): patch version of ${what}`, "", FIX_TEXT, "", ...rows, "", ...marks.map(fixTrailer)].join("\n");
+  return [`chore(release): patch version of ${what}`, "", FIX_TEXT, "", ...rows, "", ...(again.length > 0 ? [...again, ""] : []), ...marks.map(fixTrailer)].join("\n");
 }
 
 /** This function gives the fingerprint of the changeset file of a version fix. The same packages give the same file name. */
@@ -376,6 +474,8 @@ export interface FixJob {
   /** The head commit that CI read. When the branch has another head, the writer does nothing. */
   sha: string;
   needs: readonly FixNeed[];
+  /** With true, the writer also writes the API reports again, and stops when a report differs in more than generated names. */
+  report?: true;
 }
 
 /** One version fix that the writer made. */
@@ -393,6 +493,8 @@ export interface FixResult {
   status: "pushed" | "no-change" | "moved" | "failed";
   sha: string | null;
   done: FixDone[];
+  /** The API reports that the commit writes again. */
+  reports?: string[];
   /** The packages with no fix, each with its reason. */
   left: { name: string; reason: string }[];
   error: string | null;
@@ -548,20 +650,22 @@ export async function versionFixRun(o: FixRunOptions): Promise<FixRow[]> {
           stop.repos++;
           break;
         }
-        const d = decideFix(scope.source, ci, marks);
+        const d = decideFix(scope.source, ci, marks, scope.source === "renovate" && info.headRef === LOCK_FILE_BRANCH);
         if (!d.act) {
           row({ ...one, action: "skipped", reason: d.reason, packages: [] }, d.detail);
           continue;
         }
         const names = d.needs.map((n) => (n.version === null ? n.name : `${n.name}@${n.version}`));
         if (o.fixer === null) {
-          row({ ...one, action: "planned", reason: `a dry run, the run adds the PATCH to ${d.needs.length} ${d.needs.length === 1 ? "package" : "packages"}`, packages: names });
+          row({ ...one, action: "planned", reason: `a dry run, the run ${[...(d.needs.length > 0 ? [`adds the PATCH to ${d.needs.length} ${d.needs.length === 1 ? "package" : "packages"}`] : []), ...(d.report ? ["writes the API report again if only generated names differ"] : [])].join(" and ")}`, packages: names });
           continue;
         }
-        const w = await o.fixer.versionFix({ repo: r.name, branch: p.head.ref, sha: p.head.sha, needs: d.needs });
+        const w = await o.fixer.versionFix({ repo: r.name, branch: p.head.ref, sha: p.head.sha, needs: d.needs, ...(d.report ? { report: true as const } : {}) });
         const done = w.done.map((x) => (x.via === "changeset" ? `${x.name} (changeset)` : `${x.name} ${x.from ?? "?"} -> ${x.to ?? "?"}`));
         const leftDetail = w.left.map((x) => `${x.name}: ${x.reason}`).join("; ");
-        if (w.status === "pushed") row({ ...one, action: "fixed", reason: `the PATCH of ${w.done.length} ${w.done.length === 1 ? "package" : "packages"} is pushed (${w.sha?.slice(0, 7) ?? "?"})`, packages: done }, leftDetail || undefined);
+        const reports = w.reports?.length ?? 0;
+        const what = [...(w.done.length > 0 || reports === 0 ? [`the PATCH of ${w.done.length} ${w.done.length === 1 ? "package" : "packages"}`] : []), ...(reports > 0 ? [`${reports} API ${reports === 1 ? "report" : "reports"}`] : [])];
+        if (w.status === "pushed") row({ ...one, action: "fixed", reason: `${what.join(" and ")} ${what.length > 1 || (w.done.length === 0 && reports > 1) ? "are" : "is"} pushed (${w.sha?.slice(0, 7) ?? "?"})`, packages: done }, leftDetail || undefined);
         else if (w.status === "failed") row({ ...one, action: "error", reason: "the writer failed", packages: names }, w.error ?? undefined);
         else if (w.status === "moved") row({ ...one, action: "skipped", reason: "the branch has a new head, so a next run reads its CI", packages: [] });
         else row({ ...one, action: "no-change", reason: "the head needs no change", packages: names }, leftDetail || undefined);

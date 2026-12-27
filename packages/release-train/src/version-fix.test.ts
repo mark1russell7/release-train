@@ -17,6 +17,7 @@ import {
   fixTrailer,
   parseFixMarks,
   parseMissingChangesets,
+  onlyGeneratedNames,
   parseUnshipped,
   patchTarget,
   pullScope,
@@ -110,13 +111,13 @@ describe("parseMissingChangesets", () => {
 
 describe("readCheck", () => {
   it("reads a summary job as an aggregate, and the last line of a job as no reason", () => {
-    expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure"] })).toEqual({ unshipped: [], missing: [], aggregate: true, api: [], other: [], crash: null });
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "changesets: failure", "ci: failure"] }).aggregate).toBe(true);
-    expect(readCheck({ name: "ci", annotations: [GENERIC], log: SYSTEMS_CI_LOG })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    expect(readCheck({ name: "ci", annotations: [GENERIC], log: SYSTEMS_CI_LOG })).toEqual({ unshipped: [], missing: [], aggregate: true, api: [], other: [], crash: null });
   });
 
   it("reads a job that the summary job names as skipped as an aggregate, with no other error", () => {
-    expect(readCheck({ name: "CI / CI OK", annotations: [GENERIC, "site was skipped, and ALLOW_SKIP does not name it"] })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    expect(readCheck({ name: "CI / CI OK", annotations: [GENERIC, "site was skipped, and ALLOW_SKIP does not name it"] })).toEqual({ unshipped: [], missing: [], aggregate: true, api: [], other: [], crash: null });
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "ci: failure", "site was skipped, and ALLOW_SKIP does not name it"] }).other).toEqual([]);
     // Only the exact form of the summary job counts. Another text about a skip is another error.
     expect(readCheck({ name: "CI OK", annotations: [GENERIC, "site was skipped"] }).other).toEqual(["site was skipped"]);
@@ -125,7 +126,7 @@ describe("readCheck", () => {
   it("reads each result line of the action gate-summary of the template as an aggregate, and each fault of the gate as an error", () => {
     // The summary job that the conventions check writes uses the action gate-summary: its summary.jq gives "FAIL <line>", and the action writes each one as an error.
     for (const line of ["site: failure", 'site: skipped, and the last result of "test" on abc1234 is failure (run 42)', 'mutate: skipped, and the last result of "Mutation (shard 1)" on 0f3e9a1 is timed_out (run 4242)']) {
-      expect(readCheck({ name: "Mutation OK", annotations: [GENERIC, line] }), line).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+      expect(readCheck({ name: "Mutation OK", annotations: [GENERIC, line] }), line).toEqual({ unshipped: [], missing: [], aggregate: true, api: [], other: [], crash: null });
     }
     // A summary job that cannot read a job tells a fault of the gate, not a result of another job.
     for (const line of ["site: skipped, and the check runs of abc1234 cannot be read: HTTP 403", "changes: no output match (none)", "needs: the summary job has no job in needs", "no job in needs"]) {
@@ -137,7 +138,7 @@ describe("readCheck", () => {
 
   it("reads a result line in the log of a summary job as in an annotation", () => {
     const log = '2026-12-10T01:02:03.4Z ##[error]site: skipped, and the last result of "test" on abc1234 is failure (run 42)\n2026-12-10T01:02:03.5Z ##[error]Process completed with exit code 1.';
-    expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log })).toEqual({ unshipped: [], missing: [], aggregate: true, other: [], crash: null });
+    expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log })).toEqual({ unshipped: [], missing: [], aggregate: true, api: [], other: [], crash: null });
     expect(readCheck({ name: "Mutation OK", annotations: [GENERIC], log: "##[error]no job in needs" }).other).toEqual(["no job in needs"]);
   });
 
@@ -158,6 +159,87 @@ describe("readCheck", () => {
 const TRAIN = "ex-train[bot]";
 const pr = (extra: Partial<PullInfo> = {}): PullInfo => ({ number: 1, author: "renovate[bot]", headRef: "renovate/npm-patch", headSha: "a".repeat(40), sameRepo: true, body: "", ...extra });
 const trainBody = (kind: string): string => `Why. (plan action \`update:lib\`, kind \`${kind}\`, wave 0).`;
+
+// The annotations of the job of the scripts in reusable-ci.yml of the template, when only check:api failed
+const API_RED = [GENERIC, "pnpm run check:api failed (exit code 1).", "These scripts failed: check:api"];
+
+describe("a failed check:api on the branch of the lock file", () => {
+  const release = { name: "ci / release-check", annotations: [GENERIC, LAG_HUD] };
+  const scripts = { name: "ci / checks (ubuntu-latest, node 26)", annotations: API_RED };
+
+  it("asks for the report with the PATCH, or for the report alone", () => {
+    expect(decideFix("renovate", failed(release, scripts), [], true)).toEqual({ act: true, source: "renovate", needs: [{ name: "@acme/meter", version: "0.3.0" }], report: true });
+    expect(decideFix("renovate", failed({ name: "CI OK", annotations: [GENERIC, "ci: failure"] }, scripts), [], true)).toEqual({ act: true, source: "renovate", needs: [], report: true });
+    const log = { name: scripts.name, annotations: [GENERIC], log: API_RED.map((line) => `2026-11-13T02:14:17.3Z ##[error]${line}`).join("\n") };
+    expect(decideFix("renovate", failed(log), [], true)).toMatchObject({ act: true, report: true });
+  });
+
+  it("stays another error on each other branch, and when a second script failed", () => {
+    const skipped = { act: false, reason: "a check failed with another error", detail: `${scripts.name}: ${API_RED[1]}` };
+    expect(decideFix("renovate", failed(release, scripts), [])).toEqual(skipped);
+    expect(decideFix("train", failed(release, scripts), [])).toEqual(skipped);
+    const two = { name: scripts.name, annotations: [GENERIC, "pnpm run test failed (exit code 1).", API_RED[1] ?? "", "These scripts failed: test check:api"] };
+    expect(decideFix("renovate", failed(release, two), [], true)).toEqual({ ...skipped, detail: `${scripts.name}: pnpm run test failed (exit code 1).` });
+  });
+});
+
+/** An API report in the form of api-report: the names of the entry, and then the declaration of each name. */
+const apiReport = (o: { local?: string; ref?: string; own?: string; extra?: string; names?: string } = {}): string => `# The public API of @ex/lib
+
+## . (build/index.d.ts): names
+
+Rect: build/index.d.ts#${o.local ?? "Rect"}
+type Point: @ex/shapes#Point (external)
+${o.names ?? "area: build/index.d.ts#area\n"}
+## Declarations
+
+### build/index.d.ts#${o.local ?? "Rect"}
+export interface ${o.local ?? "Rect"}${o.own ?? ""} {
+  readonly kind: "Rect";
+  readonly at: Point$1;
+}
+
+${o.extra ?? "### build/index.d.ts#area\n"}${o.extra === undefined ? `export declare function area(rect: ${o.ref ?? o.local ?? "Rect"}, at: Point$1): number;\n` : ""}`;
+
+describe("onlyGeneratedNames", () => {
+  it("accepts a name that gets, loses or changes its number in each place of the file", () => {
+    expect(onlyGeneratedNames(apiReport(), apiReport({ local: "Rect$1" }))).toBe(true);
+    expect(onlyGeneratedNames(apiReport({ local: "Rect$1" }), apiReport())).toBe(true);
+    expect(onlyGeneratedNames(apiReport({ local: "Rect$1" }), apiReport({ local: "Rect$2" }))).toBe(true);
+    expect(onlyGeneratedNames(apiReport(), apiReport().replaceAll("Point$1", "Point$3"))).toBe(true);
+    expect(onlyGeneratedNames(apiReport(), apiReport())).toBe(true);
+    // Two names of one file can exchange their numbers.
+    const both = "### a.d.ts#f\nexport declare function f(a: Rect, b: Rect$1): void;\n";
+    expect(onlyGeneratedNames(both, both.replace("a: Rect, b: Rect$1", "a: Rect$1, b: Rect"))).toBe(true);
+    // Each file has its own names.
+    expect(onlyGeneratedNames("### a.d.ts#x\nlet x: T;\n### b.d.ts#x\nlet x: T;\n", "### a.d.ts#x\nlet x: T$1;\n### b.d.ts#x\nlet x: T;\n")).toBe(true);
+  });
+
+  it("refuses a removed export, a new export and a new name of an export", () => {
+    expect(onlyGeneratedNames(apiReport(), apiReport({ names: "" }))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), apiReport({ names: "", extra: "" }))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), apiReport({ local: "Rect$1", names: "", extra: "" }))).toBe(false);
+    expect(onlyGeneratedNames(apiReport({ names: "" }), apiReport())).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), apiReport().replace("Rect: build", "Rect$1: build"))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), apiReport().replace("type Point: @ex/shapes#Point", "type Point: @ex/other#Point"))).toBe(false);
+  });
+
+  it("refuses each other change of a declaration, also next to a new number", () => {
+    const next = apiReport({ local: "Rect$1" });
+    expect(onlyGeneratedNames(apiReport(), next.replace("number;", "string;"))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), next.replace("at: Point$1;", "at?: Point$1;"))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), next.replace('"Rect"', '"Rect$1"'))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), next.replace(" at: Point$1", " to: Point$1"))).toBe(false);
+    expect(onlyGeneratedNames(apiReport(), apiReport({ local: "Rect$1", own: "<T>" }))).toBe(false);
+  });
+
+  it("refuses a reference that goes to a different type with the same plain name", () => {
+    // The declaration stays Rect, and only the function takes the other type Rect$1.
+    expect(onlyGeneratedNames(apiReport(), apiReport({ ref: "Rect$1" }))).toBe(false);
+    const both = "### a.d.ts#f\nexport declare function f(a: Rect, b: Rect$1): void;\n";
+    expect(onlyGeneratedNames(both, both.replace("b: Rect$1", "b: Rect"))).toBe(false);
+  });
+});
 
 describe("pullScope", () => {
   it("acts on the groups of non-breaking updates of Renovate", () => {
@@ -339,7 +421,7 @@ class FakeFixer implements VersionFixer {
   jobs: FixJob[] = [];
   async versionFix(job: FixJob): Promise<FixResult> {
     this.jobs.push(job);
-    return { status: "pushed", sha: "c".repeat(40), done: job.needs.map((n) => ({ name: n.name, path: "", via: "version", from: n.version, to: "9.9.9" })), left: [], error: null };
+    return { status: "pushed", sha: "c".repeat(40), done: job.needs.map((n) => ({ name: n.name, path: "", via: "version", from: n.version, to: "9.9.9" })), ...(job.report ? { reports: ["test/api/public-api.txt"] } : {}), left: [], error: null };
   }
 }
 
@@ -525,6 +607,85 @@ describe("the writer of the version fix", () => {
     expect(JSON.parse((await fx.show("renovate/npm-minor", "packages/s3/package.json")) ?? "{}")).toMatchObject({ version: "0.4.0" });
     expect(await fx.message("renovate/npm-minor")).toContain(`${FIX_TRAILER}: @ex/s3 changeset`);
   }, 60_000);
+});
+
+describe("the API report in the commit of the version fix", () => {
+  const REPORT = "test/api/public-api.txt";
+  const BRANCH = "renovate/lock-file-maintenance";
+  /** A branch of the lock file with a report. The command `api-report update` of the fixture writes `built`, or it fails. */
+  async function branch(built: string | null) {
+    const fx = await fixture({
+      "package.json": manifest("@ex/lib", "1.2.0", { scripts: { build: "tsdown", "check:api": "api-report check" } }),
+      "build/index.js": "export {};\n",
+      [REPORT]: apiReport(),
+    });
+    fx.write({ "pnpm-lock.yaml": "lockfileVersion: '9.0'\n" });
+    const sha = await fx.commit("chore(deps): lock file maintenance", BRANCH);
+    const run: RunFn = async (cmd, args, opts) => {
+      if (cmd === "pnpm" && args.join(" ") === "run build") writeFileSync(join(opts.cwd, "build/index.js"), "export const built = 1;\n");
+      if (cmd === "pnpm" && args.join(" ") === "exec api-report update") {
+        if (built === null) return { code: 1, stdout: "Errors:\n  .: no file build/index.d.ts\n", stderr: "" };
+        writeFileSync(join(opts.cwd, REPORT), built);
+      }
+      return fx.run(cmd, args, opts);
+    };
+    const up = gitUpdater({ owner: OWNER, token: "t", author: BOT, run, fetch: registry(["1.2.0"], "1.2.0") });
+    const fix = (needs: FixJob["needs"]) => up.versionFix({ repo: "lib-repo", branch: BRANCH, sha, needs, report: true });
+    return { fx, sha, fix, pushes: () => fx.cmds.filter((c) => c.startsWith("git push")) };
+  }
+  const need = [{ name: "@ex/lib", version: "1.2.0" }];
+
+  it("commits a report that differs only in generated names with the PATCH", async () => {
+    const renamed = apiReport({ local: "Rect$1" });
+    const { fx, fix } = await branch(renamed);
+    expect(await fix(need)).toMatchObject({ status: "pushed", done: [{ name: "@ex/lib", to: "1.2.1" }], reports: [REPORT], left: [] });
+    expect(await fx.show(BRANCH, REPORT)).toBe(renamed);
+    expect(JSON.parse((await fx.show(BRANCH, "package.json")) ?? "{}")).toMatchObject({ version: "1.2.1" });
+    // The output of the build stays out of the commit, and the fix does not write the lock file again.
+    expect(await fx.show(BRANCH, "build/index.js")).toBe("export {};\n");
+    expect(fx.cmds).not.toContain("pnpm install --lockfile-only");
+    const message = await fx.message(BRANCH);
+    expect(message).toContain(`${FIX_TRAILER}: @ex/lib 1.2.0 -> 1.2.1`);
+    expect(message).toContain(`- ${REPORT}`);
+  }, 60_000);
+
+  it("commits the report alone when no package needs a PATCH", async () => {
+    const { fx, fix } = await branch(apiReport({ local: "Rect$1" }));
+    expect(await fix([])).toMatchObject({ status: "pushed", done: [], reports: [REPORT] });
+    expect(await fx.message(BRANCH)).toMatch(/^chore\(api\): write the API report again\n/);
+    expect(JSON.parse((await fx.show(BRANCH, "package.json")) ?? "{}")).toMatchObject({ version: "1.2.0" });
+  }, 60_000);
+
+  it("commits nothing when the report has a removed export, also next to a new number", async () => {
+    for (const built of [apiReport({ names: "", extra: "" }), apiReport({ local: "Rect$1", names: "", extra: "" })]) {
+      const { fx, sha, fix, pushes } = await branch(built);
+      expect(await fix(need)).toMatchObject({ status: "no-change", sha, done: [], left: [{ name: "API report", reason: `${REPORT} differs in more than generated names, so a person decides` }] });
+      expect(pushes()).toEqual([]);
+      expect(await fx.show(BRANCH, REPORT)).toBe(apiReport());
+    }
+  }, 60_000);
+
+  it("commits nothing when no report changes, or when a step fails", async () => {
+    const same = await branch(apiReport());
+    expect(await same.fix(need)).toMatchObject({ status: "no-change", left: [{ name: "API report", reason: "api-report update changes no report, so check:api fails for another reason" }] });
+    const broken = await branch(null);
+    expect(await broken.fix(need)).toMatchObject({ status: "failed", error: expect.stringContaining("pnpm exec api-report update failed (exit 1)") as string });
+    expect([...same.pushes(), ...broken.pushes()]).toEqual([]);
+  }, 60_000);
+
+  it("gives the writer the report only for the branch of the lock file, and logs it", async () => {
+    const jobOf = async (ref: string, dry = false) => {
+      const { gh } = api(repoRoutes("lib-repo", { pulls: [openPull(1, ref, "renovate[bot]", "lib-repo")], release: API_RED }));
+      const fixer = new FakeFixer();
+      const lines: string[] = [];
+      await versionFixRun({ gh, owner: OWNER, repos: [{ name: "lib-repo", private: false }], fixer: dry ? null : fixer, trainLogin: null, log: (l) => lines.push(l) });
+      return { jobs: fixer.jobs, log: lines.join("\n") };
+    };
+    expect((await jobOf(BRANCH)).jobs).toEqual([{ repo: "lib-repo", branch: BRANCH, sha: SHA, needs: [], report: true }]);
+    expect((await jobOf(BRANCH)).log).toContain("1 API report is pushed");
+    expect((await jobOf(BRANCH, true)).log).toContain("a dry run, the run writes the API report again if only generated names differ");
+    expect((await jobOf("renovate/npm-minor")).jobs).toEqual([]);
+  });
 });
 
 describe("the update of the train keeps a version fix of its branch", () => {
