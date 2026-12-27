@@ -22,6 +22,7 @@ import { accountsGitHub, type GitHub, gitHub, pageRead, readRateLimit } from "./
 import { moveCheck, moveSummary } from "./move.ts";
 import { addProgress } from "./progress.ts";
 import type { Progress } from "./progress.ts";
+import { publicRanges, rangesOver, rangesSummary } from "./ranges.ts";
 import { awaitRelease, dispatchReleased } from "./release.ts";
 import { readAdvisories } from "./security.ts";
 import { takeReplaced } from "./urgent.ts";
@@ -59,7 +60,7 @@ export interface CliOptions {
   report: string | null;
   /** `apply`: the author of the commits, as "Name <email>". */
   author: string | null;
-  /** `apply`: this option shows the names of the private repositories in the output. */
+  /** `apply` and `ranges`: this option shows the names of the private repositories in the output. */
   showPrivate: boolean;
   /** `apply`: the run starts the release workflows that start only by hand, and merges their version pull requests. */
   releaseDispatch: boolean;
@@ -92,7 +93,7 @@ export interface CliOptions {
   since: string;
   /** `tags`: this option makes the missing releases. Without it, the command makes no write. */
   write: boolean;
-  /** `lag`: the command exits with 1 when a row is over its limit. */
+  /** `lag` and `ranges`: the command exits with 1 when a row is over its limit, or when `ranges` has a part with no read. */
   gate: boolean;
   /** `lag`, `holds` and `apply`: the file of the holds. */
   holds?: string;
@@ -109,7 +110,7 @@ export interface CliOptions {
   fromReport?: string;
   /** `holds`: the earlier file of the holds. */
   before?: string;
-  /** `lag` and `holds`: the time of the run, for a test. */
+  /** `lag`, `holds` and `ranges`: the time of the run, for a test. */
   now?: Date;
   /** `move-check`: the npm name of the package that moves. */
   packageName?: string;
@@ -371,12 +372,13 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (o.command === "await-release") return runAwait(o);
   if (o.command === "tags") return runTags(o);
   if (o.command === "lag") return runLag(o);
+  if (o.command === "ranges") return runRanges(o);
   if (o.command === "holds") return runHolds(o);
   if (o.command === "move-check") return runMoveCheck(o);
   if (o.command === "version-fix") return runVersionFix(o);
   if (o.command === "summary-forms") return runSummaryForms(o);
   if (o.command !== "plan" && o.command !== "apply") {
-    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "holds", "move-check", "version-fix" and "summary-forms".\n`);
+    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "ranges", "holds", "move-check", "version-fix" and "summary-forms".\n`);
     return 2;
   }
   return o.command === "apply" ? runApply(o) : runPlan(o);
@@ -767,6 +769,61 @@ async function runLag(o: CliOptions): Promise<number> {
   if (o.out) writeFileSync(o.out, `${JSON.stringify(report, null, 2)}\n`);
   process.stdout.write(o.json ? `${JSON.stringify(report, null, 2)}\n` : `${lagSummary(report)}\n`);
   return o.gate && lagOver(report) ? 1 : 0;
+}
+
+/** The parts of the command `ranges` that a test replaces. */
+export interface RangesCliDeps {
+  /** The `fetch` of the run. The default is the global `fetch`. */
+  fetch?: FetchFn;
+  /** The token of the home account. The default comes from the environment or from `gh`. */
+  token?: string | null;
+}
+
+/**
+ * The ranges command: it lists each range that excludes the newest npm version of a package of the owner (ranges.ts). It is
+ * the command line of the procedure `train.ranges`. It makes no write.
+ *
+ * Its output and its log give each private repository only as a hash, except with `--show-private`. With `--gate`, a part
+ * with no read gives the exit code 1. A failed run gives the exit code 1 also with no `--gate`.
+ */
+export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promise<number> {
+  const key = runKey(o);
+  if (key === null) return 2;
+  const secrets = new Set<string>();
+  const hide = (names: Iterable<string>): void => {
+    for (const name of names) {
+      if (secrets.has(name)) continue;
+      secrets.add(name);
+      // A mask goes to stderr. A workflow can send stdout to a file, and that file must have no name.
+      if (process.env["GITHUB_ACTIONS"] === "true") process.stderr.write(`::add-mask::${name}\n`);
+    }
+  };
+  const redact = (text: string): string => (o.showPrivate ? text : redactNames(text, secrets, key));
+  try {
+    // The procedure client loads only for this command, so the other commands start as fast as before.
+    const { callRanges } = await import("./ranges-procedure.ts");
+    const report = await callRanges(
+      { owner: o.owner, publicOnly: o.publicOnly, now: o.now?.toISOString() ?? null },
+      {
+        accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        log: (line) => void process.stderr.write(`${redact(line)}\n`),
+        onRepos: (repos) => hide(repos.filter((r) => r.private).map((r) => r.name)),
+        onPrivatePackages: hide,
+      },
+    );
+    const shown = o.showPrivate ? report : publicRanges(report, key);
+    const json = `${redact(JSON.stringify(shown, null, 2))}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    const summary = `${redact(rangesSummary(shown))}\n`;
+    const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+    if (summaryFile) appendFileSync(summaryFile, summary);
+    process.stdout.write(o.json ? json : summary);
+    return o.gate && rangesOver(report) ? 1 : 0;
+  } catch (e) {
+    process.stderr.write(`${redact(e instanceof Error ? e.message : String(e))}\n`);
+    return 1;
+  }
 }
 
 /**

@@ -479,6 +479,27 @@ A release can wait on purpose. Without a hold, the gate then stays red, and a ne
 - `lag-flip.ts` is the flip test. In one job, a new package over the limit fails while another is held. A date in the past fails, and a held row alone passes. A hold 3 days before its date passes with a warning. The workflows `lag.yml` and `lag-holds.yml` start it.
 - `--from-report <file>` reads a saved report in place of the repositories, and `--now <time>` sets the time of the run. The flip test uses both.
 
+### Ranges that exclude the newest version
+
+A user gets a new version only when the range of the dependency accepts it. Before 1.0.0, a new MINOR is outside each caret range. So `^0.11.1` does not accept 0.12.0, and `^0.11.1 || ^0.12.0` accepts it.
+
+```sh
+node packages/release-train/src/bin.ts ranges
+node packages/release-train/src/bin.ts ranges --public-only --gate --out ranges.json
+```
+
+The command reads the `package.json` files on GitHub and the versions on npm. It makes no write.
+
+- It lists each peer range and each dev range of a published package that excludes the newest version. A row names the package, the range and that version.
+- The step of a row tells if the range misses a new MAJOR, a new MINOR or only a PATCH.
+- A `workspace:` specifier has no range in the repository. The command then reads the peer range of the latest published version, and the row has the note "on npm".
+- An exact range with a reason in `releaseTrain.keep` goes to the list "Kept on purpose". A commit on GitHub or a dist-tag goes to the list "Specifiers with no range".
+- `--gate` gives the exit code 1 when the run cannot read a part: a package on npm, a repository or an account. A run that compares no range also fails.
+- The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
+- `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
+
+The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, the histogram `release_train.procedure.duration` and the gauge `release_train.ranges` through the API of OpenTelemetry. The command starts no SDK, so it sends nothing by itself.
+
 ### The weekly measure
 
 The function `trainWeek` tells if the packages stay current. It takes the open and the merged pull requests of the train, and it reads no clock. It gives these numbers:

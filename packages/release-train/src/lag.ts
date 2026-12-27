@@ -276,7 +276,8 @@ export function isReleased(file: string, path: string, published: readonly strin
   return guess && inside.startsWith("src/") && published.some((x) => BUILD_OUTPUT.test(x));
 }
 
-const days = (ms: number): number => Math.round((ms / (24 * 60 * 60 * 1000)) * 10) / 10;
+/** This function gives a time in milliseconds as days, with one decimal. */
+export const days = (ms: number): number => Math.round((ms / (24 * 60 * 60 * 1000)) * 10) / 10;
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
