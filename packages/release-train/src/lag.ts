@@ -614,13 +614,17 @@ export function applyHolds(report: LagReport, reading: HoldReading): LagReport {
   return { ...report, rows, holdFaults: reading.faults, idleHolds, repoHolds: reading.holds.filter((item) => item.repo !== undefined), holdWarnings };
 }
 
-/** This function tells if the gate fails: a row with no hold or a pin over its limit, or a fault of the hold list. */
+/**
+ * This function tells if the gate fails: a row with no hold or a pin over its limit, or a fault of the hold list. A
+ * repository with a failed read can have such a row, so it also fails the gate.
+ */
 export function lagOver(report: LagReport): boolean {
   return (
     report.rows.some((r) => r.over && r.held === undefined) ||
     report.red.some((r) => r.over) ||
     (report.pins ?? []).some((r) => r.over) ||
-    (report.holdFaults ?? []).length > 0
+    (report.holdFaults ?? []).length > 0 ||
+    (report.skipped ?? 0) > 0
   );
 }
 
@@ -629,6 +633,8 @@ function gateLine(r: LagReport): string {
   const open = r.rows.filter((x) => x.over && x.held === undefined).length + r.red.filter((x) => x.over).length + (r.pins ?? []).filter((x) => x.over).length;
   const faults = (r.holdFaults ?? []).length;
   if (open > 0 || faults > 0) return `The gate fails: ${open} row${open === 1 ? "" : "s"} over its limit with no hold, ${faults} fault${faults === 1 ? "" : "s"} of the holds.`;
+  const skipped = r.skipped ?? 0;
+  if (skipped > 0) return `The gate fails: ${skipped} ${skipped === 1 ? "repository has" : "repositories have"} no read, so the lag of ${skipped === 1 ? "it" : "them"} is not known.`;
   const held = r.rows.filter((x) => x.held !== undefined).length;
   return held > 0 ? `The gate holds ${held} row${held === 1 ? "" : "s"} over its limit. No row fails.` : "The gate passes.";
 }

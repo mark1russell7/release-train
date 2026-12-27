@@ -1171,17 +1171,21 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
         const again = job.report === true ? await renamedReports(dir, lockKind, e) : null;
         if (again !== null && again.error !== null) return { status: "failed", sha: null, done: [], left, error: again.error };
         if (again !== null && again.reason !== null) return { status: "no-change", sha: head, done: [], left: [...left, { name: "API report", reason: again.reason }], error: null };
+        // The reports are in the clone before the version scripts, because such a script can write its version into a report.
+        const reports = [...(again?.texts ?? [])].map(([file, text]) => {
+          writeFileSync(join(dir, file), text);
+          return file;
+        }).sort();
         const w = writeFixes(dir, plans, viaChangeset);
         const install = installer(dir, { lockKind }, e);
         const hooks = await versionScripts(dir, { lockKind }, w.bumped, e, install);
         if (hooks.error !== null) return { status: "failed", sha: null, done: [], left, error: hooks.error };
         if (hooks.ran.length > 0 && lockKind === "pnpm") await sh("pnpm", ["install", "--lockfile-only"], "pnpm install --lockfile-only");
         if (hooks.ran.length > 0 && lockKind === "npm") await sh("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], "npm install --package-lock-only");
+        // A formatter can change a report, and then the check of the report fails. So the reports keep their text.
+        const written = reports.map((file) => [file, readFileSync(join(dir, file), "utf8")] as const);
         await formatChanged(dir, { lockKind }, w.added, e, install);
-        const reports = [...(again?.texts ?? [])].map(([file, text]) => {
-          writeFileSync(join(dir, file), text);
-          return file;
-        }).sort();
+        for (const [file, text] of written) writeFileSync(join(dir, file), text);
         if ((await sh("git", ["status", "--porcelain"], "git status")).stdout.trim() === "") return { status: "no-change", sha: head, done: [], left, error: null };
         await sh("git", ["add", "-u"], "git add");
         if (w.added.length > 0) await sh("git", ["add", "--", ...w.added], "git add");

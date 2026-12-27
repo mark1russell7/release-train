@@ -35,6 +35,11 @@ export interface CollectOptions {
   log?: (line: string) => void;
   /** The collector gives the list of repositories to this function before it reads them, for example to hide private names. */
   onRepos?: (repos: readonly { name: string; private: boolean; account: string }[]) => void;
+  /**
+   * The collector gives the package names of the private repositories to this function before the first npm read. An npm error
+   * names its request, so the caller can hide these names in it.
+   */
+  onPrivatePackages?: (names: readonly string[]) => void;
   /** These options control the retries of the GitHub reads. */
   retry?: RetryOptions;
   /**
@@ -399,12 +404,13 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
   // gets a new try. A 403 with no rate limit is a real permission error, so it gets no new try. A spent primary rate limit
   // gets no new try here (spentLimit). A stop of the guard of the run (RateStop) gets no new try. After the last try, the
   // read gives the last answer, and the caller throws HttpError with the count of tries.
-  const gh: FetchFn = (url, init) =>
+  // The body is a part of the try, because a connection can also break off after the headers.
+  const gh = (url: string, init?: RequestInit): Promise<{ res: Response; text: string }> =>
     retry(
       async () => {
         const res = await f(url, init);
         if (triesAgain(res)) throw new BusyAnswer(res, url);
-        return res;
+        return { res, text: res.ok ? await res.text() : "" };
       },
       {
         ...(opts.retry?.backoff ?? DEFAULT_BACKOFF),
@@ -421,9 +427,9 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
         },
       },
     ).then(
-      (res) => res,
+      (answer) => answer,
       async (error: unknown) => {
-        if (error instanceof BusyAnswer) return error.response;
+        if (error instanceof BusyAnswer) return { res: error.response, text: "" };
         throw error instanceof RateStop ? error : new NetworkError(init?.method ?? "GET", url, error, attempts);
       },
     );
@@ -445,12 +451,12 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
 
   const ghJson = async <T>(url: string, account?: string): Promise<{ data: T; next: string | null }> => {
     const as = account ?? accountOfPath(url, ids, api) ?? accounts.home;
-    const res = await gh(url.startsWith("http") ? url : `${api}${url}`, { headers: ghHeaders("application/vnd.github+json", as) });
+    const { res, text } = await gh(url.startsWith("http") ? url : `${api}${url}`, { headers: ghHeaders("application/vnd.github+json", as) });
     if (!res.ok) throw failure(res, url);
     const next = nextLink(res.headers.get("link"));
     const id = repositoryIdOf(next);
     if (id !== null) ids.set(id, as);
-    return { data: await namedRequest("GET", url, async () => (await res.json()) as T), next };
+    return { data: await namedRequest("GET", url, async () => JSON.parse(text) as T), next };
   };
 
   // The account of each repository of the list. The list sets it before the first read of a repository.
@@ -459,10 +465,10 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
 
   const ghRaw = async (repo: string, path: string, ref: string): Promise<string | null> => {
     const url = `${api}/repos/${slug(repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
-    const res = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
+    const { res, text } = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
     if (res.status === 404) return null;
     if (!res.ok) throw failure(res, url);
-    return namedRequest("GET", url, () => res.text());
+    return text;
   };
 
   // A file of a tree, read by the SHA of its blob. The answer of a blob cannot change, so a kept answer of an earlier run is
@@ -470,10 +476,10 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
   // the run read, and not of a later commit of the branch.
   const ghBlob = async (repo: string, sha: string): Promise<string | null> => {
     const url = `${api}/repos/${slug(repo)}/git/blobs/${sha}`;
-    const res = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
+    const { res, text } = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
     if (res.status === 404) return null;
     if (!res.ok) throw failure(res, url);
-    return namedRequest("GET", url, () => res.text());
+    return text;
   };
 
   const paginate = async <T>(first: string): Promise<T[]> => {
@@ -606,6 +612,8 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     for (const { manifest: m } of snap.manifests) if (m.name && m.private !== true) owned.add(m.name);
   }
 
+  opts.onPrivatePackages?.(withManifests.filter(({ snap }) => snap.private).flatMap(({ snap }) => snap.manifests.flatMap(({ manifest: m }) => (m.name ? [m.name] : []))));
+
   // Phase 2: the lockfiles, only for a repository that depends on a package of the owner.
   const readLock = async ({ snap, lockPath, blobs }: Partial1): Promise<void> => {
     if (!lockPath) return;
@@ -652,8 +660,9 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     }
   });
 
-  // An npm read gets no new try. Its network error names the request.
-  const npmGet: FetchFn = (url, init) => namedRequest("GET", url, () => f(url, init));
+  // An npm read gets no new try. Its network error names the request, with the package name as a person writes it. Thus a
+  // caller that hides the name of a private package finds it in the text.
+  const npmGet: FetchFn = (url, init) => namedRequest("GET", url.replaceAll(/%2f/gi, "/").replaceAll(/%40/g, "@"), () => f(url, init));
 
   // A package is foreign when its npm repository is not of an account of the run and no maintainer is the owner.
   const npmUser = (opts.npmUser ?? opts.owner).toLowerCase();

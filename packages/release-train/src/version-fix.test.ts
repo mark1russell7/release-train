@@ -1,6 +1,6 @@
 // The check texts in the first tests have the form of real check texts (11-13), with made-up names.
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -613,11 +613,11 @@ describe("the API report in the commit of the version fix", () => {
   const REPORT = "test/api/public-api.txt";
   const BRANCH = "renovate/lock-file-maintenance";
   /** A branch of the lock file with a report. The command `api-report update` of the fixture writes `built`, or it fails. */
-  async function branch(built: string | null) {
+  async function branch(built: string | null, o: { report?: string; scripts?: Record<string, string>; onVersion?: (cwd: string) => void } = {}) {
     const fx = await fixture({
-      "package.json": manifest("@ex/lib", "1.2.0", { scripts: { build: "tsdown", "check:api": "api-report check" } }),
+      "package.json": manifest("@ex/lib", "1.2.0", { scripts: { build: "tsdown", "check:api": "api-report check", ...o.scripts } }),
       "build/index.js": "export {};\n",
-      [REPORT]: apiReport(),
+      [REPORT]: o.report ?? apiReport(),
     });
     fx.write({ "pnpm-lock.yaml": "lockfileVersion: '9.0'\n" });
     const sha = await fx.commit("chore(deps): lock file maintenance", BRANCH);
@@ -627,6 +627,7 @@ describe("the API report in the commit of the version fix", () => {
         if (built === null) return { code: 1, stdout: "Errors:\n  .: no file build/index.d.ts\n", stderr: "" };
         writeFileSync(join(opts.cwd, REPORT), built);
       }
+      if (cmd === "pnpm" && args.join(" ") === "run version") o.onVersion?.(opts.cwd);
       return fx.run(cmd, args, opts);
     };
     const up = gitUpdater({ owner: OWNER, token: "t", author: BOT, run, fetch: registry(["1.2.0"], "1.2.0") });
@@ -647,6 +648,17 @@ describe("the API report in the commit of the version fix", () => {
     const message = await fx.message(BRANCH);
     expect(message).toContain(`${FIX_TRAILER}: @ex/lib 1.2.0 -> 1.2.1`);
     expect(message).toContain(`- ${REPORT}`);
+  }, 60_000);
+
+  it("keeps the version that a version script writes into the report", async () => {
+    const withVersion = (version: string, local: string): string => `${apiReport({ local })}\n### build/index.d.ts#VERSION\nexport declare const VERSION = "${version}";\n`;
+    const { fx, fix } = await branch(withVersion("1.2.0", "Rect$1"), {
+      report: withVersion("1.2.0", "Rect"),
+      scripts: { version: "node scripts/version.mjs" },
+      onVersion: (cwd) => writeFileSync(join(cwd, REPORT), readFileSync(join(cwd, REPORT), "utf8").replace('"1.2.0"', '"1.2.1"')),
+    });
+    expect(await fix(need)).toMatchObject({ status: "pushed", reports: [REPORT] });
+    expect(await fx.show(BRANCH, REPORT)).toBe(withVersion("1.2.1", "Rect$1"));
   }, 60_000);
 
   it("commits the report alone when no package needs a PATCH", async () => {

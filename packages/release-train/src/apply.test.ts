@@ -393,6 +393,28 @@ describe("apply", () => {
     expect(applySummary({ ...r, skipped: 2 })).toContain("No read: the reads of 2 repositories failed");
   });
 
+  it("keeps the changes of an open pull request when the collector skipped a repository", async () => {
+    const routes: Record<string, Handler> = {
+      [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
+      [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
+      [`GET ${base}/secret-repo`]: meta,
+      [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [] }],
+      [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
+    };
+    for (const dryRun of [true, false]) {
+      const up = updater();
+      const { gh, calls } = server(routes);
+      const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: up, dryRun, skipped: 1, only: ["secret-repo"] });
+      expect(r.results.find((x) => x.repo === "secret-repo")).toMatchObject({ state: "waiting", pr: { number: 7 }, detail: expect.stringContaining("The plan is not complete") as string });
+      expect(up.seen).toEqual([]);
+      expect(calls.filter((c) => c.method === "PATCH")).toEqual([]);
+    }
+    // With a complete plan, the same pull request gets the update.
+    const up = updater();
+    await apply({ owner: OWNER, plan: fixture(), gh: server(routes).gh, updater: up, dryRun: false, only: ["secret-repo"] });
+    expect(up.seen.map((u) => u.repo)).toEqual(["secret-repo"]);
+  });
+
   it("opens one pull request, updates an existing one and closes a stale one", async () => {
     const { gh, calls } = server({
       [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],

@@ -134,6 +134,8 @@ export interface TagsReport {
   tagged: number;
   /** The count of `gh` processes that the run started. */
   processes: number;
+  /** The count of the repositories that the collector skipped after a failed read. Their versions are not in the rows. */
+  skipped?: number;
   rows: TagRow[];
 }
 
@@ -383,6 +385,7 @@ export function tagsSummary(r: TagsReport): string {
     `Tag backfill for ${r.owner}, versions from ${r.since} (${r.write ? "write" : "dry run"})`,
     `${r.versions} versions, ${r.tagged} with a tag, ${r.rows.length} with no tag, ${r.processes} gh processes`,
     `States: ${states.map((s) => `${count(s)} ${s}`).join(", ")}`,
+    ...(r.skipped !== undefined && r.skipped > 0 ? [`No read: the reads of ${r.skipped} ${r.skipped === 1 ? "repository" : "repositories"} failed, so the versions of ${r.skipped === 1 ? "it" : "them"} are not in this report. The log names each one.`] : []),
   ];
   for (const x of r.rows) {
     lines.push(`${x.state.padEnd(10)} ${x.published} ${x.repo} ${x.package} ${x.version} ${x.tag} ${x.commit ?? "-"}`);

@@ -665,6 +665,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
         hide(repos.filter((r) => r.private).map((r) => r.name));
         shareOf = needShares(accounts, repos);
       },
+      onPrivatePackages: hide,
       ...(read ? { npmTimes: read.state.npm } : {}),
     });
     // The collection turns a failed read of a repository into a warning, so a stop of the guard can end it without a throw.
@@ -870,10 +871,14 @@ async function runTags(o: CliOptions): Promise<number> {
       onRepos: (repos) => {
         for (const r of repos) if (r.private) secrets.add(r.name);
       },
+      onPrivatePackages: (names) => {
+        for (const name of names) secrets.add(name);
+      },
     });
     const graph = buildGraph({ owner: o.owner, repos: data.repos, npm: data.npm, warnings: data.warnings });
     for (const p of graph.packages) if (p.repoPrivate) secrets.add(p.name);
-    const report = await backfillTags({
+    const skipped = data.skipped?.length ?? 0;
+    const tags = await backfillTags({
       owner: o.owner,
       repos: tagRepos(data.repos, graph.packages, o.only),
       gh: ghCommand,
@@ -881,6 +886,7 @@ async function runTags(o: CliOptions): Promise<number> {
       write: o.write && !o.dryRun,
       log,
     });
+    const report = { ...tags, ...(skipped > 0 ? { skipped } : {}) };
     const json = `${redact(JSON.stringify(report, null, 2))}\n`;
     if (o.out) writeFileSync(o.out, json);
     process.stdout.write(o.json ? json : `${redact(tagsSummary(report))}\n`);

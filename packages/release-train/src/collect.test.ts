@@ -660,6 +660,10 @@ describe("the retries of the GitHub reads", () => {
     // A body that breaks off is a network error too.
     const cut = new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
     await expect(gitHub({ token: "t", fetch: async () => cut }).request("GET", "/user")).rejects.toThrow("GET /user: fetch failed (ECONNRESET)");
+    const cutGraphql = new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
+    await expect(gitHub({ token: "t", fetch: async () => cutGraphql }).graphql("query", {})).rejects.toThrow("POST /graphql: fetch failed (ECONNRESET)");
+    // A complete body with no JSON gives no data, as before.
+    expect(await gitHub({ token: "t", fetch: async () => new Response("", { status: 200 }) }).graphql("query", {})).toEqual({ data: null, errors: [] });
   });
 
   it("does not change a stop of the guard of the run", async () => {
@@ -713,6 +717,35 @@ describe("the retries of the GitHub reads", () => {
     await expect(run(lossy(some(1), lost), { maxSkipped: 0 }).data).rejects.toThrow("The reads of 1 repositories failed, and the limit is 0");
     // The limit does not hide a run that read nothing.
     await expect(run(lossy(some(1), (p) => p.includes("/git/trees/"))).data).rejects.toThrow("The run read no repository: repo-0 (");
+  });
+
+  it("tries again when the connection breaks off in the body of an answer", async () => {
+    const cutBody = (): Response => new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
+    for (const path of [tree("app-repo"), "/repos/example-owner/app-repo/contents/pnpm-lock.yaml"]) {
+      const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0" });
+      let cuts = 0;
+      const once: FetchFn = async (url, init) => (new URL(url).pathname === path && cuts++ === 0 ? cutBody() : inner(url, init));
+      const got = await run(once).data;
+      expect(cuts).toBe(2);
+      expect(got).not.toHaveProperty("skipped");
+      expect(got.repos.map((r) => r.name)).toContain("app-repo");
+    }
+    const each = await run(lossy(REPOS, (p) => p === tree("app-repo"), cutBody)).data;
+    expect(each.skipped).toMatchObject([{ name: "app-repo", reason: expect.stringContaining("after 3 tries: fetch failed (ECONNRESET)") as string }]);
+  });
+
+  it("gives the package names of the private repositories before the first npm read", async () => {
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0" });
+    let known: readonly string[] | null = null;
+    let early = 0;
+    const f: FetchFn = async (url, init) => {
+      if (url.startsWith(REG) && known === null) early++;
+      return inner(url, init);
+    };
+    await run(f, { onPrivatePackages: (names) => (known = names) }).data;
+    expect(early).toBe(0);
+    expect(known).toContain("@ex/hidden");
+    expect(known).not.toContain("@ex/core");
   });
 
   it("does not skip a repository with a permission error or a rate limit", async () => {
@@ -863,6 +896,31 @@ describe("runApply with a skipped repository", () => {
     expect(JSON.parse(readFileSync(report, "utf8"))).toMatchObject({ skipped: 1 });
     expect(JSON.parse(readFileSync(state, "utf8"))).toMatchObject({ npm: { "@ex/hidden": kept }, seen: { "a-key": "2026-01-01T00:00:00.000Z" } });
   }, 60_000);
+});
+
+describe("runApply with a failed npm read of a private package", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("shows the request and the cause, and not the private name", async () => {
+    for (const [name, value] of [["GH_TOKEN", "example-token"], ["RELEASE_TRAIN_HASH_KEY", "example-key"], ["GITHUB_ACTIONS", ""], ["GITHUB_STEP_SUMMARY", ""]] as const) vi.stubEnv(name, value);
+    const out = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const err = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0", "vendored-lib": "1.0.0" });
+    const fetch: FetchFn = async (url, init) => {
+      const { origin, pathname } = new URL(url);
+      if (origin === REG && decodeURIComponent(pathname).includes("@ex/hidden")) throw new TypeError("fetch failed", { cause: Object.assign(new Error("read"), { code: "ECONNRESET" }) });
+      if (pathname === "/rate_limit") return new Response(JSON.stringify({ resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } }), { status: 200 });
+      const answer = await inner(url, init);
+      return answer.status === 500 ? new Response("{}", { status: 404 }) : answer;
+    };
+    const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0"]), { fetch });
+    const log = [...err.mock.calls, ...out.mock.calls].map((c) => String(c[0])).join("");
+    expect({ code, log }).toMatchObject({ code: 1, log: expect.stringMatching(/GET \/\S+: fetch failed \(ECONNRESET\)/) as string });
+    expect(log).not.toContain("hidden");
+  });
 });
 
 describe("runApply and the published advisories", () => {

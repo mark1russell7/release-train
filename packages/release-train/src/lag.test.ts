@@ -205,6 +205,15 @@ describe("lagReport", () => {
     expect(r.rows).toHaveLength(1);
   });
 
+  it("fails the gate when a repository has no read, because its lag is not known", async () => {
+    const clean = await run([], {});
+    expect(lagOver(clean)).toBe(false);
+    expect(lagSummary(clean)).toContain("The gate passes.");
+    expect(lagOver({ ...clean, skipped: 1 })).toBe(true);
+    expect(lagSummary({ ...clean, skipped: 1 })).toContain("The gate fails: 1 repository has no read, so the lag of it is not known.");
+    expect(lagSummary({ ...clean, skipped: 2 })).not.toContain("The gate passes.");
+  });
+
   it("reports a kept version: the source moved, the number did not, and no release starts", async () => {
     const r = await run([pkg("@o/x")], {
       [`/repos/o/r/compare/${OLD}...main`]: { status: "ahead", commits: [commit("b1", ago(3 * 24 * HOUR))], files: [{ filename: "packages/x/src/a.ts" }] },

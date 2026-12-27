@@ -95,12 +95,15 @@ export function gitHub(opts: { token: string | null; fetch?: FetchFn; apiBase?: 
     },
     async graphql<T>(query: string, variables: Record<string, unknown>): Promise<{ data: T | null; errors: string[] }> {
       const url = `${api}/graphql`;
-      const res = await namedRequest("POST", url, () => f(url, { method: "POST", headers: headers(), body: JSON.stringify({ query, variables }) }));
+      const { res, text } = await namedRequest("POST", url, async () => {
+        const answer = await f(url, { method: "POST", headers: headers(), body: JSON.stringify({ query, variables }) });
+        return { res: answer, text: await answer.text() };
+      });
       let doc: { data?: T; errors?: { message?: string }[]; message?: string } = {};
       try {
-        doc = (await res.json()) as typeof doc;
+        doc = JSON.parse(text) as typeof doc;
       } catch {
-        // An empty body gives no data.
+        // An empty body, or a page of a proxy, gives no data.
       }
       const errors = (doc.errors ?? []).map((e) => e.message ?? "GraphQL error")
         .concat(!res.ok && doc.message ? [doc.message] : []);
