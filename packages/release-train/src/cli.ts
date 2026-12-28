@@ -816,7 +816,8 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
         holds: o.holds === undefined ? { holds: [], faults: [] } : holdsFromFile(o.holds, now),
       },
       {
-        ...(o.showPrivate ? {} : { label: (repo: string) => hashName(repo, key) }),
+        // A hold can name a private repository by its hash, also in a run that shows the names. That run needs the same key.
+        label: (repo) => hashName(repo, o.showPrivate ? hashKey() : key),
         accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
         log: (line) => void process.stderr.write(`${redact(line)}\n`),

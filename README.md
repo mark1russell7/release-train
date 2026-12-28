@@ -509,7 +509,7 @@ The file `range-apps.json` lists the apps. Each entry has a `repo` and an option
 { "apps": [{ "repo": "*" }, { "repo": "name", "path": "packages/site" }] }
 ```
 
-The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. The `ruling` is the link to the open item with the reason.
+The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. A local run matches this hash only with the same `RELEASE_TRAIN_HASH_KEY`. The `ruling` is the link to the open item with the reason.
 
 The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, the histogram `release_train.procedure.duration` and the gauge `release_train.ranges` through the API of OpenTelemetry. The command starts no SDK, so it sends nothing by itself.
 

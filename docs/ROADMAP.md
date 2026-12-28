@@ -50,3 +50,4 @@ This file gives the items of the release train and their status. The Status page
 | RT43 | The weekly measure: the open update pull requests, their age, the repositories behind and the time to a merge, as one pure function | Done | |
 | RT44 | The command `ranges` lists each peer range and each dev range that excludes the newest npm version of a package of the owner. Its daily run waits for the workflow in `notes/ranges-workflow.patch` | In progress | |
 | RT45 | The command `ranges` reads the normal dependencies of each app too. A repair that a range misses for more than 3 days fails the gate, and a hold gives the reason of a range that stays | In progress | |
+| RT46 | The command `ranges` writes its log and its errors as records with the trace, through `@mark1russell7/otel-ts`. Its telemetry test uses the shared capture of `@mark1russell7/rigor-testkit`. The lockfile has neither package yet | Planned | |

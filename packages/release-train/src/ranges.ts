@@ -189,7 +189,7 @@ export function missedRepair(range: string, npm: NpmInfo, now: Date): MissedRepa
 }
 
 /** The range of an edge as a user of the package gets it. A text in `unread` is the reason that the run has no range. */
-type EdgeRange = { range: string; source: "main" | "npm" } | { noRange: true } | { unread: string } | null;
+type EdgeRange = { range: string; source: "main" | "npm" } | { noRange: string } | { unread: string } | null;
 
 /** This function gives the range of an edge, or null when the edge has nothing to compare. */
 function rangeOf(edge: Edge, own: PackageNode | undefined): EdgeRange {
@@ -198,11 +198,13 @@ function rangeOf(edge: Edge, own: PackageNode | undefined): EdgeRange {
     if (edge.type !== "peerDependencies" || own === undefined) return null;
     if (own.npm.latestDeps === undefined) return { unread: "npm gave no ranges of its latest version." };
     const range = own.npm.latestDeps.peerDependencies?.[edge.to];
-    return range === undefined ? null : { range, source: "npm" };
+    if (range === undefined) return null;
+    // A publish with no pnpm can leave the `workspace:` text or a dist-tag in the published package.
+    return semver.validRange(range) === null ? { noRange: `${range} (on npm)` } : { range, source: "npm" };
   }
   // The dist-tag latest always gives the newest version.
   if (edge.kind === "tag" && edge.range === "latest") return null;
-  if (edge.range === null || semver.validRange(edge.range) === null) return { noRange: true };
+  if (edge.range === null || semver.validRange(edge.range) === null) return { noRange: edge.spec };
   return { range: edge.range, source: "main" };
 }
 
@@ -259,7 +261,7 @@ export function rangeReport(i: RangeInput): RangeReport {
       continue;
     }
     if ("noRange" in found) {
-      noRange.push({ repo: imp.repo, private: secret, path: imp.path, dep: edge.to, spec: edge.spec });
+      noRange.push({ repo: imp.repo, private: secret, path: imp.path, dep: edge.to, spec: found.noRange });
       continue;
     }
     if (!target.npm.exists) {

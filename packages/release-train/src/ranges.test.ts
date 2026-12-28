@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { context, metrics, ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import type { Context, ContextManager, MeterProvider, TracerProvider } from "@opentelemetry/api";
+import fc from "fast-check";
+import semver from "semver";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runAccounts } from "./accounts.ts";
 import { hashName } from "./apply.ts";
@@ -70,6 +72,15 @@ describe("the ranges of a package", () => {
     const unread = mono(undefined);
     expect(unread.unread).toMatchObject([{ name: "@ex/user" }]);
     expect(rangesOver(unread)).toBe(true);
+  });
+
+  it("lists a published peer range that is no range, and reads the other packages", () => {
+    const mono = repo("mono", { "": { name: "@ex/user", version: "1.0.0", peerDependencies: { "@ex/core": "workspace:^" } } });
+    for (const text of ["workspace:^", "next"]) {
+      const r = report([CORE, mono, app("^0.1.0")], { "@ex/core": core, "@ex/user": { ...user, latestDeps: { peerDependencies: { "@ex/core": text } } } });
+      expect(r.noRange).toMatchObject([{ repo: "mono", dep: "@ex/core", spec: `${text} (on npm)` }]);
+      expect(r.manifests).toBe(3);
+    }
   });
 
   it("fails when the npm answer has no version", () => {
@@ -199,6 +210,46 @@ describe("the oldest missed repair", () => {
   });
 });
 
+describe("the properties of the rules", () => {
+  // Small numbers, so that the ranges and the versions meet often. The seed is fixed.
+  const version = fc.tuple(fc.nat({ max: 1 }), fc.nat({ max: 3 }), fc.nat({ max: 3 })).map((v) => v.join("."));
+  const one = fc.oneof(version.map((v) => `^${v}`), version.map((v) => `~${v}`), version);
+  const range = fc.oneof(one, fc.tuple(one, one).map((r) => r.join(" || ")));
+  const ages = fc.uniqueArray(fc.tuple(version, fc.integer({ min: 0, max: 60 })), { minLength: 1, maxLength: 12, selector: ([v]) => v });
+  const params = { numRuns: 500, seed: 20261227 };
+
+  it("a missed version is outside the range and above a part of it, and an accepted version is not missed", () => {
+    fc.assert(
+      fc.property(range, version, (r, v) => {
+        const parts = r.split(" || ");
+        const accepted = parts.some((p) => semver.satisfies(v, p));
+        expect(rangeMisses(r, v)).toBe(!accepted && parts.some((p) => semver.gtr(v, p)));
+        if (rangeMisses(r, v)) expect(["major", "minor", "patch"]).toContain(rangeStep(r, v));
+      }),
+      params,
+    );
+  });
+
+  it("the missed repair is the oldest repair that is newer than each version the user can get", () => {
+    fc.assert(
+      fc.property(range, ages, (r, list) => {
+        const sorted = [...list].sort(([a], [b]) => semver.compare(a, b));
+        const info = npm(Object.fromEntries(sorted));
+        const latest = info.latest ?? "";
+        fc.pre(rangeMisses(r, latest));
+        const got = sorted.filter(([v]) => semver.satisfies(v, r));
+        // The plain form of the rule: no version that the user can get is as new as the repair.
+        const missed = sorted.filter(([v]) => semver.patch(v) > 0 && !semver.satisfies(v, r) && !semver.ltr(v, r) && got.every(([g]) => semver.lt(g, v)));
+        const oldest = missed.length === 0 ? null : Math.max(...missed.map(([, age]) => age));
+        const found = missedRepair(r, info, NOW);
+        expect(typeof found).not.toBe("string");
+        expect(typeof found === "string" ? NaN : (found?.ageDays ?? null)).toBe(oldest);
+      }),
+      params,
+    );
+  });
+});
+
 describe("the app list", () => {
   it("has a good form in the files of this repository", () => {
     const file = (name: string): unknown => JSON.parse(readFileSync(new URL(`../../../${name}`, import.meta.url), "utf8"));
@@ -322,6 +373,8 @@ describe("the command ranges", () => {
       expect(text).toContain(`| no name | ${hashName("app-repo", "example-key")} | private | dependencies | private | private | minor | private, 4 days | over |`);
       for (const word of ["app-repo", "0.74.1", "@ex/kit"]) expect(text).not.toContain(word);
       expect(await run(a, [...apps, "--holds", file("holds.json", hold({ repo: hashName("app-repo", "example-key") }))])).toBe(0);
+      // A run that shows the names reads the same hold.
+      expect(await run(a, [...apps, "--show-private", "--holds", join(dir, "holds.json")])).toBe(0);
       expect(await run(a, [...apps, "--holds", join(dir, "none.json")])).toBe(1);
       expect(await run(a, ["--apps", file("empty.json", { apps: [] })])).toBe(1);
       expect(err.join("")).toContain("The app list has no app");
