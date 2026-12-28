@@ -42,7 +42,7 @@ export interface SetupPnpmMove {
 type LineEdits = Map<number, string | null>;
 
 /** This function gives the pair of a map with the key `key`, or undefined. */
-function pairOf(map: YAMLMap, key: string): Pair | undefined {
+export function pairOf(map: YAMLMap, key: string): Pair | undefined {
   return map.items.find((item) => isScalar(item.key) && item.key.value === key);
 }
 
