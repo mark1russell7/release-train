@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { seedOf } from "@mark1russell7/rigor-generators";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { lockedReports, moveReports, reportMoveSummary, rangeAction, REPORT_RANGE, setRange } from "./report-move.ts";
@@ -17,7 +18,8 @@ const REMOVED = NEW.replace("parse: a-parser#parse (external)\n", "");
 /** The new report with one more export. */
 const ADDED = NEW.replace("Alpha: .#Alpha\n", "Alpha: .#Alpha\nAlso: .#Alpha\n");
 
-const lock = (version: string, other = "1.0.0"): string => `lockfileVersion: '9.0'
+/** The lockfile. `more` is the folder of a second package that names api-report. */
+const lock = (version: string, other = "1.0.0", more?: string): string => `lockfileVersion: '9.0'
 importers:
   .:
     devDependencies:
@@ -27,7 +29,7 @@ importers:
       vitest:
         specifier: ^1.0.0
         version: ${other}
-`;
+${more === undefined ? "" : `  ${more}:\n    dependencies:\n      '${DEP}':\n        specifier: ^${version}\n        version: ${version}\n`}`;
 
 let dir: string;
 beforeEach(() => {
@@ -92,7 +94,7 @@ describe("the move of one checkout", () => {
     expect(result).toMatchObject({ status: "moved", manager: "pnpm@12.30.1", locked: { from: ["0.5.40"], to: ["0.7.3"] }, otherLocks: [], findings: [], restored: [], left: [], note: { kind: "empty" } });
     expect(result.reports).toMatchObject([{ file: REPORT, package: "@ex/one", version: "0.4.2", formMoved: true, realLines: [], changes: [], needed: "none" }]);
     expect(result.reports[0]?.formLines.length).toBeGreaterThan(5);
-    expect(calls).toEqual(["pnpm --version", "pnpm install --lockfile-only", "pnpm install --frozen-lockfile --ignore-scripts", "pnpm run build", "pnpm exec api-report update .", "pnpm exec api-report check ."]);
+    expect(calls).toEqual(["pnpm --version", "pnpm install --lockfile-only", "pnpm install --frozen-lockfile --ignore-scripts", "pnpm run build", "pnpm exec api-report update .", "pnpm run check:api"]);
     expect(JSON.parse(read("package.json")).devDependencies).toEqual({ [DEP]: "^0.7.3", vitest: "^1.0.0" });
     expect(read(result.note?.file ?? "")).toMatch(/^---\n---\n\n.+\n$/);
     expect(reportMoveSummary(result)).toContain("No report has a real change");
@@ -138,12 +140,30 @@ describe("the move of one checkout", () => {
   });
 
   it("raises each package.json of a workspace that names it, and names another lock change", async () => {
-    await repository({ more: { "test/broken/package.json": "{ no JSON", "packages/a/package.json": `{\n\t"name": "@ex/a",\n\t"dependencies": { "${DEP}" : "~0.6.1" }\n}\n` } });
-    const { run } = runner(NEW, { "pnpm install --lockfile-only": () => put("pnpm-lock.yaml", lock("0.7.3", "1.2.0")) });
+    await repository({ more: { "pnpm-lock.yaml": lock("0.5.40", "1.0.0", "packages/a"), "test/broken/package.json": "{ no JSON", "packages/a/package.json": `{\n\t"name": "@ex/a",\n\t"dependencies": { "${DEP}" : "~0.6.1" }\n}\n` } });
+    const { run } = runner(NEW, { "pnpm install --lockfile-only": () => put("pnpm-lock.yaml", lock("0.7.3", "1.2.0", "packages/a")) });
     const result = await move(run);
     expect(result.ranges.map((item) => item.file)).toEqual(["package.json", "packages/a/package.json"]);
     expect(read("packages/a/package.json")).toBe(`{\n\t"name": "@ex/a",\n\t"dependencies": { "${DEP}" : "^0.7.3" }\n}\n`);
     expect(result.otherLocks).toEqual([{ path: "", dep: "vitest", from: "1.0.0", to: "1.2.0" }]);
+  });
+
+  it("does not read the package.json of a test as a package, and names it", async () => {
+    const files = Object.fromEntries(["workspace:*", "^0.5.3"].map((spec, at) => [`test/fixtures/${at}/package.json`, JSON.stringify({ dependencies: { [DEP]: spec } })]));
+    await repository({ more: files });
+    const result = await move(runner().run);
+    expect(result).toMatchObject({ status: "moved", outside: Object.keys(files) });
+    for (const [file, text] of Object.entries(files)) expect(read(file)).toBe(text);
+    expect(reportMoveSummary(result)).toContain("`test/fixtures/0/package.json`");
+  });
+
+  it("starts the check itself when the repository has no script for it", async () => {
+    await repository();
+    put("package.json", read("package.json").replace('"check:api"', '"other"'));
+    await git("commit", "-q", "-a", "-m", "no script");
+    const { run, calls } = runner();
+    await move(run);
+    expect(calls.at(-1)).toBe("pnpm exec api-report check");
   });
 
   it("gives no token of the caller to a command of the checkout", async () => {
@@ -186,7 +206,7 @@ describe("a checkout that the tool does not move", () => {
   });
 
   it("does not move a repository that uses api-report only as a library of one package", async () => {
-    await repository({ more: { "packages/site/package.json": JSON.stringify({ name: "@ex/site", dependencies: { [DEP]: "^0.5.3" } }) } });
+    await repository({ more: { "pnpm-lock.yaml": lock("0.5.40", "1.0.0", "packages/site"), "packages/site/package.json": JSON.stringify({ name: "@ex/site", dependencies: { [DEP]: "^0.5.3" } }) } });
     put("package.json", read("package.json").replace(`"${DEP}": "^0.5.3",`, ""));
     await git("commit", "-q", "-a", "-m", "library");
     expect(await move(runner().run)).toMatchObject({ status: "unfit", reason: expect.stringContaining("the root package.json does not name api-report"), ranges: [] });
@@ -207,7 +227,7 @@ describe("a checkout that the tool does not move", () => {
     expect(await unchanged()).toBe("");
   });
 
-  it.each(["pnpm run build", "pnpm exec api-report check ."])("gives the failed command and its error lines: %s", async (step) => {
+  it.each(["pnpm run build", "pnpm run check:api"])("gives the failed command and its error lines: %s", async (step) => {
     await repository();
     const { run } = runner(NEW, { [step]: () => ({ code: 1, stdout: "one\n", stderr: "error: the type is missing\n" }) });
     const result = await move(run);
@@ -233,7 +253,7 @@ describe("the text of a range", () => {
         const wanted = { description: DEP, ...Object.fromEntries(types.map((type) => [type, { ...before, [DEP]: "^0.7.3" }])) };
         expect(result).toBe(`${JSON.stringify(wanted, null, indent)}${end}`);
       }),
-      { seed: 20261228, numRuns: 300 },
+      { seed: seedOf("release-train report-move range"), numRuns: 300 },
     );
   });
 

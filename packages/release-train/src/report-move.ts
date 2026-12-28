@@ -10,7 +10,7 @@ import { parseNpmLock, parsePnpmLock } from "./parse.ts";
 import { changesetText } from "./release.ts";
 import { compareReports } from "./report-form.ts";
 import type { RealLine, ReportChange } from "./report-form.ts";
-import { API_REPORT_PACKAGE, errorLines, readScripts, referencePages, reportFile, reportSteps, tail } from "./report-steps.ts";
+import { API_REPORT_PACKAGE, API_SCRIPT, errorLines, readScripts, referencePages, reportFile, reportSteps, tail } from "./report-steps.ts";
 import { DEP_TYPES } from "./types.ts";
 import type { DepType, LockKind, Resolved } from "./types.ts";
 import { changesetName, CREDENTIAL_NAME, lockChanges, startCommand } from "./workspace.ts";
@@ -90,6 +90,8 @@ export interface ReportMove {
   readonly note: { readonly file: string; readonly kind: "empty" | "named" } | null;
   /** The tracked files that the build changed. The move restored each one, because it changes no code. */
   readonly restored: readonly string[];
+  /** The `package.json` files of no package of the lockfile that name api-report, for example of a test. The move does not change them. */
+  readonly outside: readonly string[];
   /** The new files that git does not ignore and that the move did not write. The move does not delete them. */
   readonly left: readonly string[];
 }
@@ -220,8 +222,8 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       }
     });
   };
-  const state = { manager: null as string | null, ranges: [] as MovedRange[], from: [] as string[], to: [] as string[], otherLocks: [] as ReportMove["otherLocks"], reports: [] as MovedReport[], findings: [] as ReportFinding[], note: null as ReportMove["note"], restored: [] as string[], left: [] as string[] };
-  const result = (status: ReportMove["status"], reason: string | null = null, step: string | null = null): ReportMove => ({ status, reason, step, manager: state.manager, ranges: state.ranges, locked: { from: state.from, to: state.to }, otherLocks: state.otherLocks, reports: state.reports, findings: state.findings, note: state.note, restored: state.restored, left: state.left });
+  const state = { manager: null as string | null, ranges: [] as MovedRange[], from: [] as string[], to: [] as string[], otherLocks: [] as ReportMove["otherLocks"], reports: [] as MovedReport[], findings: [] as ReportFinding[], note: null as ReportMove["note"], restored: [] as string[], outside: [] as string[], left: [] as string[] };
+  const result = (status: ReportMove["status"], reason: string | null = null, step: string | null = null): ReportMove => ({ status, reason, step, manager: state.manager, ranges: state.ranges, locked: { from: state.from, to: state.to }, otherLocks: state.otherLocks, reports: state.reports, findings: state.findings, note: state.note, restored: state.restored, outside: state.outside, left: state.left });
 
   try {
     const root = join(dir, "package.json");
@@ -232,12 +234,18 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
     if ((await run("git", ["status", "--porcelain"])).trim() !== "") throw new Stop("unfit", "the checkout has changes. Commit them or use a new worktree");
     const tracked = linesOf(await run("git", ["ls-files"]));
 
+    const before = resolvedOf(kind, readFileSync(join(dir, lockfile), "utf8"));
     const moves = new Map<string, MovedRange[]>();
     let named = 0;
     for (const file of tracked.filter((path) => basename(path) === "package.json")) {
       const manifest = manifestOf(join(dir, file));
       // A broken file of a test is no package
       if (manifest === null) continue;
+      // The install and the lockfile do not read the manifest of a test or a template, so its range is not of the move
+      if (before[file === "package.json" ? "" : file.slice(0, -"/package.json".length)] === undefined) {
+        if (DEP_TYPES.some((type) => manifest[type]?.[API_REPORT_PACKAGE] !== undefined)) state.outside.push(file);
+        continue;
+      }
       for (const type of DEP_TYPES) {
         const from = manifest[type]?.[API_REPORT_PACKAGE];
         if (from === undefined) continue;
@@ -247,9 +255,8 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
         if (action === "move") moves.set(file, [...(moves.get(file) ?? []), { file, type, from, to: range }]);
       }
     }
-    if (named === 0) throw new Stop("unfit", "no package.json file of the checkout names api-report");
+    if (named === 0) throw new Stop("unfit", "no package of the lockfile names api-report");
     if (DEP_TYPES.every((type) => manifestAt(root)[type]?.[API_REPORT_PACKAGE] === undefined)) throw new Stop("unfit", "the root package.json does not name api-report, so the command does not start there. A package uses it as a library, and its own tests hold that use");
-    const before = resolvedOf(kind, readFileSync(join(dir, lockfile), "utf8"));
     state.from = lockedReports(before);
     state.to = state.from;
     if (moves.size === 0) return result("already");
@@ -318,9 +325,13 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       state.note = { file, kind: state.findings.length === 0 ? "empty" : "named" };
     }
 
-    const [cmd, args] = steps.at(-1) as (typeof steps)[number];
-    await run(cmd, args.map((arg) => (arg === "update" ? "check" : arg)));
-    if (typeof readScripts(root)?.["check:api"] !== "string") log("The root package.json has no script check:api, so CI does not run the check.");
+    // The script is what CI starts, so the move starts the script and not a command that is almost the same
+    if (typeof readScripts(root)?.[API_SCRIPT] === "string") await run(kind, ["run", API_SCRIPT]);
+    else {
+      log(`The root package.json has no script ${API_SCRIPT}, so CI does not run the check.`);
+      const [cmd, args] = steps.at(-1) as (typeof steps)[number];
+      await run(cmd, args.map((arg) => (arg === "update" ? "check" : arg)));
+    }
     return result("moved");
   } catch (error) {
     if (error instanceof Stop) return result(error.status, error.message, error.step);
@@ -350,6 +361,7 @@ export function reportMoveSummary(move: ReportMove): string {
   }
   if (move.otherLocks.length > 0) lines.push("", `Other locked versions changed: ${move.otherLocks.map(({ path, dep, from, to }) => `${dep} ${from ?? "none"} to ${to ?? "none"} in ${path || "."}`).join(", ")}.`);
   if (move.restored.length > 0) lines.push("", `The build changed these files, and the move restored them: ${move.restored.map((file) => `\`${file}\``).join(", ")}.`);
+  if (move.outside.length > 0) lines.push("", `These files are of no package of the lockfile, and the move did not change them: ${move.outside.map((file) => `\`${file}\``).join(", ")}.`);
   if (move.left.length > 0) lines.push("", `The build made these files, and git does not ignore them: ${move.left.map((file) => `\`${file}\``).join(", ")}.`);
   return lines.join("\n");
 }

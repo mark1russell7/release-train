@@ -1,4 +1,5 @@
 // All repository names in these tests are made up. No test uses the network.
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseArgs, runReportList } from "./cli.ts";
 import type { FetchFn } from "./collect.ts";
@@ -6,22 +7,11 @@ import { bumpStep, ciCalls, publicReports, reportsOpen, stepEffect } from "./rep
 import type { ReportList } from "./report-list.ts";
 
 const DEP = "@mark1russell7/api-report";
-/** The shared CI before the repair of its step, after it, and with no step. */
-const step = (probe: string): string => `jobs:
-  checks:
-    steps:
-      - name: Extra
-        run: echo
-      - name: Version bump of the API change
-        env:
-          FAILS_FROM: "2027-01-15"
-        run: |
-          ${probe} || no_read "the installed api-report has no command semver."
-          pnpm exec api-report semver --base "$base"
-`;
+/** The shared CI before the repair of its step, after it, and with no step. The files hold the real text of the step. */
+const step = (file: string): string => `jobs:\n  checks:\n    steps:\n      - name: Extra\n        run: echo\n${readFileSync(new URL(`./fixtures/${file}`, import.meta.url), "utf8")}`;
 const SHARED: Record<string, string> = {
-  old: step("pnpm exec api-report semver --help > /dev/null 2>&1"),
-  repaired: step('[[ "$(pnpm exec api-report semver --help 2>&1 || true)" == *"api-report semver"* ]]'),
+  old: step("bump-step.old.yml"),
+  repaired: step("bump-step.repaired.yml"),
   before: "jobs:\n  checks:\n    steps:\n      - name: Extra\n        run: echo\n",
 };
 
@@ -120,7 +110,7 @@ describe("the command report-list", () => {
         "d-skipped": { pnpm: lock("0.5.40"), workflows: { "ci.yml": caller("old", "build test") } },
         "e-moved": { pnpm: lock("0.7.3") },
         "f-home": { pnpm: lock("link:packages/api-report"), root: { devDependencies: { [DEP]: "workspace:*" } } },
-        "g-none": { pnpm: lock("0.5.40").replace(DEP, "vitest") },
+        "g-none": { pnpm: lock("0.5.40").replace(DEP, "vitest"), root: {} },
         "h-npm": { npm: JSON.stringify({ packages: { "": {}, [`node_modules/${DEP}`]: { version: "0.5.38" } } }) },
         "i-cut": { pnpm: lock("0.5.40"), cut: true },
         "j-empty": { root: null },
@@ -148,6 +138,8 @@ describe("the command report-list", () => {
     expect(await run({ "a-moved": { pnpm: lock("0.7.3") } }, ["--gate"])).toBe(0);
     expect(await run({ "a-moved": { pnpm: lock("0.7.3") }, "b-broken": { broken: true } }, ["--gate"])).toBe(1);
     expect(out.join("")).toContain("No read of b-broken: GitHub did not give the files: no answer.");
+    expect(await run({ "a-no-lock": {} }, ["--gate"])).toBe(1);
+    expect(out.join("")).toContain("No read of a-no-lock: The root package.json names api-report, and no lockfile");
     expect(await run({ "a-pin": { pnpm: lock("0.7.3"), workflows: { "ci.yml": caller("gone") } } }, ["--gate"])).toBe(1);
     expect(await run({ "a-old": { pnpm: lock("0.5.40") } }, ["--gate"])).toBe(1);
     expect(await run({ "a-old": { pnpm: lock("0.5.40") } })).toBe(0);

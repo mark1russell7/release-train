@@ -538,7 +538,7 @@ node packages/release-train/src/bin.ts report-move --dir ../some-checkout
 3. It builds the packages and writes the reports, with the steps that the train uses for an update of api-report.
 4. It restores each tracked file that the build changed, and it names each one.
 5. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
-6. It runs `api-report check` with the arguments of the script `check:api`.
+6. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
 
 The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
 

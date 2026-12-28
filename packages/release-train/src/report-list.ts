@@ -204,7 +204,11 @@ async function rowOf(repo: { readonly name: string; readonly private: boolean },
   const locked = lockedReports(resolved);
   // A repository with a workspace link holds the source of api-report, so it has no version of npm to raise
   if (locked.some((version) => version.startsWith("link:")) || DEP_TYPES.some((type) => manifest[type]?.[API_REPORT_PACKAGE]?.startsWith("workspace:"))) return { ...base, state: "home", locked, step: null };
-  if (locked.length === 0) return { ...base, state: "none", locked, step: null };
+  if (locked.length === 0) {
+    // CI of such a repository installs a version that no file names, so the list cannot tell if it is open
+    if (DEP_TYPES.some((type) => manifest[type]?.[API_REPORT_PACKAGE] !== undefined)) throw new Error("The root package.json names api-report, and no lockfile of the default branch has its version.");
+    return { ...base, state: "none", locked, step: null };
+  }
   const open = locked.some((version) => semver.valid(version) === null || semver.lt(version, input.target));
 
   const texts = (files.object?.entries ?? []).flatMap((entry) => (/\.ya?ml$/.test(entry.name) && typeof entry.object?.text === "string" ? [entry.object.text] : []));

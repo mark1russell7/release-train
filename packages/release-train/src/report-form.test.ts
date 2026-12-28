@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apiModel, packageReport } from "@mark1russell7/api-report";
+import { seedOf } from "@mark1russell7/rigor-generators";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { generated, oldReport, SAMPLE, writePackage } from "./report-form.fixture.ts";
@@ -9,7 +10,7 @@ import type { Declared, Generated } from "./report-form.fixture.ts";
 import { canonicalReport, compareReports, isOldForm } from "./report-form.ts";
 
 const golden = (form: "old" | "new"): string => readFileSync(new URL(`./report-form.${form}.txt`, import.meta.url), "utf8");
-const RUNS = { numRuns: 200, seed: 20261228 };
+const RUNS = { numRuns: 200, seed: seedOf("release-train report-form") };
 
 /** This function gives the report of the installed api-report for a generated package. */
 function newReport(g: Generated): string {

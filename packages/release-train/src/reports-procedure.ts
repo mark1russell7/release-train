@@ -41,6 +41,7 @@ export const ReportMoveSchema: z.ZodType<ReportMove> = z.object({
   findings: z.array(z.object({ package: z.string(), version: z.string().nullable(), file: z.string(), needed: BumpSchema, pending: BumpSchema, changes: z.array(ChangeSchema) })),
   note: z.object({ file: z.string(), kind: z.enum(["empty", "named"]) }).nullable(),
   restored: z.array(z.string()),
+  outside: z.array(z.string()),
   left: z.array(z.string()),
 });
 
