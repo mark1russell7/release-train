@@ -51,11 +51,13 @@ interface Shape {
   readonly manager?: string | null;
   readonly changesets?: Record<string, string> | null;
   readonly more?: Record<string, string>;
+  /** The root script `release-train:update`, when the repository has one. */
+  readonly update?: string;
 }
 
 /** This function makes a repository with one package and commits it. */
-async function repository({ range = "^0.5.3", version = "0.4.2", manager = "pnpm@12.30.1+sha512.abc", changesets = {}, more = {} }: Shape = {}): Promise<void> {
-  put("package.json", `${JSON.stringify({ name: "@ex/one", version, ...(manager === null ? {} : { packageManager: manager }), scripts: { build: "tsdown", "check:api": "api-report check ." }, devDependencies: { [DEP]: range, vitest: "^1.0.0" } }, null, 2)}\n`);
+async function repository({ range = "^0.5.3", version = "0.4.2", manager = "pnpm@12.30.1+sha512.abc", changesets = {}, more = {}, update }: Shape = {}): Promise<void> {
+  put("package.json", `${JSON.stringify({ name: "@ex/one", version, ...(manager === null ? {} : { packageManager: manager }), scripts: { build: "tsdown", "check:api": "api-report check .", ...(update === undefined ? {} : { "release-train:update": update }) }, devDependencies: { [DEP]: range, vitest: "^1.0.0" } }, null, 2)}\n`);
   put("pnpm-lock.yaml", lock("0.5.40"));
   put(REPORT, OLD);
   put("src/index.ts", "export {};\n");
@@ -137,6 +139,19 @@ describe("the move of one checkout", () => {
     const { run } = runner(NEW, { "pnpm run build": () => (put("src/index.ts", "changed\n"), put("made.txt", "x"), undefined) });
     expect(await move(run)).toMatchObject({ status: "moved", restored: ["src/index.ts"], left: ["made.txt"] });
     expect(read("src/index.ts")).toBe("export {};\n");
+  });
+
+  it("starts the script release-train:update between the install and the build, and keeps the files that it writes", async () => {
+    await repository({ update: "node wraps.ts", more: { "src/manifest.ts": "0.5.40\n" } });
+    const { run, calls } = runner(NEW, {
+      "pnpm run release-train:update": () => (put("src/manifest.ts", "0.7.3\n"), put("src/added.ts", "new\n"), undefined),
+      "pnpm run build": () => (put("src/index.ts", "changed\n"), put("made.txt", "x"), undefined),
+    });
+    const result = await move(run);
+    expect(calls.slice(1, 5)).toEqual(["pnpm install --lockfile-only", "pnpm install --frozen-lockfile --ignore-scripts", "pnpm run release-train:update", "pnpm run build"]);
+    expect(result).toMatchObject({ status: "moved", updated: ["src/manifest.ts", "src/added.ts"], restored: ["src/index.ts"], left: ["made.txt"] });
+    expect(read("src/manifest.ts")).toBe("0.7.3\n");
+    expect(reportMoveSummary(result)).toContain("wrote these files: `src/manifest.ts`, `src/added.ts`");
   });
 
   it("raises each package.json of a workspace that names it, and names another lock change", async () => {
@@ -227,8 +242,8 @@ describe("a checkout that the tool does not move", () => {
     expect(await unchanged()).toBe("");
   });
 
-  it.each(["pnpm run build", "pnpm run check:api"])("gives the failed command and its error lines: %s", async (step) => {
-    await repository();
+  it.each(["pnpm run release-train:update", "pnpm run build", "pnpm run check:api"])("gives the failed command and its error lines: %s", async (step) => {
+    await repository({ update: "node wraps.ts" });
     const { run } = runner(NEW, { [step]: () => ({ code: 1, stdout: "one\n", stderr: "error: the type is missing\n" }) });
     const result = await move(run);
     expect(result).toMatchObject({ status: "failed", step, reason: "error: the type is missing" });

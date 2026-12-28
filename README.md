@@ -531,14 +531,15 @@ node packages/release-train/src/bin.ts report-move --dir ../some-checkout
 
 `--gate` gives the exit code 1 for an open repository and for a repository with no read. The options `--public-only`, `--also-owner`, `--show-private`, `--json` and `--out <file>` work as in the command `ranges`.
 
-`report-move` moves one checkout with no changes. It makes no commit, and it changes no code of a package:
+`report-move` moves one checkout with no changes. It makes no commit. It changes no code of a package, but the script of step 3 can:
 
 1. It writes the range `^0.7.3` in each `package.json` that names api-report. `--to <range>` gives another range.
 2. It updates the lockfile with the version of pnpm or npm that the repository names. Another version stops the move.
-3. It builds the packages and writes the reports, with the steps that the train uses for an update of api-report.
-4. It restores each tracked file that the build changed, and it names each one.
-5. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
-6. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
+3. It starts the root script `release-train:update` after the install, when the repository has one. The train starts the same script. The move keeps the files of the script and names each one, and a failure of the script stops the move.
+4. It builds the packages and writes the reports, with the steps that the train uses for an update of api-report.
+5. It restores each tracked file that the build changed, and it names each one.
+6. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
+7. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
 
 The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
 
