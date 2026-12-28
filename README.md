@@ -540,7 +540,7 @@ node packages/release-train/src/bin.ts report-move --dir ../some-checkout
 5. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
 6. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
 
-The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
+The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. A line that only moves does not count. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
 
 A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
 
