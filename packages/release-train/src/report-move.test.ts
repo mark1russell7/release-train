@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { seedOf } from "@mark1russell7/rigor-generators";
@@ -152,6 +152,16 @@ describe("the move of one checkout", () => {
     expect(result).toMatchObject({ status: "moved", updated: ["src/manifest.ts", "src/added.ts"], restored: ["src/index.ts"], left: ["made.txt"] });
     expect(read("src/manifest.ts")).toBe("0.7.3\n");
     expect(reportMoveSummary(result)).toContain("wrote these files: `src/manifest.ts`, `src/added.ts`");
+  });
+
+  it("gives a file of the script its text again after a build that changes, removes or makes it", async () => {
+    await repository({ update: "node wraps.ts", more: { "src/a.ts": "0.5.40\n", "src/b.ts": "0.5.40\n", "src/old.ts": "old\n" } });
+    const { run } = runner(NEW, {
+      "pnpm run release-train:update": () => (put("src/a.ts", "0.7.3\n"), put("src/b.ts", "0.7.3\n"), rmSync(join(dir, "src/old.ts")), undefined),
+      "pnpm run build": () => (put("src/a.ts", "0.5.40\n"), rmSync(join(dir, "src/b.ts")), put("src/old.ts", "old\n"), undefined),
+    });
+    expect(await move(run)).toMatchObject({ status: "moved", updated: ["src/a.ts", "src/b.ts", "src/old.ts"], restored: ["src/a.ts", "src/b.ts", "src/old.ts"] });
+    expect([read("src/a.ts"), read("src/b.ts"), existsSync(join(dir, "src/old.ts"))]).toEqual(["0.7.3\n", "0.7.3\n", false]);
   });
 
   it("raises each package.json of a workspace that names it, and names another lock change", async () => {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { apiLevel, changesetBumps, checkBump } from "@mark1russell7/api-report";
 import type { Bump } from "@mark1russell7/api-report";
@@ -94,7 +94,7 @@ export interface ReportMove {
    * CI can hold its files to the installed version. So the move keeps them.
    */
   readonly updated: readonly string[];
-  /** The tracked files that the build changed. The move restored each one, because it changes no code. */
+  /** The files that the build changed: tracked files and files of the update script. The move restored each one, because it changes no code. */
   readonly restored: readonly string[];
   /** The `package.json` files of no package of the lockfile that name api-report, for example of a test. The move does not change them. */
   readonly outside: readonly string[];
@@ -295,6 +295,8 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       log(`${cmd} ${args.join(" ")}`);
       await run(cmd, args);
     };
+    /** This function gives the bytes of a file, or null when the file is not there. */
+    const bytesOf = (file: string): Buffer | null => (existsSync(join(dir, file)) ? readFileSync(join(dir, file)) : null);
     // The update script needs the install (the first two steps), and the build needs the files of the script
     for (const step of steps.slice(0, 2)) await take(step);
     if (typeof readScripts(root)?.[UPDATE_SCRIPT] === "string") {
@@ -302,18 +304,26 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       await take([kind, ["run", UPDATE_SCRIPT]]);
       state.updated = (await dirty()).filter((file) => !known.has(file) && !own(file));
     }
+    const wrote = new Map(state.updated.map((file) => [file, bytesOf(file)]));
     for (const step of steps.slice(2)) await take(step);
     const after = resolvedOf(kind, readFileSync(join(dir, lockfile), "utf8"));
     state.to = lockedReports(after);
     state.otherLocks = lockChanges(before, after, new Set()).filter((change) => change.dep !== API_REPORT_PACKAGE).map(({ path, dep, from, to }) => ({ path, dep, from, to }));
 
     // Only the ranges, the lockfile, the reports, the pages of the reports and the files of the update script stay changed
-    const kept = new Set(state.updated);
     const changed = linesOf(await run("git", ["diff", "--name-only"]));
     const added = linesOf(await run("git", ["ls-files", "--others", "--exclude-standard"]));
-    state.restored = changed.filter((file) => !own(file) && !kept.has(file));
+    state.restored = changed.filter((file) => !own(file) && !wrote.has(file));
     if (state.restored.length > 0) await run("git", ["checkout", "--quiet", "--", ...state.restored]);
-    state.left = added.filter((file) => !own(file) && !kept.has(file));
+    // A file of the update script goes back to the text of the script, and not to the text of the commit
+    for (const [file, bytes] of wrote) {
+      const now = bytesOf(file);
+      if (bytes === null ? now === null : now?.equals(bytes) === true) continue;
+      if (bytes === null) rmSync(join(dir, file));
+      else writeFileSync(join(dir, file), bytes);
+      state.restored.push(file);
+    }
+    state.left = added.filter((file) => !own(file) && !wrote.has(file));
 
     const notes = pendingNotes(dir);
     const pending = changesetBumps(notes ?? []);
