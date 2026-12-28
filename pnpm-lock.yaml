@@ -233,6 +233,12 @@ importers:
       '@mark1russell7/text':
         specifier: ^0.0.51
         version: 0.0.51
+      '@opentelemetry/api':
+        specifier: ^1.10.0
+        version: 1.10.0
+      '@procedures/client':
+        specifier: ^0.60.1
+        version: 0.60.1
       '@procedures/shell':
         specifier: ^0.60.0
         version: 0.60.1
@@ -245,6 +251,9 @@ importers:
       yaml:
         specifier: ^2.9.1
         version: 2.9.1
+      zod:
+        specifier: ^4.6.5
+        version: 4.6.7
     devDependencies:
       '@mark1russell7/cue':
         specifier: ^7.0.0

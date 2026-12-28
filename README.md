@@ -479,6 +479,40 @@ A release can wait on purpose. Without a hold, the gate then stays red, and a ne
 - `lag-flip.ts` is the flip test. In one job, a new package over the limit fails while another is held. A date in the past fails, and a held row alone passes. A hold 3 days before its date passes with a warning. The workflows `lag.yml` and `lag-holds.yml` start it.
 - `--from-report <file>` reads a saved report in place of the repositories, and `--now <time>` sets the time of the run. The flip test uses both.
 
+### Ranges that exclude the newest version
+
+A user gets a new version only when the range of the dependency accepts it. Before 1.0.0, a new MINOR is outside each caret range. So `^0.11.1` does not accept 0.12.0, and `^0.11.1 || ^0.12.0` accepts it.
+
+```sh
+node packages/release-train/src/bin.ts ranges
+node packages/release-train/src/bin.ts ranges --apps range-apps.json --holds range-holds.json --gate --out ranges.json
+```
+
+The command reads the `package.json` files on GitHub and the versions on npm. It makes no write.
+
+- It lists each peer range and each dev range that excludes the newest version. A row names the package, the range and that version.
+- `--apps <file>` gives the app list. The command then reads the normal dependencies of each app too, because no release of a package moves them.
+- A repair is a version with a PATCH above 0, for example 0.75.1. The row gives the oldest repair that the range misses, and its age since the publish.
+- A repair older than 3 days fails the gate (`REPAIR_LIMIT_DAYS`). A new MINOR with no repair gives a row, and it does not fail the gate.
+- `--holds <file>` gives the reason of a range that stays. A held row does not fail the gate, and the report shows its reason, its link and its last day.
+- The step of a row tells if the range misses a new MAJOR, a new MINOR or only a PATCH.
+- A `workspace:` specifier has no range in the repository. The command then reads the peer range of the latest published version, and the row has the note "on npm".
+- An exact range with a reason in `releaseTrain.keep` goes to the list "Kept on purpose". A commit on GitHub or a dist-tag goes to the list "Specifiers with no range".
+- `--gate` gives the exit code 1 for a repair over the limit with no hold, and for a fault of the holds.
+- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A run that compares no range fails too.
+- The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
+- `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
+
+The file `range-apps.json` lists the apps. Each entry has a `repo` and an optional `path`. The text `*` means each repository of the run, so the public file names no private app. An entry with no `path` means each `package.json` of the repository that is not on npm.
+
+```json
+{ "apps": [{ "repo": "*" }, { "repo": "name", "path": "packages/site" }] }
+```
+
+The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. A local run matches this hash only with the same `RELEASE_TRAIN_HASH_KEY`. The `ruling` is the link to the open item with the reason.
+
+The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, the histogram `release_train.procedure.duration` and the gauge `release_train.ranges` through the API of OpenTelemetry. The command starts no SDK, so it sends nothing by itself.
+
 ### The weekly measure
 
 The function `trainWeek` tells if the packages stay current. It takes the open and the merged pull requests of the train, and it reads no clock. It gives these numbers:

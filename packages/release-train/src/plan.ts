@@ -300,6 +300,16 @@ export function moveSets(packages: readonly string[], edges: readonly Pick<Edge,
   return sets;
 }
 
+/**
+ * This function gives a test for a second copy: an npm alias of a package that the same importer also has under its own
+ * name. An example is "geo-base": "npm:@ex/geo@0.3.1" next to "@ex/geo": "workspace:*". It holds an older version on
+ * purpose (the base arm of a bench).
+ */
+export function secondCopies(edges: readonly Edge[]): (e: Edge) => boolean {
+  const ownName = new Set(edges.filter((e) => !isAlias(e)).map((e) => `${e.from}|${e.to}`));
+  return (e) => isAlias(e) && ownName.has(`${e.from}|${e.to}`);
+}
+
 /** This function computes the plan from the graph. It keeps no state between runs. */
 export function plan(g: Graph): Plan {
   const warnings = [...g.warnings];
@@ -380,11 +390,8 @@ export function plan(g: Graph): Plan {
     }
   }
 
-  // 1c. A second copy: an npm alias of a package that the same importer also has under its own name, for example
-  // "geo-base": "npm:@ex/geo@0.3.1" next to "@ex/geo": "workspace:*". It holds an older version on purpose (the base
-  // arm of a bench), so the release train does not move it and it makes no cascade.
-  const ownName = new Set(g.edges.filter((e) => !isAlias(e)).map((e) => `${e.from}|${e.to}`));
-  const secondCopy = (e: Edge): boolean => isAlias(e) && ownName.has(`${e.from}|${e.to}`);
+  // 1c. The release train does not move a second copy, and a second copy makes no cascade.
+  const secondCopy = secondCopies(g.edges);
   // An exact registry range that its repository keeps (releaseTrain.keep). It does not change, so it starts no cascade.
   const keptEdge = (e: Edge): boolean => {
     const imp = importers.get(e.from);

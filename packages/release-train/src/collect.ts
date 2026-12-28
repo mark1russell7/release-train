@@ -47,6 +47,11 @@ export interface CollectOptions {
    * `modified` time is not the time here. Absent: the collector reads each full document.
    */
   npmTimes?: Readonly<Record<string, NpmTimes>>;
+  /**
+   * When this option is true, the collector reads no lockfile and no open pull request. The snapshots then have no resolved
+   * version. A command that needs only the ranges saves these reads.
+   */
+  manifestsOnly?: boolean;
   /** This number is the most repositories that the collector skips after a failed read. The default is `MAX_SKIPPED_REPOS`. */
   maxSkipped?: number;
 }
@@ -634,13 +639,13 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       snap.warnings.push(`${lockPath} could not be read.`);
     }
   };
-  await pool(withManifests, limit, (one) => orSkip(one.snap, () => readLock(one)));
+  if (opts.manifestsOnly !== true) await pool(withManifests, limit, (one) => orSkip(one.snap, () => readLock(one)));
   // A repository whose lockfile had no read has no resolved versions, so the plan does not get it.
   const snaps = withManifests.filter(({ snap }) => !skipped.has(snap.name));
   if (snaps.length === 0 && skipped.size > 0) throw new Error(`The run read no repository: ${skippedText(skipped.values())}`);
 
   // Phase 2b: the versions that the open pull requests set, so that the plan finds two pull requests with one version.
-  await pool(snaps, limit, async ({ snap }) => {
+  await pool(opts.manifestsOnly === true ? [] : snaps, limit, async ({ snap }) => {
     const folders = new Set(snap.manifests.filter((m) => typeof m.manifest.version === "string").map((m) => m.path));
     if (folders.size === 0) return;
     try {
