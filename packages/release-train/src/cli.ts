@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { readFirst } from "./first.ts";
 import { endWarnings, extensionFaults, holdsOfFile, readHolds } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
@@ -33,6 +34,7 @@ import { backfillTags, checkWriteWindow, defaultSince, ghCommand, tagRepos, tags
 import { formsOver, formsSummary, readTemplateForms } from "./summary-forms.ts";
 import { versionFixRun, versionFixSummary } from "./version-fix.ts";
 import { gitUpdater } from "./workspace.ts";
+import type { RunFn } from "./workspace.ts";
 import { RateStop, requestMeter } from "./meter.ts";
 import { keptGitHubFetch, keptSecretProblem, openTrainKept, sealTrainKept } from "./kept.ts";
 import type { KeptRun } from "./kept.ts";
@@ -118,7 +120,9 @@ export interface CliOptions {
   packageName?: string;
   /** `move-check`: the version on npm before the move. */
   from?: string;
-  /** `move-check`: the version on npm after the move, or the path of a tarball file. */
+  /** `report-move`: the folder of the checkout. The default is the folder of the shell. */
+  dir?: string;
+  /** `move-check`: the version on npm after the move, or the path of a tarball file. `report-move`: the new range of api-report. */
   to?: string;
   /** `move-check`: the repository after the move, as `owner/name`. */
   repo?: string;
@@ -199,6 +203,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     else if (a === "--package") o.packageName = value();
     else if (a === "--from") o.from = value();
     else if (a === "--to") o.to = value();
+    else if (a === "--dir") o.dir = value();
     else if (a === "--repo") o.repo = value();
     else if (a === "--allow-field") o.allowFields.push(value());
     else if (a === "--allow-file") o.allowFiles.push(value());
@@ -376,12 +381,14 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (o.command === "tags") return runTags(o);
   if (o.command === "lag") return runLag(o);
   if (o.command === "ranges") return runRanges(o);
+  if (o.command === "report-move") return runReportMove(o);
+  if (o.command === "report-list") return runReportList(o);
   if (o.command === "holds") return runHolds(o);
   if (o.command === "move-check") return runMoveCheck(o);
   if (o.command === "version-fix") return runVersionFix(o);
   if (o.command === "summary-forms") return runSummaryForms(o);
   if (o.command !== "plan" && o.command !== "apply") {
-    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "ranges", "holds", "move-check", "version-fix" and "summary-forms".\n`);
+    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "ranges", "report-move", "report-list", "holds", "move-check", "version-fix" and "summary-forms".\n`);
     return 2;
   }
   return o.command === "apply" ? runApply(o) : runPlan(o);
@@ -833,6 +840,65 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
     if (summaryFile) appendFileSync(summaryFile, summary);
     process.stdout.write(o.json ? json : summary);
     return o.gate && rangesOver(report) ? 1 : 0;
+  } catch (e) {
+    process.stderr.write(`${redact(e instanceof Error ? e.message : String(e))}\n`);
+    return 1;
+  }
+}
+
+/** The parts of `runReportMove` that a test replaces. */
+export interface ReportMoveCliDeps {
+  run?: RunFn;
+}
+
+/** This function starts the command `report-move`. It gives 1 for a failed move, for a repository that does not fit and for a finding. */
+export async function runReportMove(o: CliOptions, deps: ReportMoveCliDeps = {}): Promise<number> {
+  try {
+    const { callReportMove } = await import("./reports-procedure.ts");
+    const { REPORT_RANGE, reportMoveSummary } = await import("./report-move.ts");
+    const move = await callReportMove({ dir: resolve(o.dir ?? "."), range: o.to ?? REPORT_RANGE }, { ...(deps.run ? { run: deps.run } : {}), log: (line) => void process.stderr.write(`${line}\n`) });
+    const json = `${JSON.stringify(move, null, 2)}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    process.stdout.write(o.json ? json : `${reportMoveSummary(move)}\n`);
+    return (move.status === "moved" && move.findings.length === 0) || move.status === "already" ? 0 : 1;
+  } catch (e) {
+    process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+}
+
+/** This function starts the command `report-list`. With `--gate`, it gives 1 for an open repository and for a repository with no read. */
+export async function runReportList(o: CliOptions, deps: RangesCliDeps = {}): Promise<number> {
+  const key = runKey(o);
+  if (key === null) return 2;
+  const secrets = new Set<string>();
+  const redact = (text: string): string => (o.showPrivate ? text : redactNames(text, secrets, key));
+  try {
+    const { callReportList } = await import("./reports-procedure.ts");
+    const { FIRST_SEMVER, publicReports, reportsOpen, reportsSummary } = await import("./report-list.ts");
+    const list = await callReportList(
+      { owner: o.owner, target: o.to ?? FIRST_SEMVER, publicOnly: o.publicOnly },
+      {
+        accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        log: (line) => void process.stderr.write(`${redact(line)}\n`),
+        onRepos: (repos) => {
+          for (const repo of repos.filter((item) => item.private)) {
+            secrets.add(repo.name);
+            // A mask goes to stderr. A workflow can send stdout to a file, and that file must have no name.
+            if (process.env["GITHUB_ACTIONS"] === "true") process.stderr.write(`::add-mask::${repo.name}\n`);
+          }
+        },
+      },
+    );
+    const shown = o.showPrivate ? list : publicReports(list, key);
+    const json = `${redact(JSON.stringify(shown, null, 2))}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    const summary = `${redact(reportsSummary(shown))}\n`;
+    const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+    if (summaryFile) appendFileSync(summaryFile, summary);
+    process.stdout.write(o.json ? json : summary);
+    return o.gate && reportsOpen(list) ? 1 : 0;
   } catch (e) {
     process.stderr.write(`${redact(e instanceof Error ? e.message : String(e))}\n`);
     return 1;

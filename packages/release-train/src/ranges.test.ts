@@ -1,10 +1,7 @@
 // All repository and package names in these tests are made up. No test uses the network.
-import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { context, metrics, ROOT_CONTEXT, trace } from "@opentelemetry/api";
-import type { Context, ContextManager, MeterProvider, TracerProvider } from "@opentelemetry/api";
 import fc from "fast-check";
 import semver from "semver";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +15,8 @@ import type { Answers } from "./ranges.fixture.ts";
 import { readHolds } from "./holds.ts";
 import { missedRepair, publicRanges, rangeMisses, rangeReport, rangesOver, rangesSummary, rangeStep, readApps } from "./ranges.ts";
 import type { RangeInput, RangeReport } from "./ranges.ts";
+import { captureSignals } from "./fixtures/telemetry.ts";
+import type { Capture } from "./fixtures/telemetry.ts";
 import type { DepType, Manifest, NpmInfo, RepoSnapshot } from "./types.ts";
 
 const CORE = repo("core-repo", { "": { name: "@ex/core", version: "0.12.0" } });
@@ -391,61 +390,26 @@ describe("the command ranges", () => {
 });
 
 describe("the telemetry of the procedure", () => {
-  const spans: { name: string; attributes: Record<string, unknown>; status?: unknown; ended: boolean }[] = [];
-  const points: { metric: string; value: number; attributes: Record<string, unknown> }[] = [];
-
+  let capture: Capture;
   beforeEach(() => {
-    spans.length = 0;
-    points.length = 0;
-    const store = new AsyncLocalStorage<Context>();
-    const manager: ContextManager = {
-      active: () => store.getStore() ?? ROOT_CONTEXT,
-      with: (ctx, fn, self, ...rest) => store.run(ctx, () => fn.call(self as ThisParameterType<typeof fn>, ...rest)),
-      bind: (_ctx, target) => target,
-      enable: () => manager,
-      disable: () => manager,
-    };
-    const startSpan = (name: string): unknown => {
-      const span = { name, attributes: {} as Record<string, unknown>, ended: false } as (typeof spans)[number];
-      spans.push(span);
-      const api = {
-        spanContext: () => ({ traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: 1 }),
-        setAttribute: (key: string, value: unknown) => ((span.attributes[key] = value), api),
-        setAttributes: (more: Record<string, unknown>) => (Object.assign(span.attributes, more), api),
-        setStatus: (status: unknown) => ((span.status = status), api),
-        addEvent: () => api,
-        recordException: () => undefined,
-        updateName: () => api,
-        isRecording: () => true,
-        end: () => void (span.ended = true),
-      };
-      return api;
-    };
-    const record = (metric: string) => ({ record: (value: number, attributes: Record<string, unknown> = {}) => void points.push({ metric, value, attributes }) });
-    context.setGlobalContextManager(manager);
-    trace.setGlobalTracerProvider({ getTracer: () => ({ startSpan }) } as unknown as TracerProvider);
-    metrics.setGlobalMeterProvider({ getMeter: () => ({ createGauge: record, createHistogram: record }) } as unknown as MeterProvider);
+    capture = captureSignals();
   });
-  afterEach(() => {
-    context.disable();
-    trace.disable();
-    metrics.disable();
-  });
+  afterEach(() => capture.stop());
   const call = (fetch: ReturnType<typeof answers>): Promise<RangeReport> =>
     callRanges({ owner: "example-owner", publicOnly: true, now: NOW.toISOString(), apps: [], holds: { holds: [], faults: [] } }, { accounts: runAccounts("example-owner", "example-token"), fetch });
 
   it("makes one span with the counts, a gauge for each state and a duration", async () => {
     await call(answers({ repos: [CORE, withRange("^0.11.1")], npm: { "@ex/core": core, "@ex/user": user } }));
-    expect(spans).toHaveLength(1);
-    expect(spans[0]).toMatchObject({ ended: true, attributes: { "release_train.ranges.compared": 1, "release_train.ranges.missed": 1, "release_train.ranges.over": 0, "release_train.ranges.unread": 0, "release_train.ranges.pass": true } });
-    expect(spans[0]?.name).toContain("train.ranges");
-    expect(points.filter((p) => p.metric === "release_train.ranges").map((p) => [p.attributes["state"], p.value])).toEqual([["compared", 1], ["missed", 1], ["over", 0], ["unread", 0]]);
-    expect(points.filter((p) => p.metric === "release_train.procedure.duration")).toMatchObject([{ attributes: { "rpc.method": "train.ranges", outcome: "ok" } }]);
+    expect(capture.spans).toHaveLength(1);
+    expect(capture.spans[0]).toMatchObject({ ended: true, attributes: { "release_train.ranges.compared": 1, "release_train.ranges.missed": 1, "release_train.ranges.over": 0, "release_train.ranges.unread": 0, "release_train.ranges.pass": true } });
+    expect(capture.spans[0]?.name).toContain("train.ranges");
+    expect(capture.points.filter((p) => p.metric === "release_train.ranges").map((p) => [p.attributes["state"], p.value])).toEqual([["compared", 1], ["missed", 1], ["over", 0], ["unread", 0]]);
+    expect(capture.points.filter((p) => p.metric === "release_train.procedure.duration")).toMatchObject([{ attributes: { "rpc.method": "train.ranges", outcome: "ok" } }]);
   });
 
   it("gives a failed call the outcome error", async () => {
     await expect(call(async () => new Response("{}", { status: 401 }))).rejects.toThrow("401");
-    expect(spans[0]).toMatchObject({ ended: true, status: { code: 2 } });
-    expect(points).toMatchObject([{ metric: "release_train.procedure.duration", attributes: { outcome: "error" } }]);
+    expect(capture.spans[0]).toMatchObject({ ended: true, status: { code: 2 } });
+    expect(capture.points).toMatchObject([{ metric: "release_train.procedure.duration", attributes: { outcome: "error" } }]);
   });
 });

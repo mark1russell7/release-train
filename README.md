@@ -513,6 +513,47 @@ The file `range-holds.json` has the format of `lag-holds.json`, and each hold ne
 
 The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, the histogram `release_train.procedure.duration` and the gauge `release_train.ranges` through the API of OpenTelemetry. The command starts no SDK, so it sends nothing by itself.
 
+### The move of api-report
+
+The shared CI has a step that compares the version bump of a pull request with its API change. The step starts `api-report semver`, and api-report has this command since 0.7.0. A new version also writes each report in a new form. So a raise of the range alone fails the check of the reports.
+
+```sh
+node packages/release-train/src/bin.ts report-list
+node packages/release-train/src/bin.ts report-move --dir ../some-checkout
+```
+
+`report-list` reads the lockfile of each repository on its default branch. It lists each repository with a version below 0.7.0. The table also tells what the step does at the pinned commit of the shared CI:
+
+- `fails`: the step fails from the day in the table. The step reads only the exit code of an old api-report.
+- `notice`: the step gives a notice and no check.
+- `skipped`: the repository gives the shared CI a list of scripts with no `check:api`, so the step does not start. A new api-report does not change that.
+- `absent`: the pinned commit has no such step.
+
+`--gate` gives the exit code 1 for an open repository and for a repository with no read. The options `--public-only`, `--also-owner`, `--show-private`, `--json` and `--out <file>` work as in the command `ranges`.
+
+`report-move` moves one checkout with no changes. It makes no commit, and it changes no code of a package:
+
+1. It writes the range `^0.7.3` in each `package.json` that names api-report. `--to <range>` gives another range.
+2. It updates the lockfile with the version of pnpm or npm that the repository names. Another version stops the move.
+3. It builds the packages and writes the reports, with the steps that the train uses for an update of api-report.
+4. It restores each tracked file that the build changed, and it names each one.
+5. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
+6. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
+
+The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
+
+A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
+
+The command does not move these repositories. The output gives the reason, and the checkout stays as it was:
+
+- the repository of api-report itself
+- a repository with a specifier that is no version range, for example `catalog:`
+- a repository whose root `package.json` does not name api-report, or does not name the version of its package manager
+
+The pull request of the move changes the key of each export. The step of the version bump reads that as a break, so the step warns before its day and fails from it. Merge each move before that day.
+
+The commands are the command lines of the procedures `train.reports.move` and `train.reports.list` (`reports-procedure.ts`). Each call makes a span, the histogram `release_train.procedure.duration` and log records in its trace. A move makes one span for each command, and it counts the moves by status and the findings. A list gives the gauge `release_train.report_repositories` for each state.
+
 ### The weekly measure
 
 The function `trainWeek` tells if the packages stay current. It takes the open and the merged pull requests of the train, and it reads no clock. It gives these numbers:
