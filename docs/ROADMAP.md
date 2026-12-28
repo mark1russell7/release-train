@@ -52,3 +52,4 @@ This file gives the items of the release train and their status. The Status page
 | RT45 | The command `ranges` reads the normal dependencies of each app too. A repair that a range misses for more than 3 days fails the gate, and a hold gives the reason of a range that stays | In progress | |
 | RT46 | The command `ranges` writes its log and its errors as records with the trace, through `@mark1russell7/otel-ts`. Its telemetry test uses the shared capture of `@mark1russell7/rigor-testkit`. The lockfile has neither package yet | Planned | |
 | RT47 | The template sync writes the line that passes the secret `CONVENTIONS_PRIVATE_NAMES` to the shared CI, in each caller of a public repository. A read of 2026-12-28 found no old pin, and 66 calls in 62 repositories with no line | In progress | |
+| RT48 | The template sync is a procedure, as `train.ranges` is. Each run gives a span, and a count of each rule and state, with no name of a private repository | Planned | |

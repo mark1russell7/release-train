@@ -71,11 +71,20 @@ describe("passSecret", () => {
   });
 
   it("asks for a hand for a form that it cannot change safely", async () => {
-    for (const text of [caller(NEW, "    secrets: {}"), caller(NEW, "    secrets: { OTHER: x }"), caller(NEW, "    secrets: other"), `jobs:\n  ci: { uses: "${CALL}${NEW}" }\n`]) {
+    for (const text of [caller(NEW, "    secrets: {}"), caller(NEW, "    secrets: { OTHER: x }"), caller(NEW, "    secrets: other"), caller(NEW, "    secrets: ~"), caller(NEW, "    secrets: null"), `jobs:\n  ci: { uses: "${CALL}${NEW}" }\n`]) {
       expect(await pass(text)).toMatchObject({ text, added: [], stays: [{ job: "ci", kind: "form" }] });
     }
     const broken = `jobs:\n  ci:\n    uses: ${CALL}${NEW}\n   x: [\n`;
     expect(await pass(broken)).toMatchObject({ text: broken, added: [], stays: [{ kind: "form", reason: "the file does not parse as YAML" }] });
+  });
+
+  it("asks for a hand in a file that starts only as a called workflow, because its own caller must pass the secret too", async () => {
+    for (const on of ["on: workflow_call", "on: [workflow_call]", "on:\n  workflow_call:\n    inputs: {}"]) {
+      const text = `${on}\n${caller(NEW)}`;
+      expect(await pass(text)).toMatchObject({ text, added: [], stays: [{ job: "ci", kind: "form", reason: expect.stringContaining("its own caller") }] });
+    }
+    // The ci.yml of a repository also starts on a pull request, and release.yml starts it as a called workflow
+    expect((await pass(`on:\n  pull_request:\n  workflow_call:\n${caller(NEW)}`)).added).toEqual(["ci"]);
   });
 
   it("only inserts lines, one time, for each indent, line end and block (property)", async () => {

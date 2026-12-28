@@ -563,7 +563,7 @@ The template sync keeps the files from the repository `template` current in each
   - A job with no `secrets` gets the block after its `uses` line. A job with a block gets one more line at the end of the block. Each other line of the file stays.
   - A job that passes the secret, by name or with `secrets: inherit`, does not change.
   - GitHub refuses a call that passes a secret which the called workflow does not declare. So the rule reads `reusable-ci.yml` at the pinned commit. With an old pin, the line comes in the same pull request as the move of the pin. When the pin does not move, the line waits too, and "Changes that wait" names the job and the old pin.
-  - A form that the rule cannot change safely goes under "Needs a hand". An example is `secrets: {}`.
+  - A form that the rule cannot change safely goes under "Needs a hand". Examples are `secrets: {}`, and a file that starts only as a called workflow: its own caller must pass the secret too.
   - The rule reads and writes only the name of the secret. The owner sets its value in each repository. With no value, the step shows "no read" and passes.
 - `setup-pnpm`: each step `pnpm/action-setup` in `.github/workflows/` becomes the shared action `setup-pnpm` of the template, at the commit of the pins (`src/setup-pnpm.ts`). The shared action starts the pnpm that it installs, and it tries one more time.
   - The rule deletes `run_install: false`, and a `version` that agrees with the field `packageManager`. It renames `package_json_file` to `package-json-file`.

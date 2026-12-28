@@ -9,7 +9,7 @@
  * This module finds the jobs in the YAML nodes, and only inserts text, so each other line and each comment stays. It
  * handles only the name of a secret, not its value. It imports nothing from `sync.ts`, so `sync.ts` can import it.
  */
-import { isMap, isScalar, LineCounter, parseDocument, type YAMLMap } from "yaml";
+import { isMap, isScalar, isSeq, LineCounter, parseDocument, type YAMLMap } from "yaml";
 import { pairOf } from "./setup-pnpm.ts";
 
 /** The secret with the private name list of the shared CI (`CI.md` of the template). */
@@ -61,6 +61,17 @@ export function declaresSecret(text: string, secret: string): boolean {
   return isMap(secrets) && pairOf(secrets, secret) !== undefined;
 }
 
+/**
+ * This function tells if a workflow starts only as a called workflow. Its secrets are then only the ones that its own
+ * caller passes, so a line in this file alone gives an empty value.
+ */
+function onlyCalled(root: unknown): boolean {
+  const on = isMap(root) ? pairOf(root, "on")?.value : undefined;
+  if (isMap(on)) return on.items.length === 1 && pairOf(on, "workflow_call") !== undefined;
+  const names = isSeq(on) ? on.items : [on];
+  return names.length === 1 && isScalar(names[0]) && names[0].value === "workflow_call";
+}
+
 /** This function gives the end of a node in the text, or undefined for a node with no place. */
 function endOf(node: unknown): number | undefined {
   return (node as { range?: readonly number[] | null } | null | undefined)?.range?.[1];
@@ -95,7 +106,8 @@ function insertionOf(text: string, job: YAMLMap, name: { readonly indent: number
   if (pair === undefined) return { at: lineEnd(text, uses), lines: [`${" ".repeat(indent)}secrets:`, `${inner}${line}`] };
   const block = pair.value;
   if (isScalar(block) && block.value === "inherit") return null;
-  if (block === null || (isScalar(block) && block.value === null)) {
+  // An empty key has a null with no text. A null with a text (`~`) cannot have a line below it.
+  if (block === null || (isScalar(block) && block.value === null && !block.source)) {
     const key = endOf(pair.key);
     return key === undefined ? "its key `secrets` has no place in the text" : { at: lineEnd(text, key), lines: [`${inner}${line}`] };
   }
@@ -123,6 +135,7 @@ export async function passSecret({ text, secret, call, declares }: CallerSecretI
   if (doc.errors.length > 0) return { text, added: [], stays: [{ job: "", kind: "form", ref: "", reason: "the file does not parse as YAML" }] };
   const columnOf = (offset: number): number => counter.linePos(offset).col - 1;
   const jobs = isMap(doc.contents) ? pairOf(doc.contents, "jobs")?.value : undefined;
+  const nested = onlyCalled(doc.contents);
   const added: string[] = [];
   const stays: CallerSecretStay[] = [];
   const insertions: Insertion[] = [];
@@ -136,6 +149,7 @@ export async function passSecret({ text, secret, call, declares }: CallerSecretI
     const declared = await declares(ref);
     if (declared === null) stays.push({ job: name, kind: "no-read", ref, reason: "the called workflow is not known" });
     else if (!declared) stays.push({ job: name, kind: "old-pin", ref, reason: "the called workflow does not declare the secret" });
+    else if (nested) stays.push({ job: name, kind: "form", ref, reason: "the file starts only as a called workflow, so its own caller must pass the secret too" });
     else if (typeof insertion === "string") stays.push({ job: name, kind: "form", ref, reason: insertion });
     else {
       insertions.push(insertion);
