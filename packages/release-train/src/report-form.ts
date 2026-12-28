@@ -213,7 +213,7 @@ export interface ReportChange {
 export interface ReportComparison {
   /** True when the old report and the new report have different forms. */
   readonly formMoved: boolean;
-  /** The numbers of the lines of the new report that only the form changed. */
+  /** The numbers of the lines of the new report that only the form or the white space changed. */
   readonly formLines: readonly number[];
   /** The lines that name a real change. */
   readonly realLines: readonly RealLine[];
@@ -256,13 +256,39 @@ function ambientChanges(base: ReportParts, head: ReportParts): ReportChange[] {
   return changes;
 }
 
+/** A string, or white space outside a string. The first group is the string. */
+const SPACE = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\s+/g;
+
+/** A character of a word. White space between two words has a meaning, and white space next to a mark has none. */
+const WORD = /[\w$\u0080-\uffff]/;
+
+/** This function gives the text of a declaration with no white space that has no meaning. A text with a template stays as it is. */
+function tight(text: string): string {
+  if (text.includes("`")) return text;
+  return text.replace(SPACE, (found, string: string | undefined, at: number) => string ?? (WORD.test(text.charAt(at - 1)) && WORD.test(text.charAt(at + found.length)) ? " " : ""));
+}
+
+/**
+ * This function gives the report `base` with the white space of the report `head`, in each declaration that has no other
+ * difference. A comment in a source file leaves a space in a report, so a new comment changes a line and no API.
+ */
+function withSpaces(base: string, head: string): string {
+  const next = partsOf(head).declarations;
+  let result = base;
+  for (const [key, text] of partsOf(base).declarations) {
+    const other = next.get(key);
+    if (other !== undefined && other !== text && tight(other) === tight(text)) result = result.replace(`\n### ${key}\n${text}`, () => `\n### ${key}\n${other}`);
+  }
+  return result;
+}
+
 /**
  * This function compares the committed report of a package with its new report. It writes the two reports in one form, so
- * a line that only the form changed is not a real change. A caller that finds a real change has a change of the public API.
+ * a line that only the form or the white space changed is not a real change. A caller that finds a real change has a change of the public API.
  */
 export function compareReports(before: string, after: string): ReportComparison {
-  const base = canonicalReport(before);
   const head = canonicalReport(after);
+  const base = withSpaces(canonicalReport(before), head);
   const linesOf = (text: string): string[] => text.replace(/\r\n/g, "\n").split("\n");
   const realLines = changedLines(diffLines(linesOf(base), linesOf(head)));
   const realAdded = new Set(realLines.filter((line) => line.sign === "+").map((line) => line.line));

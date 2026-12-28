@@ -248,6 +248,7 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       }
     }
     if (named === 0) throw new Stop("unfit", "no package.json file of the checkout names api-report");
+    if (DEP_TYPES.every((type) => manifestAt(root)[type]?.[API_REPORT_PACKAGE] === undefined)) throw new Stop("unfit", "the root package.json does not name api-report, so the command does not start there. A package uses it as a library, and its own tests hold that use");
     const before = resolvedOf(kind, readFileSync(join(dir, lockfile), "utf8"));
     state.from = lockedReports(before);
     state.to = state.from;

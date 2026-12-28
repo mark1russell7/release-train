@@ -185,6 +185,14 @@ describe("a checkout that the tool does not move", () => {
     expect(await move(runner().run)).toMatchObject({ status: "unfit", reason: expect.stringContaining("no package.json") });
   });
 
+  it("does not move a repository that uses api-report only as a library of one package", async () => {
+    await repository({ more: { "packages/site/package.json": JSON.stringify({ name: "@ex/site", dependencies: { [DEP]: "^0.5.3" } }) } });
+    put("package.json", read("package.json").replace(`"${DEP}": "^0.5.3",`, ""));
+    await git("commit", "-q", "-a", "-m", "library");
+    expect(await move(runner().run)).toMatchObject({ status: "unfit", reason: expect.stringContaining("the root package.json does not name api-report"), ranges: [] });
+    expect(await unchanged()).toBe("");
+  });
+
   it("tells that each range has the version", async () => {
     await repository({ range: "^0.7.3" });
     const { run, calls } = runner();

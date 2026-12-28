@@ -540,7 +540,15 @@ node packages/release-train/src/bin.ts report-move --dir ../some-checkout
 5. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
 6. It runs `api-report check` with the arguments of the script `check:api`.
 
-The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. Each other line is a real change of the public API. A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
+The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
+
+A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
+
+The command does not move these repositories. The output gives the reason, and the checkout stays as it was:
+
+- the repository of api-report itself
+- a repository with a specifier that is no version range, for example `catalog:`
+- a repository whose root `package.json` does not name api-report, or does not name the version of its package manager
 
 The pull request of the move changes the key of each export. The step of the version bump reads that as a break, so the step warns before its day and fails from it. Merge each move before that day.
 

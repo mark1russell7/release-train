@@ -99,6 +99,26 @@ describe("the comparison of two reports", () => {
     ]);
   });
 
+  it("gives no finding for the space that a new comment leaves in a declaration", () => {
+    // A comment before each member of a union gave these two texts, in a report that its CI did not check
+    const report = (key: string, text: string): string => `# The public API of a\n\n## . (dist/index.d.ts): names\n\ntype Site: ${key}\n\n## Declarations\n\n### ${key}\n${text}\n`;
+    const before = report("dist/index.d.ts#Site", 'type Site = {\n  readonly t: "a | b";\n} | {\n  readonly t: "c";\n};');
+    const spaces = report(".#Site", 'type Site =\n{\n  readonly t: "a | b";\n} |   {\n  readonly t: "c";\n};');
+    expect(compareReports(before, spaces)).toMatchObject({ formMoved: true, realLines: [], changes: [] });
+    expect(compareReports(before, spaces.replace("a | b", "a |  b")).changes).toEqual([{ change: "changed", subpath: ".", name: "Site" }]);
+    expect(compareReports(before, spaces.replace("readonly t", "readonlyt")).changes).toEqual([{ change: "changed", subpath: ".", name: "Site" }]);
+  });
+
+  it("reads white space next to a mark as no change, and no other text", () => {
+    fc.assert(fc.property(generated, fc.infiniteStream(fc.constantFrom("", " ", "\n", "  ")), (g, spaces) => {
+      const after = newReport(withPlant(g, {}));
+      const at = after.indexOf("### .#Planted\n");
+      const spaced = `${after.slice(0, at)}${after.slice(at).replace(/ = |;/, (mark) => `${spaces.next().value}${mark}${spaces.next().value}`.replace(/\n+$/, ""))}`;
+      expect(compareReports(oldReport(withPlant(g, {})), spaced).changes).toEqual([]);
+      expect(compareReports(oldReport(withPlant(g, { value: 8 })), spaced).changes).toEqual([{ change: "changed", subpath: ".", name: "Planted" }]);
+    }), RUNS);
+  });
+
   it("gives a change with no name for a line outside the names", () => {
     const text = "# The public API of a\n\n## ./data.json: no declaration file\n\nfile ./data.json: data.json\n";
     expect(compareReports(text, text.replace(": data.json", ": other.json"))).toMatchObject({ changes: [{ change: "changed", subpath: "", name: "" }], formMoved: false });
