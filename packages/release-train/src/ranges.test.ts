@@ -15,8 +15,8 @@ import type { Answers } from "./ranges.fixture.ts";
 import { readHolds } from "./holds.ts";
 import { missedRepair, publicRanges, rangeMisses, rangeReport, rangesOver, rangesSummary, rangeStep, readApps } from "./ranges.ts";
 import type { RangeInput, RangeReport } from "./ranges.ts";
-import { captureSignals } from "./telemetry.fixture.ts";
-import type { Capture } from "./telemetry.fixture.ts";
+import { captureSignals } from "./fixtures/telemetry.ts";
+import type { Capture } from "./fixtures/telemetry.ts";
 import type { DepType, Manifest, NpmInfo, RepoSnapshot } from "./types.ts";
 
 const CORE = repo("core-repo", { "": { name: "@ex/core", version: "0.12.0" } });

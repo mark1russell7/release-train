@@ -7,8 +7,8 @@ import { runAccounts } from "./accounts.ts";
 import { parseArgs, runReportMove } from "./cli.ts";
 import { REPORT_RANGE } from "./report-move.ts";
 import { callReportList, callReportMove } from "./reports-procedure.ts";
-import { captureSignals } from "./telemetry.fixture.ts";
-import type { Capture } from "./telemetry.fixture.ts";
+import { captureSignals } from "./fixtures/telemetry.ts";
+import type { Capture } from "./fixtures/telemetry.ts";
 import type { RunFn } from "./workspace.ts";
 
 const REPORT = "test/api/public-api.txt";
