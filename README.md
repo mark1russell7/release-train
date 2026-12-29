@@ -504,7 +504,7 @@ The command reads the `package.json` files on GitHub and the versions on npm. It
 - `--gate` gives the exit code 1 for a repair over the limit with no hold, and for a fault of the holds.
 - It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A `package.json` that does not parse and lost change notes are such parts too. A run that compares no range fails too.
 - `--kept <file>` keeps the answers of GitHub and npm for the next run, with a seal from `RELEASE_TRAIN_KEPT_KEY`. The next run then reads only what changed.
-- `--max-requests <n>` is the most requests of the run, to GitHub and npm together. The default is 3,000. A run over the limit stops with the exit code 1 and no report.
+- `--max-requests <n>` is the most requests of the run, to GitHub and npm together. The default is 4,000. A run over the limit stops with the exit code 1 and no report.
 - `--rate-need`, `--rate-part` and `--rate-wait` work as in the command `apply`, but the default need is 0. The run then waits only for a spent rate limit.
 - The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
 - `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
