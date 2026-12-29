@@ -542,6 +542,8 @@ node packages/release-train/src/bin.ts report-move --dir ../some-checkout
 
 The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
 
+The table gives two counts for each report. The lines of the form are the new lines that the old report does not have. A real change stays in its own column, also when a line only moves.
+
 A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
 
 The command does not move these repositories. The output gives the reason, and the checkout stays as it was:

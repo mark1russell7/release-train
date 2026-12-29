@@ -80,6 +80,19 @@ describe("the comparison of two reports", () => {
     }), RUNS);
   });
 
+  it("counts only the lines that the form changed, also in a report with more changed lines than the limit of diffLines", () => {
+    // The home replaces the whole text above 2,000 changes. Each name here changes two lines: its row and its heading.
+    const names = Array.from({ length: 1500 }, (_, at) => `N${String(at).padStart(4, "0")}`);
+    const rows = names.map((name) => `${name}: dist/index.d.ts#${name}`);
+    const declared = names.map((name) => `### dist/index.d.ts#${name}\nexport declare const ${name}: 1;\n`);
+    const before = `# The public API of a\n\n## . (dist/index.d.ts): names\n\n${rows.join("\n")}\n\n## Declarations\n\n${declared.join("\n")}`;
+    const after = canonicalReport(before);
+    const result = compareReports(before, after);
+    const lines = after.split("\n");
+    expect(result.realLines).toEqual([]);
+    expect(result.formLines.map((line) => lines[line - 1])).toEqual([...names.map((name) => `${name}: .#${name}`), ...names.map((name) => `### .#${name}`)]);
+  });
+
   it("names a changed declaration of a chunk and of a namespace by its export", () => {
     const at = (value: number): Generated => ({ declared: [{ name: "Alpha", file: "one", shape: "type", value, hex: true, chunkRef: true }, { name: "Beta", file: "tools", shape: "function", value, hex: true, chunkRef: false }], shared: { Alpha: [{ entry: "svg", alias: "zeta", typeOnly: true }] }, ambient: [], spaces: ["index"], external: [] });
     expect(compareReports(oldReport(at(16)), newReport(at(16))).changes).toEqual([]);
