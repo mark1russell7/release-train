@@ -31,7 +31,7 @@ function gitHubOf(page: (search: Search) => { prs: TrainPrTimes[]; next?: string
     searches.push(search);
     const answer = page(search);
     if (typeof answer === "string") return new Response(JSON.stringify({ data: null, errors: [{ message: answer }] }));
-    return new Response(JSON.stringify({ data: { search: { pageInfo: { hasNextPage: answer.next !== undefined, endCursor: answer.next ?? null }, nodes: answer.prs } } }));
+    return new Response(JSON.stringify({ data: { search: { issueCount: answer.prs.length, pageInfo: { hasNextPage: answer.next !== undefined, endCursor: answer.next ?? null }, nodes: answer.prs } } }));
   };
 }
 
@@ -81,11 +81,11 @@ describe("measureTrainWeek", () => {
 });
 
 describe("searchTrainPrs", () => {
-  const client = (pages: { prs: TrainPrTimes[]; next: boolean }[], asked: unknown[] = []) => ({
+  const client = (pages: { prs: TrainPrTimes[]; next: boolean }[], asked: unknown[] = [], issueCount = pages.length) => ({
     graphql: async <T>(_query: string, variables: Record<string, unknown>): Promise<{ data: T | null; errors: string[] }> => {
       const page = pages[asked.length % pages.length]!;
       asked.push(variables["after"]);
-      return { data: { search: { pageInfo: { hasNextPage: page.next, endCursor: `c${asked.length}` }, nodes: page.prs } } as T, errors: [] };
+      return { data: { search: { issueCount, pageInfo: { hasNextPage: page.next, endCursor: `c${asked.length}` }, nodes: page.prs } } as T, errors: [] };
     },
   });
 
@@ -100,6 +100,14 @@ describe("searchTrainPrs", () => {
     const asked: unknown[] = [];
     const found = await searchTrainPrs(client([{ prs: [pr("a", 1)], next: true }], asked), { account: "o", state: "open" });
     expect([found.complete, found.prs.length, asked.length]).toEqual([false, 10, 10]);
+  });
+
+  it("tells that there are more when the search counts more results than its pages hold", async () => {
+    // The search of GitHub ends at 1000 results. Its last page has no next page, also when more pull requests match.
+    const pages = Array.from({ length: 10 }, (_, page) => ({ prs: Array.from({ length: 100 }, () => pr("a", 1)), next: page < 9 }));
+    const search = { account: "o", state: "merged" } as const;
+    expect(await searchTrainPrs(client(pages, [], 1300), search)).toMatchObject({ complete: false, prs: { length: 1000 } });
+    expect(await searchTrainPrs(client(pages, [], 1000), search)).toMatchObject({ complete: true, prs: { length: 1000 } });
   });
 
   it("puts the state, the account, the label, the time and the public limit into the search", () => {
@@ -123,6 +131,15 @@ describe("train.week", () => {
       ["example-owner", true, false],
       ["example-other", false, true],
       ["example-other", false, true],
+    ]);
+  });
+
+  it("asks for the open pull requests of all time, and for the merges of the last seven days", async () => {
+    const searches: Search[] = [];
+    await callWeek(input, { accounts, fetch: gitHubOf(() => ({ prs: [] }), searches) });
+    expect(searches.map(({ q }) => q)).toEqual([
+      "is:pr is:open user:example-owner label:release-train",
+      "is:pr is:merged user:example-owner label:release-train merged:>=2026-12-15T12:00:00Z",
     ]);
   });
 

@@ -49,17 +49,22 @@ export async function measureTrainWeek(input: { readonly accounts: readonly stri
 /** The GraphQL query of one page of the search. */
 export const TRAIN_PRS_QUERY = `query($q: String!, $after: String) {
   search(type: ISSUE, first: 100, query: $q, after: $after) {
+    issueCount
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest { createdAt mergedAt repository { nameWithOwner } } }
   }
 }`;
 
-/** The search of GitHub gives at most 1000 results, so more pages give nothing. */
+/** The search of GitHub gives at most 1000 results, so more pages give nothing. `issueCount` has all matches, also those after 1000. */
 const MAX_PAGES = 10;
 
 /** The answer of `TRAIN_PRS_QUERY`. */
 interface SearchAnswer {
-  readonly search: { readonly pageInfo: { readonly hasNextPage: boolean; readonly endCursor: string | null }; readonly nodes: readonly (TrainPrTimes | null)[] } | null;
+  readonly search: {
+    readonly issueCount: number;
+    readonly pageInfo: { readonly hasNextPage: boolean; readonly endCursor: string | null };
+    readonly nodes: readonly (TrainPrTimes | null)[];
+  } | null;
 }
 
 /** The options of one search. */
@@ -84,17 +89,22 @@ export function trainPrsSearch(search: TrainPrSearch): string {
   ].join(" ");
 }
 
-/** This function reads the pull requests of the train in one account, page by page. It throws for an answer with an error or with no data. */
+/**
+ * This function reads the pull requests of the train in one account, page by page. It throws for an answer with an error or
+ * with no data. The read is complete only when the pages hold as many results as the search counts.
+ */
 export async function searchTrainPrs(gh: Pick<GitHub, "graphql">, search: TrainPrSearch): Promise<MergedPrs> {
   const q = trainPrsSearch(search);
   const prs: TrainPrTimes[] = [];
+  let results = 0;
   let after: string | null = null;
   for (let page = 0; page < MAX_PAGES; page++) {
     const { data, errors }: { data: SearchAnswer | null; errors: string[] } = await gh.graphql<SearchAnswer>(TRAIN_PRS_QUERY, { q, after }, search.account);
     const found: SearchAnswer["search"] = data?.search ?? null;
     if (errors.length > 0 || found === null) throw new Error(`GitHub did not give the ${search.state} pull requests of the train: ${errors[0] ?? "the answer has no data"}.`);
     prs.push(...found.nodes.filter((node) => node !== null));
-    if (!found.pageInfo.hasNextPage) return { prs, complete: true };
+    results += found.nodes.length;
+    if (!found.pageInfo.hasNextPage) return { prs, complete: results >= found.issueCount };
     after = found.pageInfo.endCursor;
   }
   return { prs, complete: false };
