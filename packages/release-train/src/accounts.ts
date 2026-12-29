@@ -1,3 +1,5 @@
+import { isUnderBase, withoutEndSlash } from "@mark1russell7/files/url-path";
+
 /**
  * The GitHub accounts of a run of the train. The home account has the template, the npm scope and the App of the train.
  * The other accounts have only repositories. The name of a repository is its key in each account, so a name is in one
@@ -125,9 +127,8 @@ export function accountOfPath(url: string, ids: ReadonlyMap<number, string> = ne
       return null;
     }
     // The origins must be equal: a host whose name starts with the text of the API host is a different host.
-    const prefix = base.pathname.replace(/\/+$/, "");
-    if (u.origin !== base.origin || (u.pathname !== prefix && !u.pathname.startsWith(`${prefix}/`))) return null;
-    rest = `${u.pathname.slice(prefix.length)}${u.search}`;
+    if (u.origin !== base.origin || !isUnderBase(u.pathname, base.pathname)) return null;
+    rest = `${u.pathname.slice(withoutEndSlash(base.pathname).length)}${u.search}`;
   }
   const q = rest.indexOf("?");
   const path = q < 0 ? rest : rest.slice(0, q);

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs, runApply, summary } from "./cli.ts";
+import { withoutEndSlash } from "@mark1russell7/files/url-path";
 import { retryAfterDelay, type Clock } from "@mark1russell7/service";
 import { collect, HttpError, listRepos, manifestFolder, MAX_SKIPPED_REPOS, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
 import type { FetchFn, GhRepo, PageRead } from "./collect.ts";
@@ -15,6 +16,9 @@ import { RateStop } from "./meter.ts";
 import { NetworkError, networkReason } from "./network-error.ts";
 import { keptStore } from "polite-crawler/api";
 import { buildGraph, publicView } from "./graph.ts";
+import { accountOfPath } from "./accounts.ts";
+import { routeTemplate } from "./meter.ts";
+import { repositoryOf } from "./move.ts";
 import { matchWorkspaces, parseNpmLock, parsePnpmLock, parseSpec } from "./parse.ts";
 import { plan } from "./plan.ts";
 import { addProgress, checkState } from "./progress.ts";
@@ -171,7 +175,7 @@ describe("parse", () => {
   });
 });
 
-/** The copy of release-train 0.2.9, word for word: the reference of the move to `globToRegExp` of conventions. */
+/** The copy of release-train 0.2.9, word for word: the reference of the move to `globToRegExp` of `@mark1russell7/files`. */
 function copyGlobToRegExp(glob: string): RegExp {
   const start = glob.startsWith("./") ? 2 : 0;
   let end = glob.length;
@@ -197,18 +201,19 @@ function copyGlobToRegExp(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-describe("the workspace globs of conventions and the copy of release-train 0.2.9", () => {
+describe("the workspace globs of the home and the copy of release-train 0.2.9", () => {
   const globs = [
     "packages/*", "packages/**", "apps/*", "./packages/*", "packages/*/", "./packages/**/", "**", "**/*",
     "packages/*/*", "tools/?x", "packages/a.b", "packages/(x)", "packages/{a,b}", "docs", "packages/**/test", "**/test/**",
+    "packages/[ab]", "/", "",
   ];
   const paths = [
     "packages", "packages/a", "packages/a/b", "packages/a/b/c", "apps/web", "apps", "tools/ax", "tools/abx", "packages/a.b",
-    "packages/aXb", "packages/(x)", "packages/b", "packages/{a,b}", "docs", "docs/x", "packages/a/test",
+    "packages/aXb", "packages/(x)", "packages/b", "packages/{a,b}", "packages/[ab]", "docs", "docs/x", "packages/a/test",
     "packages/test", "x/test/y", "test", "test/a",
   ];
 
-  it("agree on each pair of a glob and a path, except the three forms where conventions reads the glob as pnpm does", () => {
+  it("agree on each pair of a glob and a path, except the four forms where the home reads the glob as pnpm does", () => {
     const differ: string[] = [];
     let same = 0;
     for (const glob of globs) {
@@ -230,8 +235,54 @@ describe("the workspace globs of conventions and the copy of release-train 0.2.9
       "**/test/** packages/a/test true",
       "**/test/** packages/test true",
       "**/test/** test true",
+      // `[ab]` is one character of the set, not the text "[ab]"
+      "packages/[ab] packages/a true",
+      "packages/[ab] packages/b true",
+      "packages/[ab] packages/[ab] false",
     ]);
-    expect(same).toBe(globs.length * paths.length - 8);
+    expect(same).toBe(globs.length * paths.length - 11);
+  });
+});
+
+/** The function of release-train before the move to `withoutEndSlash` of `@mark1russell7/files`, word for word. */
+function copyWithoutEndSlashes(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === "/") end -= 1;
+  return text.slice(0, end);
+}
+
+/** The path of a URL after the path of the base, or null, as `accountOfPath` and `routeTemplate` had it before the move, word for word. */
+function copyAfterBase(pathname: string, basePath: string): string | null {
+  const prefix = basePath.replace(/\/+$/, "");
+  if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) return null;
+  return pathname.slice(prefix.length);
+}
+
+describe("the end slashes of the home and the copy of release-train", () => {
+  it("give the same account and the same route for each base and path of the API", () => {
+    const host = "https://ghe.example.test";
+    const answers = ["", "/", "/api/v3", "/api/v3/", "/api/v3//"].flatMap((base) =>
+      ["/repos/ex/one", "/api/v3/repos/ex/one", "/api/v3", "/api/v30/repos/ex/one", "/", "//repos/ex/one"].map((path) => {
+        const after = copyAfterBase(new URL(host + path).pathname, new URL(host + base).pathname);
+        const got = [accountOfPath(host + path, new Map(), host + base), routeTemplate("GET", host + path, host + base)];
+        expect([base, path, ...got]).toEqual([base, path, after === null ? null : accountOfPath(after), after === null ? null : routeTemplate("GET", host + after, host)]);
+        return got[0];
+      }),
+    );
+    expect(answers.filter((account) => account === "ex")).toHaveLength(7);
+  });
+
+  it("agree on each text with a character that is not a slash", () => {
+    for (const text of ["", "a", "a/", "a//", "/a", "/a/", "//a//", "https://registry.example/", "github:ex/one/", `a${"/".repeat(5000)}`]) {
+      expect(withoutEndSlash(text)).toBe(copyWithoutEndSlashes(text));
+    }
+  });
+
+  it("differ for a text of slashes only: the home keeps one slash, and no workspace and no repository has that name", () => {
+    expect([withoutEndSlash("/"), withoutEndSlash("//")]).toEqual(["/", "/"]);
+    expect([copyWithoutEndSlashes("/"), copyWithoutEndSlashes("//")]).toEqual(["", ""]);
+    expect(matchWorkspaces(["/", "//"], ["", "a", "/"])).toEqual(["/"]);
+    expect(repositoryOf("//")).toBeNull();
   });
 });
 
