@@ -461,12 +461,15 @@ export function rateTracker(): RateTracker {
   };
 }
 
+/** This error stops a run at its own limit. `collect` gives it no new try, because a new try cannot pass. */
+export class RunStop extends Error {}
+
 /**
  * This error stops a run. The rate limit is spent, and its reset comes after the longest wait or after the one wait of
  * the run. Its message names the reset time. The caller ends the run with the note and the exit code 0. The guard of
  * the run throws it (budget.ts), and `collect` gives it no new try.
  */
-export class RateStop extends Error {
+export class RateStop extends RunStop {
   /** The reset of the spent window, as an ISO text. */
   readonly reset: string;
   constructor(message: string, reset: string) {

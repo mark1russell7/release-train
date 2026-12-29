@@ -1,15 +1,18 @@
+import { diagnostics } from "@mark1russell7/otel-ts/log";
 import { metrics, trace } from "@opentelemetry/api";
 import { callerOf, createProcedure, definePackage, tracingInterceptor } from "@procedures/client";
 import type { AnyProcedure, Caller, Interceptor, PackageDefinition, ProcedureModule } from "@procedures/client";
 import { z } from "zod";
 import type { Accounts } from "./accounts.ts";
+import { MISSED_KINDS } from "./change-notes.ts";
 import { collect } from "./collect.ts";
-import type { CollectOptions, FetchFn } from "./collect.ts";
+import type { Collected, CollectOptions, FetchFn, PackagePlace } from "./collect.ts";
 import { buildGraph, publicView } from "./graph.ts";
 import type { HoldReading } from "./holds.ts";
 import { rangeReport, rangesOver } from "./ranges.ts";
-import type { RangeApp, RangeReport } from "./ranges.ts";
+import type { RangeApp, RangeReport, RangeUnread } from "./ranges.ts";
 import { DEP_TYPES } from "./types.ts";
+import type { Graph } from "./types.ts";
 
 /** The input of the procedure `train.ranges`. */
 export interface RangesInput {
@@ -30,6 +33,8 @@ export interface RangesDeps {
   accounts: Accounts;
   fetch?: FetchFn;
   log?: (line: string) => void;
+  /** The options of the retries of a GitHub read. A test gives a clock that does not wait. */
+  retry?: NonNullable<CollectOptions["retry"]>;
   /** This function gives the hash of a private repository, as a public file of the holds names it. */
   label?: (repo: string) => string;
   onRepos?: NonNullable<CollectOptions["onRepos"]>;
@@ -67,6 +72,7 @@ export const RangeReportSchema: z.ZodType<RangeReport> = z.object({
       source: z.enum(["main", "npm"]),
       latest: z.string(),
       step: z.enum(["major", "minor", "patch"]),
+      missing: z.enum(MISSED_KINDS),
       app: z.boolean(),
       repair: z.object({ version: z.string(), publishedAt: z.string(), ageDays: z.number() }).nullable(),
       over: z.boolean(),
@@ -85,41 +91,82 @@ export const RangeReportSchema: z.ZodType<RangeReport> = z.object({
 /** The path of the procedure. */
 export const RANGES_PATH: readonly string[] = ["train", "ranges"];
 
-/** This function writes the counts of a report to the active span and to the gauge `release_train.ranges`. */
+/**
+ * This function writes the counts of a report to the active span, to the gauges and to the log. No name of a repository or of a
+ * package goes out. The gauge `release_train.ranges.oldest_repair` has no value when no range misses a repair.
+ */
 function record(report: RangeReport): void {
   const counts = { compared: report.ranges, missed: report.rows.length, over: report.rows.filter((row) => row.over && row.held === null).length, unread: report.unread.length + report.noRead.length + report.skipped };
-  const gauge = metrics.getMeter("release-train").createGauge("release_train.ranges", { description: "The ranges of the last check, by state.", unit: "{range}" });
+  const meter = metrics.getMeter("release-train");
+  const gauge = meter.createGauge("release_train.ranges", { description: "The ranges of the last check, by state.", unit: "{range}" });
   const span = trace.getActiveSpan();
   for (const [state, value] of Object.entries(counts)) {
     gauge.record(value, { state });
     span?.setAttribute(`release_train.ranges.${state}`, value);
   }
-  span?.setAttribute("release_train.ranges.pass", !rangesOver(report));
+  const kinds = meter.createGauge("release_train.ranges.missed", { description: "The ranges that exclude the newest version, by what they miss.", unit: "{range}" });
+  for (const kind of MISSED_KINDS) kinds.record(report.rows.filter((row) => row.missing === kind).length, { kind });
+  // The rows have the oldest repair first. A held row counts too, because its user has no repair.
+  const oldest = report.rows[0]?.repair?.ageDays;
+  if (oldest !== undefined) {
+    meter.createGauge("release_train.ranges.oldest_repair", { description: "The age of the oldest repair that a range misses.", unit: "d" }).record(oldest);
+    span?.setAttribute("release_train.ranges.oldest_repair", oldest);
+  }
+  const pass = !rangesOver(report);
+  span?.setAttribute("release_train.ranges.pass", pass);
+  const log = diagnostics("release-train");
+  const facts = { ...counts, faults: report.faults.length, ...(oldest === undefined ? {} : { oldest_repair_days: oldest }) };
+  if (pass) log.info("The check of the ranges passes.", facts);
+  else log.warn("The check of the ranges fails.", facts);
 }
 
-/** This function reads the manifests and npm, and gives the report. It makes no write. */
+/** This function gives the packages with a row, with the place of each one. The run reads the change notes of only these packages. */
+function missedPlaces(report: RangeReport, graph: Pick<Graph, "packages">): PackagePlace[] {
+  const missed = new Set(report.rows.map((row) => row.dep));
+  return graph.packages.filter((node) => missed.has(node.name)).map(({ name, repo, path }) => ({ name, repo, path }));
+}
+
+/** This function gives the `package.json` files that the run could not read. The name has the repository and the folder. */
+function unreadManifests(repos: Collected["repos"]): RangeUnread[] {
+  return repos.flatMap((repo) => (repo.unread ?? []).map(({ path, reason }) => ({ name: path === "" ? repo.name : `${repo.name}/${path}`, private: repo.private, detail: reason })));
+}
+
+/** This function reads the manifests, npm and the change notes of the packages with a row. It gives the report, and it makes no write. */
 async function readRanges(input: RangesInput, deps: RangesDeps): Promise<RangeReport> {
+  const now = input.now === null ? new Date() : new Date(input.now);
+  const reportOf = (data: Pick<Collected, "repos" | "npm"> & Partial<Collected>): { graph: Graph; report: RangeReport } => {
+    const full = buildGraph({ owner: input.owner, repos: data.repos, npm: data.npm, warnings: data.warnings ?? [] });
+    const graph = input.publicOnly ? publicView(full) : full;
+    const report = rangeReport({
+      graph,
+      now,
+      noRead: data.noRead ?? [],
+      skipped: data.skipped?.length ?? 0,
+      unreadManifests: unreadManifests(data.repos),
+      changelogs: data.changelogs ?? {},
+      apps: input.apps,
+      holds: input.holds,
+      ...(deps.label ? { label: deps.label } : {}),
+    });
+    return { graph, report };
+  };
   const data = await collect({
     owner: input.owner,
     token: deps.accounts.token(deps.accounts.home),
     accounts: deps.accounts,
     publicOnly: input.publicOnly,
     manifestsOnly: true,
+    changelogsOf: (read) => {
+      const { report, graph } = reportOf(read);
+      return missedPlaces(report, graph);
+    },
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
     ...(deps.log ? { log: deps.log } : {}),
+    ...(deps.retry ? { retry: deps.retry } : {}),
     ...(deps.onRepos ? { onRepos: deps.onRepos } : {}),
     ...(deps.onPrivatePackages ? { onPrivatePackages: deps.onPrivatePackages } : {}),
   });
-  const graph = buildGraph({ owner: input.owner, repos: data.repos, npm: data.npm, warnings: data.warnings });
-  const report = rangeReport({
-    graph: input.publicOnly ? publicView(graph) : graph,
-    now: input.now === null ? new Date() : new Date(input.now),
-    noRead: data.noRead ?? [],
-    skipped: data.skipped?.length ?? 0,
-    apps: input.apps,
-    holds: input.holds,
-    ...(deps.label ? { label: deps.label } : {}),
-  });
+  const { report } = reportOf(data);
   record(report);
   return report;
 }
@@ -137,7 +184,15 @@ export function rangesModule(deps: RangesDeps): ProcedureModule {
       output: "json",
       effects: { reads: ["network"], writes: [] },
     })
-    .handler((input: RangesInput): Promise<RangeReport> => readRanges(input, deps))
+    .handler(async (input: RangesInput): Promise<RangeReport> => {
+      try {
+        return await readRanges(input, deps);
+      } catch (error) {
+        // The text of the error can name a private repository, so the record has only its class. The caller prints the text.
+        diagnostics("release-train").error("The check of the ranges stopped.", undefined, { "error.type": error instanceof Error ? error.name : "unknown" });
+        throw error;
+      }
+    })
     .build();
   const train: PackageDefinition = definePackage("release-train", [ranges]);
   return train.module;

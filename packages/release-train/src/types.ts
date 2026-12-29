@@ -62,6 +62,12 @@ export interface ManifestFile {
   manifest: Manifest;
 }
 
+/** A `package.json` that the run could not read, with the reason. The folder `path` of the root is the empty string. */
+export interface ManifestFault {
+  path: string;
+  reason: string;
+}
+
 /** The kind of the lockfile at the root of a repository. */
 export type LockKind = "pnpm" | "npm" | "yarn" | "none";
 
@@ -94,6 +100,8 @@ export interface RepoSnapshot {
   packageManager?: string | null;
   /** The count of the changeset files on the default branch (`.changeset/*.md`, not the README). */
   pendingChangesets?: number;
+  /** The parts of the manifests that the run could not read. Not set: the run read each `package.json` of the workspace. */
+  unread?: ManifestFault[];
   /** The git submodules in the folders of the workspace. A clone of the train has no submodules, so their packages are missing. */
   submodules?: string[];
   /** True when the default branch has a workflow file of GitHub Actions. Not set: a snapshot from before the field. */

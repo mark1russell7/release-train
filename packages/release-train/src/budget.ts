@@ -4,7 +4,7 @@
 import { realClock } from "@mark1russell7/service/clock";
 import { resetTime, spentLimit, type FetchFn } from "./collect.ts";
 import type { RateLimitRead } from "./github.ts";
-import { countedRequest, credentialOf, GITHUB_API, RateStop, type RateTracker } from "./meter.ts";
+import { countedRequest, credentialOf, GITHUB_API, RateStop, RunStop, type RateTracker } from "./meter.ts";
 
 /**
  * The GitHub requests that one run of `apply` needs at its start. On 2026-11-15, 31 runs used 73 to 9,768 requests each.
@@ -432,6 +432,39 @@ export interface GuardOptions {
   sleep?: (ms: number) => Promise<void>;
   /** This function writes a line of the log: the wait and the stop. */
   log?: (line: string) => void;
+}
+
+/** This error stops a run that sent its most requests. */
+export class RequestStop extends RunStop {
+  constructor(max: number) {
+    super(`The run sent its most requests, ${max}, so it stops with no result.`);
+    this.name = "RequestStop";
+  }
+}
+
+/** A `fetch` with a limit of requests, and the count of the requests that it sent. */
+export interface RequestLimit {
+  readonly fetch: FetchFn;
+  sent(): number;
+  /** This function gives the count of the answers with no new content (304). */
+  unchanged(): number;
+}
+
+/** This function puts a limit on the requests of a run, to each host together. Each request over `max` throws a `RequestStop`. */
+export function requestLimit(inner: FetchFn, max: number): RequestLimit {
+  let sent = 0;
+  let unchanged = 0;
+  return {
+    fetch: async (url, init) => {
+      if (sent >= max) throw new RequestStop(max);
+      sent += 1;
+      const answer = await inner(url, init);
+      if (answer.status === 304) unchanged += 1;
+      return answer;
+    },
+    sent: () => sent,
+    unchanged: () => unchanged,
+  };
 }
 
 /** The record of the guard in the report. It has no name, so the report stays public. */

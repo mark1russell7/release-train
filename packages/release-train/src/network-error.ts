@@ -1,4 +1,4 @@
-import { RateStop } from "./meter.ts";
+import { RunStop } from "./meter.ts";
 
 /**
  * The error of a request that got no complete answer. The `fetch` of Node.js throws only "fetch failed" and puts the reason in `cause`.
@@ -53,14 +53,14 @@ export class NetworkError extends Error {
 }
 
 /**
- * This function starts a request, or the read of its body, and names it in a network error. A stop of the guard of the run
- * (`RateStop`) is not a network error, so it stays as it is.
+ * This function starts a request, or the read of its body, and names it in a network error. A stop of the run
+ * (`RunStop`) is not a network error, so it stays as it is.
  */
 export async function namedRequest<T>(method: string, url: string, start: () => Promise<T>): Promise<T> {
   try {
     return await start();
   } catch (error) {
-    if (error instanceof RateStop || error instanceof NetworkError) throw error;
+    if (error instanceof RunStop || error instanceof NetworkError) throw error;
     throw new NetworkError(method, url, error);
   }
 }
