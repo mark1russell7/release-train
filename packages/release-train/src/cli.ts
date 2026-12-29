@@ -117,7 +117,7 @@ export interface CliOptions {
   fromReport?: string;
   /** `holds`: the earlier file of the holds. */
   before?: string;
-  /** `lag`, `holds`, `ranges` and `week`: the time of the run, for a test. */
+  /** `lag`, `holds` and `ranges`: the time of the run, for a test. */
   now?: Date;
   /** `move-check`: the npm name of the package that moves. */
   packageName?: string;
@@ -882,15 +882,17 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
 
 /**
  * The week command: it gives the measure of the last week of the train. It is the command line of the procedure `train.week`.
- * It makes no write. The measure has no name of a repository. A failed read gives the exit code 1 and no numbers.
+ * It makes no write. The measure has no name of a repository. A failed read gives the exit code 1 and no numbers. `--now` does
+ * the same, because a search gives no past state.
  */
-export async function runWeek(o: CliOptions, deps: RangesCliDeps = {}): Promise<number> {
+export async function runWeek(o: CliOptions, deps: RangesCliDeps & { now?: () => number } = {}): Promise<number> {
   try {
+    if (o.now) throw new Error("The command week measures the present state only, so it takes no --now.");
     const { callWeek } = await import("./week-procedure.ts");
     const { trainWeekSummary } = await import("./train-week-read.ts");
     const week = await callWeek(
-      { publicOnly: o.publicOnly, now: o.now?.toISOString() ?? null },
-      { accounts: accountsOf(o, deps.token === undefined ? token() : deps.token), ...(deps.fetch ? { fetch: deps.fetch } : {}) },
+      { publicOnly: o.publicOnly },
+      { accounts: accountsOf(o, deps.token === undefined ? token() : deps.token), ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.now ? { now: deps.now } : {}) },
     );
     const json = `${JSON.stringify(week, null, 2)}\n`;
     if (o.out) writeFileSync(o.out, json);

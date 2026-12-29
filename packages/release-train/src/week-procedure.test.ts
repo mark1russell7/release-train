@@ -119,12 +119,13 @@ describe("searchTrainPrs", () => {
 });
 
 describe("train.week", () => {
-  const input = { publicOnly: false, now: NOW };
+  const input = { publicOnly: false };
+  const now = (): number => Date.parse(NOW);
 
   it("reads each account with its own token", async () => {
     const searches: Search[] = [];
     const two = runAccounts("example-owner", "home-token", ["example-other"], { "example-other": "other-token" });
-    await callWeek(input, { accounts: two, fetch: gitHubOf(() => ({ prs: [] }), searches) });
+    await callWeek(input, { accounts: two, now, fetch: gitHubOf(() => ({ prs: [] }), searches) });
     const tokens = searches.map(({ q, token }) => [/user:(\S+)/.exec(q)?.[1], token?.includes("home-token"), token?.includes("other-token")]);
     expect(tokens).toEqual([
       ["example-owner", true, false],
@@ -136,16 +137,21 @@ describe("train.week", () => {
 
   it("asks for the open pull requests of all time, and for the merges of the last seven days", async () => {
     const searches: Search[] = [];
-    await callWeek(input, { accounts, fetch: gitHubOf(() => ({ prs: [] }), searches) });
+    await callWeek(input, { accounts, now, fetch: gitHubOf(() => ({ prs: [] }), searches) });
     expect(searches.map(({ q }) => q)).toEqual([
       "is:pr is:open user:example-owner label:release-train",
       "is:pr is:merged user:example-owner label:release-train merged:>=2026-12-15T12:00:00Z",
     ]);
   });
 
+  it("takes no time as input, because a search gives no past state", async () => {
+    await expect(callWeek({ ...input, now: "2026-12-01T00:00:00Z" } as typeof input, { accounts, now, fetch: usual })).rejects.toThrow();
+    expect(capture.spans.filter((span) => span.name === "train.week search")).toEqual([]);
+  });
+
   it("does not measure when an account has no token, except in a public run", async () => {
     const searches: Search[] = [];
-    const deps = { accounts: runAccounts("example-owner", "home-token", ["example-other"], {}), fetch: gitHubOf(() => ({ prs: [] }), searches) };
+    const deps = { accounts: runAccounts("example-owner", "home-token", ["example-other"], {}), now, fetch: gitHubOf(() => ({ prs: [] }), searches) };
     await expect(callWeek(input, deps)).rejects.toThrow("no token is 1");
     expect(searches).toEqual([]);
     await callWeek({ ...input, publicOnly: true }, deps);
@@ -153,7 +159,7 @@ describe("train.week", () => {
   });
 
   it("gives a span for the call and for each read, the gauges and one log record, and names no repository", async () => {
-    expect(await callWeek(input, { accounts, fetch: usual })).toEqual(WEEK);
+    expect(await callWeek(input, { accounts, now, fetch: usual })).toEqual(WEEK);
     const [call, ...reads] = capture.spans;
     expect(call).toMatchObject({ parent: null, ended: true, attributes: { "release_train.week.open": 2, "release_train.week.over_limit": 1, "release_train.week.complete": true } });
     expect(reads.map((span) => [span.name, span.parent, span.ended, span.attributes["release_train.week.state"], span.attributes["release_train.week.count"]])).toEqual([
@@ -176,13 +182,13 @@ describe("train.week", () => {
   });
 
   it("gives no value for an age that is null, and a warning for a search that is cut", async () => {
-    await callWeek(input, { accounts, fetch: gitHubOf(({ q }) => (q.includes("is:open") ? { prs: [] } : { prs: [], next: "more" })) });
+    await callWeek(input, { accounts, now, fetch: gitHubOf(({ q }) => (q.includes("is:open") ? { prs: [] } : { prs: [], next: "more" })) });
     expect(capture.points.map((point) => point.metric)).not.toContain("release_train.week.age");
     expect(capture.records.map(({ record }) => record.severityText)).toEqual(["WARN"]);
   });
 
   it("gives a failed read an error span, an error record and the outcome error", async () => {
-    await expect(callWeek(input, { accounts, fetch: gitHubOf(() => "the search is down") })).rejects.toThrow("the search is down");
+    await expect(callWeek(input, { accounts, now, fetch: gitHubOf(() => "the search is down") })).rejects.toThrow("the search is down");
     expect(capture.spans.map((span) => [span.ended, (span.status as { code: number }).code])).toEqual([[true, 2], [true, 2]]);
     expect(capture.records.map(({ record }) => [record.severityText, record.attributes?.["exception.message"]])).toEqual([["ERROR", expect.stringContaining("the search is down")]]);
     expect(capture.points).toMatchObject([{ metric: "release_train.procedure.duration", attributes: { "rpc.method": "train.week", outcome: "error" } }]);
@@ -195,7 +201,7 @@ describe("the command week", () => {
     const err: string[] = [];
     vi.spyOn(process.stdout, "write").mockImplementation((text) => (out.push(String(text)), true));
     vi.spyOn(process.stderr, "write").mockImplementation((text) => (err.push(String(text)), true));
-    return [await runWeek(parseArgs(["week", "--owner", "example-owner", "--now", NOW, ...more]), { fetch, token: "example-token" }), out.join(""), err.join("")];
+    return [await runWeek(parseArgs(["week", "--owner", "example-owner", ...more]), { fetch, token: "example-token", now: () => Date.parse(NOW) }), out.join(""), err.join("")];
   };
 
   it("writes the measure as JSON", async () => {
@@ -211,6 +217,10 @@ describe("the command week", () => {
       "Merged pull requests: 1, median time to a merge: 24 hours",
       "",
     ]);
+  });
+
+  it("gives 1 and no numbers for a past time", async () => {
+    expect(await run(["--now", "2026-12-01T00:00:00Z"])).toEqual([1, "", expect.stringContaining("no --now")]);
   });
 
   it("gives 1 and no numbers for a failed read", async () => {

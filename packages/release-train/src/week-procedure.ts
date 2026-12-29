@@ -15,18 +15,21 @@ import type { MergedPrs } from "./train-week.ts";
 export interface WeekInput {
   /** When this field is true, the measure counts no pull request of a private repository. */
   publicOnly: boolean;
-  /** The time of the measure, as an ISO 8601 text, or null for the time of the call. */
-  now: string | null;
 }
 
-/** The parts of the procedure `train.week` that are not data: the accounts with their tokens, and the network. */
+/** The parts of the procedure `train.week` that are not data: the accounts with their tokens, the network and the clock. */
 export interface WeekDeps {
   accounts: Accounts;
   fetch?: FetchFn;
+  /**
+   * The clock, for a test. The default is `Date.now`. The time is not an input, because a search gives the state of the present
+   * only. A measure of a past time has wrong counts.
+   */
+  now?: () => number;
 }
 
 /** The schema of the input of `train.week`. */
-export const WeekInputSchema: z.ZodType<WeekInput> = z.object({ publicOnly: z.boolean(), now: z.iso.datetime().nullable() });
+export const WeekInputSchema: z.ZodType<WeekInput> = z.strictObject({ publicOnly: z.boolean() });
 
 /** The schema of the output of `train.week`. */
 export const TrainWeekSchema: z.ZodType<TrainWeekRead> = z.object({
@@ -95,14 +98,14 @@ function accountsToRead(accounts: Accounts, publicOnly: boolean): string[] {
 }
 
 /** This function reads the pull requests and gives the measure. It makes no write. */
-async function readWeek({ publicOnly, now }: WeekInput, deps: WeekDeps): Promise<TrainWeekRead> {
+async function readWeek({ publicOnly }: WeekInput, deps: WeekDeps): Promise<TrainWeekRead> {
   try {
     const { of } = accountsGitHub(deps.accounts, deps.fetch ? { fetch: deps.fetch } : {});
     const reads: TrainWeekReads = {
       open: (account) => readInSpan("open", () => searchTrainPrs(of(account), { account, state: "open", publicOnly })),
       merged: (account, since) => readInSpan("merged", () => searchTrainPrs(of(account), { account, state: "merged", since, publicOnly })),
     };
-    const week = await measureTrainWeek({ accounts: accountsToRead(deps.accounts, publicOnly), now: now === null ? Date.now() : Date.parse(now) }, reads);
+    const week = await measureTrainWeek({ accounts: accountsToRead(deps.accounts, publicOnly), now: (deps.now ?? Date.now)() }, reads);
     recordWeek(week);
     return week;
   } catch (error) {
@@ -111,7 +114,7 @@ async function readWeek({ publicOnly, now }: WeekInput, deps: WeekDeps): Promise
   }
 }
 
-/** This function gives the module with the procedure `train.week`. The accounts and the network are its fixed parts. */
+/** This function gives the module with the procedure `train.week`. The accounts, the network and the clock are its fixed parts. */
 export function weekModule(deps: WeekDeps): ProcedureModule {
   const week: AnyProcedure = createProcedure()
     .path([...WEEK_PATH])
