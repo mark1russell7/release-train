@@ -309,6 +309,8 @@ export async function readTemplateForms(gh: GitHub, owner: string): Promise<Temp
       }
       const parsed = parseAction(`${path}/action.yml`, yml);
       for (const fault of parsed.faults) out.unread.push(`${parsed.file} has a fault: ${JSON.stringify(fault)}`);
+      // The reader reads only the steps of a composite action. Another action can write errors that no step shows.
+      if (parsed.faults.length === 0 && parsed.steps.length === 0) out.unread.push(`${parsed.file} gives no step, and its runs.using is "${parsed.using}".`);
       for (const step of parsed.steps) {
         const inner = templateAction(step.uses, owner);
         if (inner !== null) actions.add(inner);
