@@ -25,7 +25,6 @@ import { addProgress } from "./progress.ts";
 import type { Progress } from "./progress.ts";
 import { publicRanges, rangesOver, rangesSummary, readApps } from "./ranges.ts";
 import { awaitRelease, dispatchReleased } from "./release.ts";
-import { readAdvisories } from "./security.ts";
 import { takeReplaced } from "./urgent.ts";
 import { needStarts, readState } from "./state.ts";
 import { SYNC_RULES, apiFiles, releaseInFlight, renovateDays, syncFacts, syncRepo, syncSummary } from "./sync.ts";
@@ -718,7 +717,10 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       updater,
       sync: o.sync ? { updater, facts, workflows: o.workflows, ...(starts ? { starts: starts.sync } : {}) } : null,
       ...paceOptions({ ...o, urgent: urgentList }),
-      advisories: (targets) => readAdvisories(gh, targets),
+      advisories: async (targets) => {
+        const { callAdvisories } = await import("./advisories-procedure.ts");
+        return callAdvisories(targets, { gh, osv: { fetch: guard.fetch, log } });
+      },
       runnersBusy: busyRunners(gh, accountOf, data.repos.map((r) => r.name)),
       dryRun: o.dryRun,
       skipped: skipped.length,
