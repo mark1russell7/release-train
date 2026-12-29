@@ -338,11 +338,17 @@ An update goes first when the train finds a security fix in it, or when a person
 **The train finds the fix.** Each run reads the published advisories of the public packages that its ready updates change. An update is urgent when an advisory covers the version that the repository has, and does not cover the new version.
 
 - The train reads two lists of GitHub: the global list of reviewed advisories, and the published advisories of the repository of each package. Thus a fix goes first from the time when a maintainer publishes the advisory.
-- A request holds only the names of public packages and public repositories.
+- The train also reads the public database of [OSV](https://osv.dev), which has the records of malicious packages too. One batch query gives the ids, and one request gives each record.
+- A request holds only the names of public packages and public repositories. The requests to OSV have no key and no version.
+- The procedure `train.advisories` does the reads. It sends a span, the counts of the reading and a log record.
+- `@mark1russell7/package-id` tells if a range covers a version. The train does not use a range that it cannot read, and the summary counts it.
+- A withdrawn advisory has no effect.
 - A fix with no published advisory is not visible to the train. Publish the advisory in the repository of the package, or name the package.
 - The age rule stays for such an update, because no person named the version.
-- The pull request gives the link of each advisory. The summary gives the count of the updates, and the ids of the advisories of public repositories.
-- A failed read gives a warning, and the update then goes in its usual order.
+- The pull request gives the link of each advisory, its level and the first good version. The summary gives the same facts for public repositories, and only the count for private ones.
+- An advisory that also covers the new version does not make the update urgent. The summary has a line `Still covered` for it.
+- A read that fails, is late or is not complete gives a warning, and the update then goes in its usual order. The read of OSV ends after 30 seconds at most.
+- A name of a person wins: the update is then urgent also when no advisory asks for it.
 - A run that stops at the rate budget reads no advisories. The next run finds the fix.
 
 **A person names the package.** Use it for a fix with no advisory. A run from the schedule or from a `released` event has no urgent names of a person.
