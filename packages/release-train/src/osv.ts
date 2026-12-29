@@ -8,7 +8,7 @@
  */
 import { errorMessage } from "@mark1russell7/text";
 import { isRecord, textOf } from "@mark1russell7/optional/read";
-import { formatVers, osvRangeVers, type OsvEvent } from "@mark1russell7/package-id";
+import { compareSemver, formatVers, osvRangeVers, type OsvEvent } from "@mark1russell7/package-id";
 import { fetchTransport, send } from "polite-crawler/api";
 import type { Exchange, Pace } from "polite-crawler/api";
 import { HostScheduler, realClock } from "polite-crawler/politeness";
@@ -102,6 +102,18 @@ export function osvBatch(answer: unknown, queries: readonly OsvQuery[]): OsvBatc
   return { ids: [...ids], next };
 }
 
+/**
+ * This function gives the end of a range whose events have no end. An advisory of GitHub with no good version has its end only
+ * in the field `last_known_affected_version_range`, for example `<= 1.3.0`. Without it, the range covers each later version.
+ */
+function lastKnown(affected: Record<string, unknown>, events: readonly OsvEvent[]): OsvEvent[] {
+  const last = events[events.length - 1];
+  const special = affected["database_specific"];
+  const [, comparator, version] = /^\s*(<=?)\s*(\S+)\s*$/.exec((isRecord(special) ? textOf(special, "last_known_affected_version_range") : undefined) ?? "") ?? [];
+  if (last?.introduced === undefined || version === undefined || compareSemver(version, version) === undefined) return [];
+  return [comparator === "<" ? { fixed: version } : { last_affected: version }];
+}
+
 /** This function gives the `vers` texts of one affected package of a record, or null when it cannot read one of them. */
 function affectedRanges(affected: Record<string, unknown>): string[] | null {
   const ranges = affected["ranges"] ?? [];
@@ -114,7 +126,7 @@ function affectedRanges(affected: Record<string, unknown>): string[] | null {
     if (type === undefined || !Array.isArray(events) || events.length === 0 || !events.every(isRecord)) return null;
     // A range of commits has no versions. The other ranges or the list of the versions then tell the versions.
     if (type === "GIT") continue;
-    const vers = osvRangeVers("npm", { type, events: events as OsvEvent[] });
+    const vers = osvRangeVers("npm", { type, events: [...(events as OsvEvent[]), ...lastKnown(affected, events as OsvEvent[])] });
     if (vers === undefined) return null;
     texts.push(formatVers(vers));
   }
@@ -166,15 +178,14 @@ function jsonOf(text: string): unknown {
 
 /**
  * This function reads the advisories of the packages from OSV. It does not throw, and it ends after `readLimitMs`. An answer that is
- * late, cut or not complete makes `failed` 1, and the reading keeps the records that the function read to the end.
+ * late, cut or not complete makes `failed` 1, and the reading keeps the records that the function read to the end. One bad
+ * record does not stop the reads of the other records. The function `log` gets one line for all the faults.
  */
 export async function readOsv(names: readonly string[], o: OsvOptions = {}): Promise<AdvisoryReading> {
   const reading: AdvisoryReading = { ranges: [], failed: 0, unreadable: 0 };
   const api = o.api ?? OSV_API;
-  const fail = (reason: string): void => {
-    reading.failed = 1;
-    o.log?.(`OSV: ${reason}`);
-  };
+  const faults: string[] = [];
+  const fail = (reason: string): void => void faults.push(reason);
   const doFetch = o.fetch ?? ((url, init) => fetch(url, init));
   const transport = fetchTransport({ userAgent: "release-train", timeoutMs: o.requestLimitMs ?? OSV_REQUEST_LIMIT_MS, maxBytes: OSV_MAX_BYTES, fetch: (url, init) => doFetch(url, init) });
   const pace: Pace = { scheduler: new HostScheduler(realClock, 1), now: realClock.now };
@@ -201,13 +212,23 @@ export async function readOsv(names: readonly string[], o: OsvOptions = {}): Pro
     if (queries.length > 0) fail(`the batch query has more than ${ADVISORY_PAGES} pages`);
     if (ids.size > OSV_RECORDS_MAX) fail(`${ids.size} records are more than the limit of ${OSV_RECORDS_MAX}`);
     for (const id of [...ids].sort().slice(0, OSV_RECORDS_MAX)) {
-      const record = osvRecord(await ask(`the record ${id}`, osvRecordRequest(id, api)), id);
-      if (record === null) fail(`the record ${id} is not complete`);
-      reading.ranges.push(...(record?.ranges ?? []));
-      reading.unreadable += record?.unreadable ?? 0;
+      try {
+        const record = osvRecord(await ask(`the record ${id}`, osvRecordRequest(id, api)), id);
+        if (record === null) throw new Error(`the record ${id} is not complete`);
+        reading.ranges.push(...record.ranges);
+        reading.unreadable += record.unreadable;
+      } catch (error) {
+        // The end of the full read stops each later request too
+        signal.throwIfAborted();
+        fail(errorMessage(error));
+      }
     }
   } catch (error) {
     fail(errorMessage(error));
+  }
+  if (faults.length > 0) {
+    reading.failed = 1;
+    o.log?.(`OSV: ${faults[0]}${faults.length > 1 ? `. Count of the other faults: ${faults.length - 1}` : ""}`);
   }
   return reading;
 }

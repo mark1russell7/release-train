@@ -99,14 +99,16 @@ function versOfPart(part: string): string | null {
     if (comparator === undefined || version === undefined || !isVersion(version)) return null;
     constraints.push({ comparator: (comparator || "=") as VersConstraint["comparator"], version });
   }
-  const [low, high, ...more] = constraints;
-  if (low === undefined || more.length > 0) return null;
-  if (high !== undefined) {
+  if (constraints.length === 2) {
+    // A maintainer can write the two limits in each order.
+    const low = constraints.find((c) => c.comparator.startsWith(">"));
+    const high = constraints.find((c) => c.comparator.startsWith("<"));
+    const order = low && high ? compareSemver(low.version, high.version) : undefined;
     // A `vers` range is a union. Thus the empty range `>=2.0.0 <1.0.0` covers almost each version as a `vers` range.
-    const order = compareSemver(low.version, high.version);
-    if (!low.comparator.startsWith(">") || !high.comparator.startsWith("<") || order === undefined || order >= 0) return null;
+    if (low === undefined || high === undefined || order === undefined || order > 0) return null;
+    if (order === 0) return low.comparator === ">=" && high.comparator === "<=" ? formatVers({ scheme: "npm", all: false, constraints: [{ comparator: "=", version: low.version }] }) : null;
   }
-  return formatVers({ scheme: "npm", all: false, constraints });
+  return constraints.length > 2 ? null : formatVers({ scheme: "npm", all: false, constraints });
 }
 
 /**
@@ -192,7 +194,10 @@ export async function readAdvisories(gh: GitHub, targets: readonly AdvisoryTarge
   if (more && names.length > 0) {
     try {
       const other = await more(names);
-      keep(other.ranges);
+      // GitHub writes the advisories with an id of its own, and OSV copies them. A copy can be older or wider. Thus the copy
+      // counts only when GitHub gave no range of that advisory for the package.
+      const own = new Set([...found.values()].map((r) => `${r.id}|${r.package}`));
+      keep(other.ranges.filter((r) => !own.has(`${r.id}|${r.package}`)));
       reading.failed += other.failed;
       reading.unreadable += other.unreadable;
     } catch (e) {

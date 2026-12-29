@@ -77,6 +77,16 @@ describe("osvRecord", () => {
     expect(securityChanges([{ dep: "fix", from: "1.0.0", to: "9.0.0" }], open)).toMatchObject({ fixes: [], covered: [{ dep: "fix" }] });
   });
 
+  it("reads the last known version of a range with no end", () => {
+    const of = (events: unknown[], text: string) =>
+      osvRecord(record({ affected: [{ package: { ecosystem: "npm", name: "fix" }, ranges: [{ type: "SEMVER", events }], database_specific: { last_known_affected_version_range: text } }] }), ID)?.ranges.map((r) => r.range);
+    expect(of([{ introduced: "0" }], "<= 1.3.0")).toEqual(["vers:semver/<=1.3.0"]);
+    expect(of([{ introduced: "1.0.0" }], "< 1.3.0")).toEqual(["vers:semver/>=1.0.0|<1.3.0"]);
+    // A range with an end keeps it, and a text that is not one limit has no effect.
+    expect(of([{ introduced: "0" }, { fixed: "1.0.1" }], "<= 1.3.0")).toEqual(["vers:semver/<1.0.1"]);
+    expect(of([{ introduced: "0" }], "none")).toEqual(["vers:semver/*"]);
+  });
+
   it("leaves out another ecosystem, and counts a package with a range that is not readable", () => {
     const fix = { ecosystem: "npm", name: "fix" };
     const good = { type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.0.1" }] };
@@ -147,5 +157,14 @@ describe("readOsv", () => {
     const { reading, lines } = await read([batchRoute(both), recordRoute(json(record())), recordRoute(cut, "MAL-2026-1")]);
     expect(reading).toEqual({ ranges: [RANGE], failed: 1, unreadable: 0 });
     expect(lines).toEqual(["OSV: the record MAL-2026-1 is not complete"]);
+  });
+
+  it("reads the later records after records that fail", async () => {
+    const ids = ["GHSA-0000-0000-0001", "GHSA-0000-0000-0002", ID];
+    const bad: ScriptedReply[] = [{ status: 404, body: "{}" }, json({ id: ids[1] })];
+    const routes = bad.map((reply, i) => recordRoute(reply, ids[i]));
+    const { reading, lines } = await read([batchRoute(json({ results: [{ vulns: ids.map((id) => ({ id })) }] })), ...routes, recordRoute(json(record()))]);
+    expect(reading).toEqual({ ranges: [RANGE], failed: 1, unreadable: 0 });
+    expect(lines).toEqual([`OSV: HTTP 404 for the record ${ids[0]}. Count of the other faults: 1`]);
   });
 });

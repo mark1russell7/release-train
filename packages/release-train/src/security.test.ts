@@ -52,6 +52,12 @@ describe("advisoryRange", () => {
   it("refuses limits that hold no version, because the union of them holds almost each version", () => {
     expect(advisoryRange(">= 2.0.0, < 1.0.0")).toBeNull();
     expect(advisoryRange("> 1.0.0, > 2.0.0")).toBeNull();
+    expect(advisoryRange("> 1.0.0, <= 1.0.0")).toBeNull();
+  });
+
+  it("reads the two limits in each order, and two equal limits as one version", () => {
+    expect(advisoryRange("< 1.0.1, >= 1.0.0")).toEqual(["vers:npm/>=1.0.0|<1.0.1"]);
+    expect(advisoryRange(">= 1.0.0, <= 1.0.0")).toEqual(["vers:npm/1.0.0"]);
   });
 });
 
@@ -237,6 +243,15 @@ describe("readAdvisories", () => {
     const more = async (names: readonly string[]) => (asked.push(names), { ranges: [known("@ex/fix", "<1.0.1"), known("stranger", "*")], failed: 0, unreadable: 1 });
     expect(await readAdvisories(gh, targets, more)).toEqual({ ranges: [known("@ex/fix", "<1.0.1")], failed: 0, unreadable: 1 });
     expect(asked).toEqual([["@ex/fix", "@ex/two"]]);
+  });
+
+  it("takes the ranges of GitHub before the copy of the same advisory in the third source", async () => {
+    const { gh } = client((path) => (path.startsWith("/repos") ? {} : { data: [advisory("@ex/fix", "< 1.0.1")] }));
+    const other = known("@ex/fix", "<3.0.0", "MAL-2026-1");
+    const more = async () => ({ ranges: [known("@ex/fix", "*"), known("@ex/two", "*"), other], failed: 0, unreadable: 0 });
+    const { ranges } = await readAdvisories(gh, targets, more);
+    expect(ranges).toEqual([known("@ex/fix", "<1.0.1"), known("@ex/two", "*"), other]);
+    expect(securityChanges([{ dep: "@ex/fix", from: "1.0.0", to: "1.0.1" }], ranges).fixes[0]?.advisories).toEqual([fact()]);
   });
 
   it("keeps the lists of GitHub when the third source fails", async () => {

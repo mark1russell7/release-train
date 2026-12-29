@@ -997,8 +997,24 @@ describe("runApply and the published advisories", () => {
       ],
       "/rate_limit": { resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } },
     };
+    const osvRequests: string[] = [];
+    // OSV has a wider copy of the advisory of GitHub, and the record of a malicious version that only OSV has.
+    const osvRecords: Record<string, unknown> = {
+      "GHSA-aaaa-bbbb-cccc": { ranges: [{ type: "SEMVER", events: [{ introduced: "0" }] }] },
+      "MAL-2026-1": { versions: ["1.3.0", "1.2.0"] },
+    };
+    const osvAnswer = (path: string, init?: RequestInit): unknown => {
+      const id = path.split("/").at(-1) ?? "";
+      if (id !== "querybatch") return { id, affected: [{ package: { ecosystem: "npm", name: "@ex/core" }, ...(osvRecords[id] as object) }] };
+      const { queries } = JSON.parse(String(init?.body)) as { queries: { package: { name: string } }[] };
+      return { results: queries.map((q) => (q.package.name === "@ex/core" ? { vulns: Object.keys(osvRecords).map((key) => ({ id: key })) } : {})) };
+    };
     const fetch: FetchFn = async (url, init) => {
       const path = new URL(url).pathname;
+      if (url.startsWith("https://api.osv.dev/")) {
+        osvRequests.push(`${url} ${String(init?.body)} ${JSON.stringify([...new Headers(init?.headers)])}`);
+        return Response.json(osvAnswer(path, init));
+      }
       if (path.includes("advisories")) asked.push(url);
       if (path in answers) return new Response(JSON.stringify(answers[path]), { status: 200 });
       if (/^\/repos\/example-owner\/[^/]+$/.test(path)) return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
@@ -1010,9 +1026,12 @@ describe("runApply and the published advisories", () => {
     const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0", "--report", report]), { fetch });
     expect({ code, log: stderr.mock.calls.map((c) => String(c[0])).join("") }).toMatchObject({ code: 0, log: expect.stringContaining("GHSA-aaaa-bbbb-cccc") as string });
     const written: unknown = JSON.parse(readFileSync(report, "utf8"));
-    expect(written).toMatchObject({ security: { updates: 2, advisories: ["GHSA-aaaa-bbbb-cccc"], failed: 0 } });
+    expect(written).toMatchObject({ security: { updates: 2, advisories: expect.arrayContaining(["GHSA-aaaa-bbbb-cccc", "MAL-2026-1"]) as string[], coveredUpdates: 0, failed: 0 } });
     // The name of a private package stays out of each request.
     expect(asked).toHaveLength(2);
     expect(asked.join(" ")).not.toContain("hidden");
+    // OSV gets the batch and the two records, with no token.
+    expect(osvRequests).toHaveLength(3);
+    expect(osvRequests.join(" ")).not.toMatch(/hidden|example-token|authorization/);
   });
 });
