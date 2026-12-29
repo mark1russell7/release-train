@@ -18,7 +18,7 @@ export interface RangeReadsOptions {
   fetch?: FetchFn;
   /** The most requests of the run, to GitHub and to npm together. A request over it stops the run. */
   maxRequests: number;
-  /** The GitHub requests that must be left to the token at the start. With 0, only a spent window holds a request. */
+  /** The GitHub requests that the run needs at its start. With 0, only a spent window holds a request. */
   need: number;
   /** The part of the hourly limit that the run uses, above 0 and at most 1. It has an effect only with a need above 0. */
   part: number;

@@ -337,7 +337,7 @@ export function rangeReport(i: RangeInput): RangeReport {
   };
 }
 
-/** This function gives the publish time of the repair of a row, for the sort: the oldest repair first, and a row with no repair last. */
+/** This function gives the publish time of the repair of a row. A row with no repair gets the latest time, so the sort puts it last. */
 const repairTime = (x: RangeRow): number => (x.repair === null ? Number.MAX_SAFE_INTEGER : Date.parse(x.repair.publishedAt));
 
 /** This function tells if a row fails the gate: its repair is too old, and no hold gives the reason. */

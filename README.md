@@ -492,14 +492,20 @@ The command reads the `package.json` files on GitHub and the versions on npm. It
 
 - It lists each peer range and each dev range that excludes the newest version. A row names the package, the range and that version.
 - `--apps <file>` gives the app list. The command then reads the normal dependencies of each app too, because no release of a package moves them.
-- A repair is a version with a PATCH above 0, for example 0.75.1. The row gives the oldest repair that the range misses, and its age since the publish.
+- A repair is a version with a PATCH above 0, for example 0.75.1. A version with the PATCH 0, for example 0.75.0, is also a repair when its change notes have a patch entry.
+- The row gives the oldest repair that the range misses, and its age since the publish. The oldest repair is the first row.
+- The column "It misses" tells what the missed versions hold: only repairs, a feature or a break. The command reads it from the `CHANGELOG.md` of the package. A version with no change notes gives "unknown".
+- Before 1.0.0, a minor entry is a break. A feature is then a patch entry, so the notes cannot tell it from a repair.
 - A repair older than 3 days fails the gate (`REPAIR_LIMIT_DAYS`). A new MINOR with no repair gives a row, and it does not fail the gate.
 - `--holds <file>` gives the reason of a range that stays. A held row does not fail the gate, and the report shows its reason, its link and its last day.
 - The step of a row tells if the range misses a new MAJOR, a new MINOR or only a PATCH.
 - A `workspace:` specifier has no range in the repository. The command then reads the peer range of the latest published version, and the row has the note "on npm".
 - An exact range with a reason in `releaseTrain.keep` goes to the list "Kept on purpose". A commit on GitHub or a dist-tag goes to the list "Specifiers with no range".
 - `--gate` gives the exit code 1 for a repair over the limit with no hold, and for a fault of the holds.
-- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A run that compares no range fails too.
+- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A `package.json` that does not parse and lost change notes are such parts too. A run that compares no range fails too.
+- `--kept <file>` keeps the answers of GitHub and npm for the next run, with a seal from `RELEASE_TRAIN_KEPT_KEY`. The next run then reads only what changed.
+- `--max-requests <n>` is the most requests of the run, to GitHub and npm together. The default is 3,000. A run over the limit stops with the exit code 1 and no report.
+- `--rate-need`, `--rate-part` and `--rate-wait` work as in the command `apply`, but the default need is 0. The run then waits only for a spent rate limit.
 - The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
 - `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
 
@@ -511,7 +517,7 @@ The file `range-apps.json` lists the apps. Each entry has a `repo` and an option
 
 The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. A local run matches this hash only with the same `RELEASE_TRAIN_HASH_KEY`. The `ruling` is the link to the open item with the reason.
 
-The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, the histogram `release_train.procedure.duration` and the gauge `release_train.ranges` through the API of OpenTelemetry. The command starts no SDK, so it sends nothing by itself.
+The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, a log record and the histogram `release_train.procedure.duration` through the API of OpenTelemetry. The gauge `release_train.ranges` has the count of the ranges by state. The gauge `release_train.ranges.missed` has the count by what they miss. The gauge `release_train.ranges.oldest_repair` has the highest age in days. The command starts no SDK, so it sends nothing by itself.
 
 ### The move of api-report
 

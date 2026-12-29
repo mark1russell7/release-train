@@ -792,7 +792,7 @@ async function runLag(o: CliOptions): Promise<number> {
 
 /**
  * The most requests of one run of `ranges`. On 2026-12-29, a run with no kept answers sent 1,479 requests for 67 public
- * repositories and 217 packages. The limit is about two times that count, so only a run with a fault gets to it.
+ * repositories and 217 packages. The limit is approximately two times that count, so only a run with a fault gets to it.
  */
 export const MAX_RANGE_REQUESTS = 3000;
 

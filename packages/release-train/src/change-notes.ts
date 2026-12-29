@@ -45,7 +45,7 @@ function kindOfNumber(version: string): ChangeKind {
  * This function reads the section of one version.
  *
  * - A break mark of the shared rule (`sectionMarksBreak`) or a major entry is a break.
- * - Before 1.0.0, a minor entry is a break too: the version rule of our packages raises the MINOR only for a break there. A
+ * - Before 1.0.0, a minor entry is a break too: the version rule of the packages raises the MINOR only for a break there. A
  *   feature is then a patch entry, so the notes cannot tell it from a repair.
  * - Only patch entries are repairs.
  */
