@@ -572,6 +572,20 @@ The function `trainWeek` tells if the packages stay current. It takes the open a
 
 An age is null, not 0, when no pull request gives one. `mergedComplete` is false when the search did not give each merge. The function `trainWeekDue` tells if the last measure is a week old.
 
+The command `week` reads the pull requests and gives the measure:
+
+```sh
+node packages/release-train/src/bin.ts week --json
+```
+
+- `measureTrainWeek` takes the two reads as parameters, so a test or a different source needs no GitHub. `searchTrainPrs` is the read through the search of GitHub.
+- The search gives at most 1000 pull requests. `openComplete` and `mergedComplete` are false when there are more.
+- A failed read gives the exit code 1 and no numbers. A different account with no token does the same, except with `--public-only`.
+- The measure is for the time of the call. A search gives no past state, so the option `--now` gives the exit code 1.
+- The options `--also-owner`, `--public-only`, `--json` and `--out <file>` work as in the command `ranges`. The measure has no name of a repository.
+
+The command is the command line of the procedure `train.week` (`week-procedure.ts`). Each call makes a span with one child span for each read, and one log record. The gauges are `release_train.week.pull_requests`, `release_train.week.repositories_behind`, `release_train.week.age` and `release_train.week.merge_time`.
+
 ## The gate of a move
 
 A package can move to another repository with its npm name. The command `move-check` examines the release after the move against the last release before it.

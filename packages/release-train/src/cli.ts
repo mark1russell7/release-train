@@ -390,6 +390,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (o.command === "tags") return runTags(o);
   if (o.command === "lag") return runLag(o);
   if (o.command === "ranges") return runRanges(o);
+  if (o.command === "week") return runWeek(o);
   if (o.command === "report-move") return runReportMove(o);
   if (o.command === "report-list") return runReportList(o);
   if (o.command === "holds") return runHolds(o);
@@ -397,7 +398,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (o.command === "version-fix") return runVersionFix(o);
   if (o.command === "summary-forms") return runSummaryForms(o);
   if (o.command !== "plan" && o.command !== "apply") {
-    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "ranges", "report-move", "report-list", "holds", "move-check", "version-fix" and "summary-forms".\n`);
+    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "ranges", "week", "report-move", "report-list", "holds", "move-check", "version-fix" and "summary-forms".\n`);
     return 2;
   }
   return o.command === "apply" ? runApply(o) : runPlan(o);
@@ -876,6 +877,30 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
     return 1;
   } finally {
     await reads?.close(complete);
+  }
+}
+
+/**
+ * The week command: it gives the measure of the last week of the train. It is the command line of the procedure `train.week`.
+ * It makes no write. The measure has no name of a repository. A failed read gives the exit code 1 and no numbers. `--now` does
+ * the same, because a search gives no past state.
+ */
+export async function runWeek(o: CliOptions, deps: RangesCliDeps & { now?: () => number } = {}): Promise<number> {
+  try {
+    if (o.now) throw new Error("The command week measures the present state only, so it takes no --now.");
+    const { callWeek } = await import("./week-procedure.ts");
+    const { trainWeekSummary } = await import("./train-week-read.ts");
+    const week = await callWeek(
+      { publicOnly: o.publicOnly },
+      { accounts: accountsOf(o, deps.token === undefined ? token() : deps.token), ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.now ? { now: deps.now } : {}) },
+    );
+    const json = `${JSON.stringify(week, null, 2)}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    process.stdout.write(o.json ? json : `${trainWeekSummary(week)}\n`);
+    return 0;
+  } catch (e) {
+    process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
   }
 }
 
