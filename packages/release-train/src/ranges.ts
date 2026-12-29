@@ -1,4 +1,8 @@
+import { compareSemver } from "@mark1russell7/package-id";
 import semver from "semver";
+import { changeNotes, missedKind } from "./change-notes.ts";
+import type { MissedKind, VersionNotes } from "./change-notes.ts";
+import type { ChangelogRead } from "./collect.ts";
 import { hashName } from "./apply.ts";
 import { DAY_MS, endWarnings } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
@@ -32,8 +36,8 @@ export interface RangeApp {
 }
 
 /**
- * The oldest repair that a range misses. A repair is a version with a PATCH above 0, for example 0.75.1. Its age starts at
- * its publish on npm. The version 0.75.0 brings a feature, so it is no repair.
+ * The oldest repair that a range misses. A repair is a version with a PATCH above 0, for example 0.75.1. A version 0.75.0 is a
+ * repair only when its change notes have a patch entry. The age starts at the publish on npm.
  */
 export interface MissedRepair {
   version: string;
@@ -62,6 +66,8 @@ export interface RangeRow {
   /** The newest version on npm. */
   latest: string;
   step: RangeStep;
+  /** What the missed versions hold, from the change notes of the package (change-notes.ts). */
+  missing: MissedKind;
   /** True when the `package.json` is in the app list. */
   app: boolean;
   /** The oldest repair that the range misses, or null when it misses only features. */
@@ -94,7 +100,7 @@ export interface KeptMiss {
 
 /** A part that the run could not read. The check does not pass with such a part. */
 export interface RangeUnread {
-  /** The name of the package. */
+  /** The name of the package, of the app or of the `package.json`. */
   name: string;
   private: boolean;
   detail: string;
@@ -131,6 +137,10 @@ export interface RangeInput {
   now: Date;
   noRead?: readonly string[];
   skipped?: number;
+  /** The `CHANGELOG.md` of each package with a row, by the npm name. A package that is not here has the kind `unknown`. */
+  changelogs?: Readonly<Record<string, ChangelogRead>>;
+  /** The `package.json` files that the run could not read. */
+  unreadManifests?: readonly RangeUnread[];
   /** The app list. The default is no app. */
   apps?: readonly RangeApp[];
   /** The holds. Only a hold with the field `repo` holds a range. */
@@ -169,16 +179,30 @@ export function rangeStep(range: string, latest: string): RangeStep {
   return semver.intersects(range, `>=${major}.0.0-0 <${major + 1}.0.0-0`) ? "minor" : "major";
 }
 
+/** This function compares two versions of npm, with the order of the home of the package identities. The caller gives valid versions. */
+const order = (a: string, b: string): number => compareSemver(a, b) ?? 0;
+
 /**
- * This function finds the oldest repair that a range misses. It reads the versions above the newest version that the range
- * accepts, up to the latest one. A prerelease does not count. A text is the reason that npm did not give the answer.
+ * This function gives the versions that a range misses: the versions above the newest version that the range accepts, up to the
+ * latest one. A prerelease does not count. A text is the reason that npm did not give the answer.
  */
-export function missedRepair(range: string, npm: NpmInfo, now: Date): MissedRepair | null | string {
+export function missedVersions(range: string, npm: Pick<NpmInfo, "latest" | "versions">): string[] | string {
   const latest = semver.valid(npm.latest);
   if (npm.versions === undefined || latest === null) return "npm gave no list of its versions.";
-  const known = npm.versions.filter((v) => semver.valid(v) !== null && semver.prerelease(v) === null && semver.lte(v, latest));
+  const known = npm.versions.filter((v) => semver.valid(v) !== null && semver.prerelease(v) === null && order(v, latest) <= 0);
+  // The parser of npm reads the range, and it tells if the range accepts a version. The home has no parser of npm ranges.
   const accepted = semver.maxSatisfying(known, range);
-  const repairs = known.filter((v) => semver.patch(v) > 0 && (accepted === null ? rangeMisses(range, v) : semver.gt(v, accepted)));
+  return known.filter((v) => (accepted === null ? rangeMisses(range, v) : order(v, accepted) > 0)).sort(order);
+}
+
+/** The change notes of a package with no notes that the run could read. */
+const NO_NOTES: ReadonlyMap<string, VersionNotes> = new Map();
+
+/** This function finds the oldest repair that a range misses. A text is the reason that npm did not give the answer. */
+export function missedRepair(range: string, npm: NpmInfo, now: Date, notes: ReadonlyMap<string, VersionNotes> = NO_NOTES): MissedRepair | null | string {
+  const missed = missedVersions(range, npm);
+  if (typeof missed === "string") return missed;
+  const repairs = missed.filter((v) => semver.patch(v) > 0 || notes.get(v)?.repairs === true);
   let oldest: { version: string; time: number } | null = null;
   for (const version of repairs) {
     const time = Date.parse(npm.times?.[version] ?? "");
@@ -236,7 +260,8 @@ export function rangeReport(i: RangeInput): RangeReport {
   const rows: RangeRow[] = [];
   const kept: KeptMiss[] = [];
   const noRange: NoRange[] = [];
-  const unread = new Map<string, RangeUnread>();
+  const unread = new Map<string, RangeUnread>((i.unreadManifests ?? []).map((x) => [`manifest ${x.name}`, x]));
+  const changes = new Map(Object.entries(i.changelogs ?? {}).map(([name, read]) => [name, read.text === null ? NO_NOTES : changeNotes(read.text)]));
   let ranges = 0;
   const apps = new Set<string>();
   for (const app of i.apps ?? []) {
@@ -282,11 +307,16 @@ export function rangeReport(i: RangeInput): RangeReport {
       kept.push({ ...place, reason: keep.reason });
       continue;
     }
-    const missed = missedRepair(found.range, target.npm, i.now);
+    const notes = changes.get(target.name) ?? NO_NOTES;
+    const versions = missedVersions(found.range, target.npm);
+    const missing = typeof versions === "string" ? "unknown" : missedKind(versions, notes);
+    // With no change notes, a version x.y.0 can hold a repair that the run does not see. So a lost read does not pass.
+    if ((i.changelogs?.[target.name]?.fault ?? null) !== null) unread.set(`notes ${target.name}`, { name: target.name, private: target.repoPrivate, detail: "The read of its CHANGELOG.md failed." });
+    const missed = missedRepair(found.range, target.npm, i.now, notes);
     if (typeof missed === "string") unread.set(target.name, { name: target.name, private: target.repoPrivate, detail: missed });
     const repair = typeof missed === "string" ? null : missed;
     const over = repair !== null && i.now.getTime() - Date.parse(repair.publishedAt) > REPAIR_LIMIT_DAYS * DAY_MS;
-    rows.push({ ...place, name: imp.name, type: edge.type, source: found.source, step: rangeStep(found.range, latest), app, repair, over, held: holdOf(imp.repo, edge.to) });
+    rows.push({ ...place, name: imp.name, type: edge.type, source: found.source, step: rangeStep(found.range, latest), missing, app, repair, over, held: holdOf(imp.repo, edge.to) });
   }
   const place = (a: { repo: string; path: string; dep: string }, b: { repo: string; path: string; dep: string }): number =>
     a.repo.localeCompare(b.repo) || a.path.localeCompare(b.path) || a.dep.localeCompare(b.dep);
@@ -296,7 +326,7 @@ export function rangeReport(i: RangeInput): RangeReport {
     manifests: g.importers.length,
     apps: apps.size,
     ranges,
-    rows: rows.sort((a, b) => Number(overNow(b)) - Number(overNow(a)) || place(a, b)),
+    rows: rows.sort((a, b) => repairTime(a) - repairTime(b) || place(a, b)),
     kept: kept.sort(place),
     noRange: noRange.sort(place),
     unread: [...unread.values()].sort((a, b) => a.name.localeCompare(b.name)),
@@ -306,6 +336,9 @@ export function rangeReport(i: RangeInput): RangeReport {
     warnings: endWarnings(repoHolds, i.now),
   };
 }
+
+/** This function gives the publish time of the repair of a row. A row with no repair gets the latest time, so the sort puts it last. */
+const repairTime = (x: RangeRow): number => (x.repair === null ? Number.MAX_SAFE_INTEGER : Date.parse(x.repair.publishedAt));
 
 /** This function tells if a row fails the gate: its repair is too old, and no hold gives the reason. */
 const overNow = (x: RangeRow): boolean => x.over && x.held === null;
@@ -357,6 +390,9 @@ const cell = (text: string): string => text.replaceAll("|", "\\|");
 /** This function gives the state of a row in words. */
 const stateOf = (x: RangeRow): string => (x.held !== null ? `held until ${x.held.until}` : x.over ? "over" : x.repair !== null ? "in time" : "no repair");
 
+/** The words of the report for what a range misses. */
+const MISSING_WORDS: Readonly<Record<MissedKind, string>> = { repair: "only repairs", feature: "a feature", break: "a break", unknown: "unknown" };
+
 /** This function gives the place of a range: the repository and the folder of the `package.json`. */
 const placeOf = (x: { repo: string; path: string }): string => (x.path === "" ? x.repo : `${x.repo}/${x.path}`);
 
@@ -370,9 +406,9 @@ export function rangesSummary(r: RangeReport): string {
     `${count(r.ranges, "range", "ranges")} in ${count(r.manifests, "package.json file", "package.json files")}, with ${count(r.apps, "app", "apps")}: ${count(r.rows.length, "range excludes", "ranges exclude")} the newest version.`,
   ];
   if (r.rows.length > 0) {
-    lines.push("", "## Ranges that exclude the newest version", "", "| Package | Place | Dependency | Section | Range | Newest | Step | Oldest missed repair | State |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    lines.push("", "## Ranges that exclude the newest version", "", "| Package | Place | Dependency | Section | Range | Newest | Step | It misses | Oldest missed repair | State |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const x of r.rows) {
-      lines.push(`| ${x.name ?? "no name"} | ${placeOf(x)} | ${x.dep} | ${x.type} | ${cell(x.range)}${x.source === "npm" ? " (on npm)" : ""} | ${x.latest} | ${x.step} | ${x.repair === null ? "none" : `${x.repair.version}, ${x.repair.ageDays} days`} | ${stateOf(x)} |`);
+      lines.push(`| ${x.name ?? "no name"} | ${placeOf(x)} | ${x.dep} | ${x.type} | ${cell(x.range)}${x.source === "npm" ? " (on npm)" : ""} | ${x.latest} | ${x.step} | ${MISSING_WORDS[x.missing]} | ${x.repair === null ? "none" : `${x.repair.version}, ${x.repair.ageDays} days`} | ${stateOf(x)} |`);
     }
   }
   const held = r.rows.filter((x) => x.held !== null);

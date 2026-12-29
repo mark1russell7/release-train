@@ -9,6 +9,7 @@
  */
 import { parseChangelog, sectionMarksBreak } from "@mark1russell7/site-pages";
 import semver from "semver";
+import { changelogTexts } from "./change-notes.ts";
 import { BLOCKED_LABEL, TRAIN_BRANCH, fingerprint, type ReleaseItem, type RepoUpdate, type UpdateItem } from "./apply.ts";
 
 /** The start of the name of each branch with one breaking step. */
@@ -124,17 +125,9 @@ export function breakText(changelog: string, from: string | null, to: string): s
       .map((s) => s.version)
       .filter((v) => semver.valid(v) && semver.lte(v, to) && (from === null ? v === to : semver.gt(v, from))),
   );
-  const sections: string[][] = [];
-  let open: string[] | null = null;
-  for (const line of changelog.split(/\r?\n/)) {
-    if (/^#{1,2}\s/.test(line)) {
-      const version = /^##\s+\[?v?(\d+\.\d+\.\d+[^\s\]]*)/.exec(line)?.[1];
-      open = version !== undefined && wanted.has(version) ? [`**${version}**`] : null;
-      if (open) sections.push(open);
-    } else open?.push(line);
-  }
-  const text = sections
-    .map((lines) => lines.join("\n").trim())
+  const text = changelogTexts(changelog)
+    .filter((section) => wanted.has(section.version))
+    .map((section) => `**${section.version}**\n${section.text}`.trim())
     .filter(sectionMarksBreak)
     .join("\n\n");
   if (text === "") return null;

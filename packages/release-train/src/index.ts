@@ -29,6 +29,7 @@ export * from "./meter.ts";
 export * from "./budget.ts";
 export * from "./train-week.ts";
 export * from "./ranges.ts";
+export * from "./change-notes.ts";
 export * from "./report-form.ts";
 export * from "./report-move.ts";
 export * from "./report-list.ts";
