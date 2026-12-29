@@ -1,6 +1,7 @@
 // The meter of the GitHub requests of a run. It counts each request by its route: the method and the path with each
 // variable segment replaced. The template holds only the words of the API and the placeholders, so it holds no name of
 // a repository, a branch or a file, and the public report can show it.
+import { isUnderBase, withoutEndSlash } from "@mark1russell7/files/url-path";
 import type { FetchFn } from "./collect.ts";
 import type { RateLimitRead } from "./github.ts";
 
@@ -165,10 +166,8 @@ export function routeTemplate(method: string, url: string, apiBase: string = GIT
   } catch {
     return null;
   }
-  if (target.origin !== base.origin) return null;
-  const prefix = base.pathname.replace(/\/+$/, "");
-  if (prefix !== "" && target.pathname !== prefix && !target.pathname.startsWith(`${prefix}/`)) return null;
-  const segments = target.pathname.slice(prefix.length).split("/").filter((s) => s !== "");
+  if (target.origin !== base.origin || !isUnderBase(target.pathname, base.pathname)) return null;
+  const segments = target.pathname.slice(withoutEndSlash(base.pathname).length).split("/").filter((s) => s !== "");
   const out: string[] = [];
   let i = 0;
   const head = segments[0];
