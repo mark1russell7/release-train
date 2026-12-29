@@ -1,6 +1,5 @@
-import { ACTIONS_COMMIT, parseWorkflow, summaryJob } from "@mark1russell7/conventions";
+import { ACTIONS_COMMIT, parseAction, parseWorkflow, summaryJob } from "@mark1russell7/conventions";
 import { escapeRegExp } from "@mark1russell7/text";
-import { parse as parseYaml } from "yaml";
 import { TREE_QUERY } from "./github.ts";
 import type { GitHub, TreeAnswer } from "./github.ts";
 import { TEMPLATE_REPO } from "./sync.ts";
@@ -308,21 +307,12 @@ export async function readTemplateForms(gh: GitHub, owner: string): Promise<Temp
         out.unread.push(`${path} has no action.yml.`);
         continue;
       }
-      let steps: unknown[] = [];
-      try {
-        const doc = parseYaml(yml) as { runs?: { steps?: unknown } } | null;
-        const raw = doc?.runs?.steps;
-        steps = Array.isArray(raw) ? (raw as unknown[]) : [];
-      } catch (e) {
-        out.unread.push(`${path}/action.yml does not parse: ${e instanceof Error ? e.message : String(e)}`);
-        continue;
-      }
-      for (const step of steps) {
-        const run = typeof (step as { run?: unknown }).run === "string" ? (step as { run: string }).run : "";
-        const uses = typeof (step as { uses?: unknown }).uses === "string" ? (step as { uses: string }).uses : "";
-        const inner = templateAction(uses, owner);
+      const parsed = parseAction(`${path}/action.yml`, yml);
+      for (const fault of parsed.faults) out.unread.push(`${parsed.file} has a fault: ${JSON.stringify(fault)}`);
+      for (const step of parsed.steps) {
+        const inner = templateAction(step.uses, owner);
         if (inner !== null) actions.add(inner);
-        const s = readScript(run, `${path}/action.yml`);
+        const s = readScript(step.run, parsed.file);
         for (const prefix of s.prefixes) {
           let found = 0;
           for (const jq of s.jqFiles) {
