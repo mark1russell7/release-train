@@ -222,8 +222,8 @@ importers:
         specifier: ^0.74.9
         version: 0.74.15(@procedures/client@0.60.1)(zod@4.6.7)
       '@mark1russell7/files':
-        specifier: ^0.0.16
-        version: 0.0.16
+        specifier: ^0.0.17
+        version: 0.0.17
       '@mark1russell7/optional':
         specifier: ^1.5.1
         version: 1.10.1
@@ -587,8 +587,8 @@ packages:
     resolution: {integrity: sha512-i43ZLUa2jfIqz3FHm89S226usUWvgQ2dw7Vf58oGifLDNOWdOZAJ7H6ULKeYPpZItKJQkLn97RKxfC53QTZw9w==}
     engines: {node: '>=22'}
 
-  '@mark1russell7/files@0.0.16':
-    resolution: {integrity: sha512-5jfueYXiVZKzg7TZnGPqB0DWkAf9hOYkztld0ZMUHXGES2Hg1ztYkO8qp8IsJEtgWQqwmf7/3x+JO63ahNd6Mw==}
+  '@mark1russell7/files@0.0.17':
+    resolution: {integrity: sha512-L1oJznbK6nmt4gys/UX52cNWkcySx5HB0+rObTUu7GrpYSTCce68IHp9LZbwXL/g4m2Hxpeuz68J6dxqzFcEqg==}
     engines: {node: '>=22'}
 
   '@mark1russell7/files@0.0.3':
@@ -1901,7 +1901,7 @@ snapshots:
 
   '@mark1russell7/files@0.0.13': {}
 
-  '@mark1russell7/files@0.0.16': {}
+  '@mark1russell7/files@0.0.17': {}
 
   '@mark1russell7/files@0.0.3': {}
 
