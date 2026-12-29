@@ -38,6 +38,7 @@ import type { RunFn } from "./workspace.ts";
 import { RateStop, requestMeter } from "./meter.ts";
 import { keptGitHubFetch, keptSecretProblem, openTrainKept, sealTrainKept } from "./kept.ts";
 import type { KeptRun } from "./kept.ts";
+import type { RangeReads } from "./ranges-reads.ts";
 
 /** The options of the command line. */
 export interface CliOptions {
@@ -85,8 +86,10 @@ export interface CliOptions {
   rateNeed: number | null;
   /** `apply`: the part of the hourly limit of each token that the train uses, above 0 and at most 1 (`DEFAULT_PART`). */
   ratePart: number;
-  /** `apply`: the longest wait for the reset of the rate limit, in minutes. */
+  /** `apply` and `ranges`: the longest wait for the reset of the rate limit, in minutes. */
   rateWait: number;
+  /** `ranges`: the most requests of the run, to GitHub and to npm together. */
+  maxRequests: number;
   /** `apply`: the public packages with a security fix. Their updates go first and pass the limit of pushes. */
   urgent: string[] | null;
   /** `apply`: the run takes the urgent names of each run that it replaced. Only a live run sets this option. */
@@ -106,7 +109,7 @@ export interface CliOptions {
   /** `apply`: the state file of the train. The run reads it at the start and writes it at the end. */
   state?: string;
   /**
-   * `apply`: the sealed file of the kept answers of the GitHub API. The run opens it at the start and seals it at the end. The
+   * `apply` and `ranges`: the sealed file of the kept answers of the GitHub API, and for `ranges` of npm too. The run opens it at the start and seals it at the end. The
    * secret of the seal is the environment variable RELEASE_TRAIN_KEPT_KEY. With no usable secret, the run keeps no answer.
    */
   kept?: string;
@@ -158,6 +161,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     rateNeed: null,
     ratePart: DEFAULT_PART,
     rateWait: DEFAULT_WAIT_MINUTES,
+    maxRequests: MAX_RANGE_REQUESTS,
     urgent: null,
     takeReplaced: false,
     since: defaultSince(),
@@ -221,6 +225,11 @@ export function parseArgs(argv: readonly string[]): CliOptions {
       const v = Number(value());
       if (!Number.isInteger(v) || v < 0) throw new Error(`--max-pushes needs a whole number of 0 or more.`);
       o.maxPushes = v;
+    }
+    else if (a === "--max-requests") {
+      const v = Number(value());
+      if (!Number.isInteger(v) || v < 1) throw new Error(`--max-requests needs a whole number of 1 or more.`);
+      o.maxRequests = v;
     }
     else if (a === "--rate-need") {
       const v = Number(value());
@@ -782,6 +791,13 @@ async function runLag(o: CliOptions): Promise<number> {
   return o.gate && lagOver(report) ? 1 : 0;
 }
 
+/**
+ * The most requests of one run of `ranges`. On 2026-12-29, a run with no kept answers sent 1,479 requests for 67 public
+ * repositories and 217 packages. The daily run also reads the private ones, one third more repositories, so it
+ * sends approximately 2,000 requests. The limit is two times that count, so only a run with a fault gets to it.
+ */
+export const MAX_RANGE_REQUESTS = 4000;
+
 /** The parts of the command `ranges` that a test replaces. */
 export interface RangesCliDeps {
   /** The `fetch` of the run. The default is the global `fetch`. */
@@ -811,7 +827,21 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
     }
   };
   const redact = (text: string): string => (o.showPrivate ? text : redactNames(text, secrets, key));
+  const log = (line: string): void => void process.stderr.write(`${redact(line)}\n`);
+  let reads: RangeReads | null = null;
+  let complete = false;
   try {
+    const { openRangeReads } = await import("./ranges-reads.ts");
+    reads = await openRangeReads({
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      maxRequests: o.maxRequests,
+      need: o.rateNeed ?? 0,
+      part: o.ratePart,
+      maxWaitMs: o.rateWait * 60_000,
+      kept: o.kept,
+      secret: process.env["RELEASE_TRAIN_KEPT_KEY"] ?? "",
+      log,
+    });
     // The procedure client loads only for this command, so the other commands start as fast as before.
     const { callRanges } = await import("./ranges-procedure.ts");
     const now = o.now ?? new Date();
@@ -827,12 +857,13 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
         // A hold can name a private repository by its hash, also in a run that shows the names. That run needs the same key.
         label: (repo) => hashName(repo, o.showPrivate ? hashKey() : key),
         accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
-        ...(deps.fetch ? { fetch: deps.fetch } : {}),
-        log: (line) => void process.stderr.write(`${redact(line)}\n`),
+        fetch: reads.fetch,
+        log,
         onRepos: (repos) => hide(repos.filter((r) => r.private).map((r) => r.name)),
         onPrivatePackages: hide,
       },
     );
+    complete = report.skipped === 0;
     const shown = o.showPrivate ? report : publicRanges(report, key);
     const json = `${redact(JSON.stringify(shown, null, 2))}\n`;
     if (o.out) writeFileSync(o.out, json);
@@ -844,6 +875,8 @@ export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promis
   } catch (e) {
     process.stderr.write(`${redact(e instanceof Error ? e.message : String(e))}\n`);
     return 1;
+  } finally {
+    await reads?.close(complete);
   }
 }
 
