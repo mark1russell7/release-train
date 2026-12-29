@@ -272,6 +272,16 @@ describe("readTemplateForms", () => {
     const noJq = withFile(TEMPLATE, ".github/actions/gate-summary", "summary.jq", '"ok"');
     expect((await readTemplateForms(templateGitHub(noJq), OWNER)).unread).toEqual(['.github/actions/gate-summary/action.yml changes "FAIL " into an error, and no jq file of the step gives a line with it.']);
 
+    // An action file with a YAML fault gives no step, so the reader reports the fault and its place.
+    const badYaml = withFile(TEMPLATE, ".github/actions/gate-summary", "action.yml", "name: gate-summary\nname: again\n");
+    const faults = (await readTemplateForms(templateGitHub(badYaml), OWNER)).unread;
+    expect(faults).toHaveLength(1);
+    expect(faults[0]).toMatch(/^\.github\/actions\/gate-summary\/action\.yml has a fault: \{"line":2,/);
+
+    // An action that is not composite gives no step, so its error forms are not in the read.
+    const using = withFile(TEMPLATE, ".github/actions/gate-summary", "action.yml", "name: gate-summary\nruns:\n  using: Composite\n  steps:\n    - run: echo \"::error::a new fault\"\n");
+    expect((await readTemplateForms(templateGitHub(using), OWNER)).unread).toEqual(['.github/actions/gate-summary/action.yml gives no step, and its runs.using is "Composite".']);
+
     const printf = withFile(TEMPLATE, ".github/workflows", "ci.yml", CI_YML.replace('echo "::error::no job in needs"', "printf '::error::%s\\n' none"));
     expect((await readTemplateForms(templateGitHub(printf), OWNER)).unread).toEqual([".github/workflows/ci.yml (CI OK) writes an error that the reader cannot read: if [ ! -s results ]; then printf '::error::%s\\n' none; exit 1; fi"]);
 
