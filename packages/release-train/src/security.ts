@@ -124,18 +124,30 @@ export function advisoryRange(text: string): string[] | null {
   return parts.every((part) => part !== null) ? parts : null;
 }
 
-/** This function gives the ranges of one page of a list of advisories. The two lists of GitHub have the same fields here. */
-export function advisoryRanges(page: unknown): { ranges: AdvisoryRange[]; unreadable: number } {
+/**
+ * This function gives the ranges of one page of a list of advisories, and the ids of the withdrawn ones. The two lists of GitHub
+ * have the same fields here. A package with one range that is not readable gets no range of that advisory. The other ranges
+ * alone can show a version as good that the advisory covers.
+ */
+export function advisoryRanges(page: unknown): { ranges: AdvisoryRange[]; unreadable: number; withdrawn: string[] } {
   const ranges: AdvisoryRange[] = [];
+  const withdrawn: string[] = [];
   let unreadable = 0;
   for (const advisory of Array.isArray(page) ? (page as unknown[]) : []) {
-    if (!isRecord(advisory) || textOf(advisory, "withdrawn_at") !== undefined) continue;
+    if (!isRecord(advisory)) continue;
     // Only the list of a repository has a state. A draft is not public, so its id must not go into a public log.
     const state = textOf(advisory, "state");
     if (state !== undefined && state !== "published") continue;
     const id = textOf(advisory, "ghsa_id");
     const vulnerabilities = advisory["vulnerabilities"];
-    if (id === undefined || !Array.isArray(vulnerabilities)) continue;
+    if (id === undefined) continue;
+    if (textOf(advisory, "withdrawn_at") !== undefined) {
+      withdrawn.push(id);
+      continue;
+    }
+    if (!Array.isArray(vulnerabilities)) continue;
+    const own: AdvisoryRange[] = [];
+    const partial = new Set<string | undefined>();
     const level = advisoryLevel(textOf(advisory, "severity"));
     for (const v of vulnerabilities as unknown[]) {
       const target = isRecord(v) ? v["package"] : undefined;
@@ -144,14 +156,16 @@ export function advisoryRanges(page: unknown): { ranges: AdvisoryRange[]; unread
       const range = advisoryRange(textOf(v, "vulnerable_version_range") ?? "");
       if (name === undefined || range === null) {
         unreadable += 1;
+        partial.add(name);
         continue;
       }
       // The global list has the first field, and the list of a repository has the second one.
       const patched = [textOf(v, "first_patched_version"), textOf(v, "patched_versions")].find((version) => version !== undefined && isVersion(version)) ?? null;
-      ranges.push(...range.map((part) => ({ id, package: name, range: part, level, patched })));
+      own.push(...range.map((part) => ({ id, package: name, range: part, level, patched })));
     }
+    ranges.push(...own.filter((r) => !partial.has(r.package)));
   }
-  return { ranges, unreadable };
+  return { ranges, unreadable, withdrawn };
 }
 
 /**
@@ -169,6 +183,7 @@ export async function readAdvisories(gh: GitHub, targets: readonly AdvisoryTarge
   for (const repo of repos) lists.push(`/repos/${repo}/security-advisories?state=published&per_page=100`);
   const known = new Set(names);
   const found = new Map<string, AdvisoryRange>();
+  const gone = new Set<string>();
   const reading: AdvisoryReading = { ranges: [], failed: 0, unreadable: 0 };
   // One advisory can be in more than one source. Another package of the advisory is not a package of the owner.
   const keep = (ranges: readonly AdvisoryRange[]): void => {
@@ -180,8 +195,9 @@ export async function readAdvisories(gh: GitHub, targets: readonly AdvisoryTarge
       for (let page = 0; path !== null && page < ADVISORY_PAGES; page++) {
         const answer: { ok: boolean; data: unknown; next?: string | null } = await gh.request<unknown>("GET", path);
         if (!answer.ok || !Array.isArray(answer.data)) break;
-        const { ranges, unreadable } = advisoryRanges(answer.data);
+        const { ranges, unreadable, withdrawn } = advisoryRanges(answer.data);
         reading.unreadable += unreadable;
+        for (const id of withdrawn) gone.add(id);
         keep(ranges);
         path = answer.next ?? null;
       }
@@ -205,7 +221,8 @@ export async function readAdvisories(gh: GitHub, targets: readonly AdvisoryTarge
       reading.failed += 1;
     }
   }
-  reading.ranges = [...found.values()];
+  // Another list can have an older copy of a withdrawn advisory
+  reading.ranges = [...found.values()].filter((r) => !gone.has(r.id));
   return reading;
 }
 

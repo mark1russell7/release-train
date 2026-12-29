@@ -47,6 +47,8 @@ export interface OsvQuery {
 export interface OsvBatch {
   ids: string[];
   next: OsvQuery[];
+  /** The count of the results and the ids that are not readable. */
+  bad: number;
 }
 
 /** The ranges of one record. `unreadable` counts the packages of the record with a range that the train cannot read. */
@@ -79,27 +81,31 @@ export function osvRecordRequest(id: string, api: string = OSV_API): Exchange {
 }
 
 /**
- * This function gives the ids of the answer of a batch, or null when the answer is not complete. A complete answer has one
- * result for each query, in the order of the queries. A package with no record has the result `{}`.
+ * This function gives the ids of the answer of a batch. A complete answer has one result for each query, in the order of the
+ * queries, and the function gives null for another count. A package with no record has the result `{}`. A result or an id
+ * that is not readable counts in `bad`, and the other ids stay.
  */
 export function osvBatch(answer: unknown, queries: readonly OsvQuery[]): OsvBatch | null {
   const results = isRecord(answer) ? answer["results"] : undefined;
   if (!Array.isArray(results) || results.length !== queries.length) return null;
   const ids = new Set<string>();
   const next: OsvQuery[] = [];
+  let bad = 0;
   for (const [index, result] of (results as unknown[]).entries()) {
-    if (!isRecord(result)) return null;
-    const vulns = result["vulns"] ?? [];
-    if (!Array.isArray(vulns)) return null;
+    const vulns = isRecord(result) ? (result["vulns"] ?? []) : null;
+    if (!isRecord(result) || !Array.isArray(vulns)) {
+      bad += 1;
+      continue;
+    }
     for (const vuln of vulns as unknown[]) {
       const id = isRecord(vuln) ? textOf(vuln, "id") : undefined;
-      if (id === undefined || !OSV_ID.test(id)) return null;
-      ids.add(id);
+      if (id !== undefined && OSV_ID.test(id)) ids.add(id);
+      else bad += 1;
     }
     const page = textOf(result, "next_page_token");
     if (page !== undefined && page !== "") next.push({ package: queries[index]!.package, page });
   }
-  return { ids: [...ids], next };
+  return { ids: [...ids], next, bad };
 }
 
 /**
@@ -179,7 +185,8 @@ function jsonOf(text: string): unknown {
 /**
  * This function reads the advisories of the packages from OSV. It does not throw, and it ends after `readLimitMs`. An answer that is
  * late, cut or not complete makes `failed` 1, and the reading keeps the records that the function read to the end. One bad
- * record does not stop the reads of the other records. The function `log` gets one line for all the faults.
+ * answer does not stop the other reads. The function `log` gets one line for all the faults. The line names no advisory, because
+ * the log is public and an advisory can show the update of a private repository.
  */
 export async function readOsv(names: readonly string[], o: OsvOptions = {}): Promise<AdvisoryReading> {
   const reading: AdvisoryReading = { ranges: [], failed: 0, unreadable: 0 };
@@ -195,6 +202,15 @@ export async function readOsv(names: readonly string[], o: OsvOptions = {}): Pro
     if (reply.status !== 200) throw new Error(`HTTP ${reply.status} for ${what}`);
     return jsonOf(reply.body);
   };
+  /** This function does one read. A fault of it does not stop the next one, but the end of the full read does. */
+  const attempt = async (step: () => Promise<void>): Promise<void> => {
+    try {
+      await step();
+    } catch (error) {
+      signal.throwIfAborted();
+      fail(errorMessage(error));
+    }
+  };
   try {
     const ids = new Set<string>();
     let queries: OsvQuery[] = [...new Set(names)].sort().map((name) => ({ package: name, page: null }));
@@ -202,26 +218,24 @@ export async function readOsv(names: readonly string[], o: OsvOptions = {}): Pro
       const next: OsvQuery[] = [];
       for (let i = 0; i < queries.length; i += OSV_BATCH_MAX) {
         const part = queries.slice(i, i + OSV_BATCH_MAX);
-        const batch = osvBatch(await ask("the batch query", osvBatchRequest(part, api)), part);
-        if (batch === null) fail("the answer of the batch query is not complete");
-        for (const id of batch?.ids ?? []) ids.add(id);
-        next.push(...(batch?.next ?? []));
+        await attempt(async () => {
+          const batch = osvBatch(await ask("the batch query", osvBatchRequest(part, api)), part);
+          if (batch === null || batch.bad > 0) fail("the answer of the batch query is not complete");
+          for (const id of batch?.ids ?? []) ids.add(id);
+          next.push(...(batch?.next ?? []));
+        });
       }
       queries = next;
     }
     if (queries.length > 0) fail(`the batch query has more than ${ADVISORY_PAGES} pages`);
     if (ids.size > OSV_RECORDS_MAX) fail(`${ids.size} records are more than the limit of ${OSV_RECORDS_MAX}`);
     for (const id of [...ids].sort().slice(0, OSV_RECORDS_MAX)) {
-      try {
-        const record = osvRecord(await ask(`the record ${id}`, osvRecordRequest(id, api)), id);
-        if (record === null) throw new Error(`the record ${id} is not complete`);
+      await attempt(async () => {
+        const record = osvRecord(await ask("a record", osvRecordRequest(id, api)), id);
+        if (record === null) throw new Error("a record is not complete");
         reading.ranges.push(...record.ranges);
         reading.unreadable += record.unreadable;
-      } catch (error) {
-        // The end of the full read stops each later request too
-        signal.throwIfAborted();
-        fail(errorMessage(error));
-      }
+      });
     }
   } catch (error) {
     fail(errorMessage(error));

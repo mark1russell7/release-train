@@ -48,13 +48,17 @@ describe("osvBatch", () => {
 
   it("gives each id one time, and the next pages", () => {
     const answer = { results: [{ vulns: [{ id: ID }, { id: "MAL-2026-1" }], next_page_token: "p2" }, { vulns: [{ id: ID }] }] };
-    expect(osvBatch(answer, two)).toEqual({ ids: [ID, "MAL-2026-1"], next: [{ package: "one", page: "p2" }] });
-    expect(osvBatch({ results: [{}, {}] }, two)).toEqual({ ids: [], next: [] });
+    expect(osvBatch(answer, two)).toEqual({ ids: [ID, "MAL-2026-1"], next: [{ package: "one", page: "p2" }], bad: 0 });
+    expect(osvBatch({ results: [{}, {}] }, two)).toEqual({ ids: [], next: [], bad: 0 });
   });
 
-  it("gives null for an answer that is not complete, and for an id with an unsafe character", () => {
-    for (const answer of [undefined, null, {}, { results: [] }, { results: [{}] }, { results: [{}, null] }, { results: [{ vulns: {} }, {}] }, { results: [{ vulns: [{}] }, {}] }, { results: [{ vulns: [{ id: "GHSA-a](http://x)" }] }, {}] }]) {
-      expect(osvBatch(answer, two)).toBeNull();
+  it("gives null for an answer with another count of results", () => {
+    for (const answer of [undefined, null, {}, { results: [] }, { results: [{}] }]) expect(osvBatch(answer, two)).toBeNull();
+  });
+
+  it("counts a result and an id that are not readable, and keeps the other ids", () => {
+    for (const result of [null, { vulns: {} }, { vulns: [{}] }, { vulns: [{ id: "GHSA-a](http://x)" }] }]) {
+      expect(osvBatch({ results: [result, { vulns: [{ id: ID }] }] }, two)).toEqual({ ids: [ID], next: [], bad: 1 });
     }
   });
 });
@@ -127,6 +131,20 @@ describe("readOsv", () => {
     expect(endless.requests).toHaveLength(ADVISORY_PAGES);
   });
 
+  it("reads the records of the first page when the second page fails", async () => {
+    const page = json({ results: [{ vulns: [{ id: ID }], next_page_token: "p2" }] });
+    const { reading, lines } = await read([batchRoute(page, { status: 404, body: "{}" }), recordRoute(json(record()))]);
+    expect(reading).toEqual({ ranges: [RANGE], failed: 1, unreadable: 0 });
+    expect(lines).toEqual(["OSV: HTTP 404 for the batch query"]);
+  });
+
+  it("names no advisory in the line of a late record", async () => {
+    const { reading, lines } = await read([batchRoute(ONE), recordRoute({ ...json(record()), delayMs: 5000 })], { requestLimitMs: 100 });
+    expect(reading.failed).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain("GHSA");
+  });
+
   /** Each fault of the batch query gives the plan with no OSV: no range and one failed source. */
   const text = JSON.stringify({ results: [{ vulns: [{ id: ID }] }] });
   const faults: [string, ScriptedReply, OsvOptions][] = [
@@ -156,7 +174,7 @@ describe("readOsv", () => {
     const cut: ScriptedReply = { body: JSON.stringify(record({ id: "MAL-2026-1" })).slice(0, 60), framing: "close" };
     const { reading, lines } = await read([batchRoute(both), recordRoute(json(record())), recordRoute(cut, "MAL-2026-1")]);
     expect(reading).toEqual({ ranges: [RANGE], failed: 1, unreadable: 0 });
-    expect(lines).toEqual(["OSV: the record MAL-2026-1 is not complete"]);
+    expect(lines).toEqual(["OSV: a record is not complete"]);
   });
 
   it("reads the later records after records that fail", async () => {
@@ -165,6 +183,6 @@ describe("readOsv", () => {
     const routes = bad.map((reply, i) => recordRoute(reply, ids[i]));
     const { reading, lines } = await read([batchRoute(json({ results: [{ vulns: ids.map((id) => ({ id })) }] })), ...routes, recordRoute(json(record()))]);
     expect(reading).toEqual({ ranges: [RANGE], failed: 1, unreadable: 0 });
-    expect(lines).toEqual([`OSV: HTTP 404 for the record ${ids[0]}. Count of the other faults: 1`]);
+    expect(lines).toEqual(["OSV: HTTP 404 for a record. Count of the other faults: 1"]);
   });
 });

@@ -69,7 +69,7 @@ describe("advisoryRanges", () => {
       { ghsa_id: GHSA, vulnerabilities: [{ package: { ecosystem: "pip", name: "fix" }, vulnerable_version_range: "< 1.0.1" }] },
       advisory("fix", "< 1.0.2", { state: "published" }),
     ];
-    expect(advisoryRanges(page)).toEqual({ ranges: [known("fix", "<1.0.2")], unreadable: 0 });
+    expect(advisoryRanges(page)).toEqual({ ranges: [known("fix", "<1.0.2")], unreadable: 0, withdrawn: [GHSA] });
   });
 
   it("reads the level and the first good version of the two lists", () => {
@@ -81,8 +81,8 @@ describe("advisoryRanges", () => {
   });
 
   it("counts a range that it cannot read, and reads a wrong form as nothing", () => {
-    expect(advisoryRanges([advisory("fix", "")])).toEqual({ ranges: [], unreadable: 1 });
-    for (const page of [null, {}, [null], [{ ghsa_id: GHSA }], [{ ghsa_id: GHSA, vulnerabilities: [null] }]]) expect(advisoryRanges(page)).toEqual({ ranges: [], unreadable: 0 });
+    expect(advisoryRanges([advisory("fix", "")])).toEqual({ ranges: [], unreadable: 1, withdrawn: [] });
+    for (const page of [null, {}, [null], [{ ghsa_id: GHSA }], [{ ghsa_id: GHSA, vulnerabilities: [null] }]]) expect(advisoryRanges(page)).toEqual({ ranges: [], unreadable: 0, withdrawn: [] });
   });
 });
 
@@ -252,6 +252,24 @@ describe("readAdvisories", () => {
     const { ranges } = await readAdvisories(gh, targets, more);
     expect(ranges).toEqual([known("@ex/fix", "<1.0.1"), known("@ex/two", "*"), other]);
     expect(securityChanges([{ dep: "@ex/fix", from: "1.0.0", to: "1.0.1" }], ranges).fixes[0]?.advisories).toEqual([fact()]);
+  });
+
+  it("takes the full copy of an advisory when GitHub has one range that is not readable", async () => {
+    const vulnerabilities = ["< 1.0.1", "2.x before the fix"].flatMap((range) => advisory("@ex/fix", range)["vulnerabilities"]);
+    const { gh } = client((path) => (path.startsWith("/repos") ? {} : { data: [{ ...advisory("@ex/fix", ""), vulnerabilities }] }));
+    const copy = [known("@ex/fix", "<1.0.1"), known("@ex/fix", ">=2.0.0|<2.0.1")];
+    const alone = await readAdvisories(gh, targets);
+    expect(alone).toEqual({ ranges: [], failed: 0, unreadable: 1 });
+    const { ranges } = await readAdvisories(gh, targets, async () => ({ ranges: copy, failed: 0, unreadable: 0 }));
+    expect(ranges).toEqual(copy);
+    expect(securityChanges([{ dep: "@ex/fix", from: "1.0.0", to: "2.0.0" }], ranges)).toMatchObject({ fixes: [], covered: [{ dep: "@ex/fix" }] });
+  });
+
+  it("leaves out each copy of an advisory that GitHub shows as withdrawn", async () => {
+    const { gh } = client((path) => ({ data: [{ ...advisory("@ex/fix", "< 1.0.1"), ...(path.startsWith("/repos") ? {} : { withdrawn_at: "2026-01-02T00:00:00Z" }) }] }));
+    const other = known("@ex/fix", "<1.0.1", "MAL-2026-1");
+    const more = async () => ({ ranges: [known("@ex/fix", "<1.0.1"), other], failed: 0, unreadable: 0 });
+    expect((await readAdvisories(gh, targets, more)).ranges).toEqual([other]);
   });
 
   it("keeps the lists of GitHub when the third source fails", async () => {
