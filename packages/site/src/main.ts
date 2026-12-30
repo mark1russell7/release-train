@@ -3,6 +3,7 @@
  * Then it draws the result: the train of actions in waves, the state of each package, and each wait and block.
  */
 
+import { setupTheme } from "@mark1russell7/site-pages/chrome";
 import type { Action, EdgeState, NodeState, Plan } from "@release-train/release-train/src/plan.ts";
 import type { Bump } from "@release-train/release-train/src/plan.ts";
 import { actionLine, BOX, dependencyDrawing, KIND_LABEL, semverReason, STATUS_LABEL, trainDrawing } from "./layout.ts";
@@ -170,11 +171,11 @@ function boxLabel(id: string): { title: string; kind: string; line: string; tone
     const a = state.plan.actions.find((x) => x.id === id) as Action;
     const tone = a.blocked ? "blocked" : a.kind;
     const kind = a.blocked ? `Blocked ${KIND_LABEL[a.kind].toLowerCase()}` : KIND_LABEL[a.kind];
-    return { title: a.repo, kind, line: actionLine(a), tone, aria: `${wave(a.wave)}, ${kind} of ${a.repo}` };
+    return { title: a.repo, kind, line: actionLine(a), tone, aria: `${wave(a.wave)}, ${a.repo}` };
   }
   const n = state.plan.nodes.find((x) => x.id === id) as NodeState;
   const version = n.kind === "app" ? "app" : n.next ? `${n.npmLatest ?? "new"} → ${n.next}` : (n.npmLatest ?? n.version ?? "");
-  return { title: short(n.name), kind: STATUS_LABEL[n.status], line: version, tone: n.status, aria: `${n.name}: ${STATUS_LABEL[n.status]}` };
+  return { title: short(n.name), kind: STATUS_LABEL[n.status], line: version, tone: n.status, aria: n.name };
 }
 
 function renderCanvas(): void {
@@ -206,20 +207,24 @@ function renderCanvas(): void {
   root.append(arrows);
   for (const b of d.boxes) {
     const info = boxLabel(b.id);
+    // The name starts with the three texts of the box as they show, so a voice command can use them (WCAG 2.5.3)
+    const shown = [clip(info.title, 17), clip(info.kind, 18), clip(info.line, 18)];
     const g = svg("g", {
       class: `box t-${info.tone}${b.id === sel ? " sel" : ""}${hot.has(b.id) && b.id !== sel ? " near" : ""}`,
       transform: `translate(${b.x} ${b.y})`,
       tabindex: 0,
       role: "button",
       "data-id": b.id,
-      "aria-label": info.aria,
+      "aria-label": `${shown.join(" ")}. ${info.aria}`,
     });
     g.append(
       svg("rect", { width: BOX.w, height: BOX.h, rx: 9, class: "card-bg" }),
       svg("rect", { width: 5, height: BOX.h - 16, x: 7, y: 8, rx: 2.5, class: "stripe" }),
-      svg("text", { x: 20, y: 21, class: "box-title" }, clip(info.title, 17)),
-      svg("text", { x: 20, y: 38, class: "box-kind" }, clip(info.kind, 18)),
-      svg("text", { x: 20, y: 55, class: "box-line" }, clip(info.line, 18)),
+      svg("text", { x: 20, y: 21, class: "box-title" }, shown[0] ?? ""),
+      " ",
+      svg("text", { x: 20, y: 38, class: "box-kind" }, shown[1] ?? ""),
+      " ",
+      svg("text", { x: 20, y: 55, class: "box-line" }, shown[2] ?? ""),
     );
     root.append(g);
   }
@@ -463,32 +468,7 @@ document.addEventListener("keydown", (ev) => {
 
 // The theme: auto, light or dark. The choice stays in the browser.
 
-const THEME_KEY = "release-train-theme";
-function applyTheme(t: string): void {
-  if (t === "light" || t === "dark") document.documentElement.dataset["theme"] = t;
-  else delete document.documentElement.dataset["theme"];
-  byId("theme").textContent = `Theme: ${t === "light" || t === "dark" ? t : "auto"}`;
-}
-function readTheme(): string {
-  try {
-    return localStorage.getItem(THEME_KEY) ?? "auto";
-  } catch {
-    return "auto";
-  }
-}
-let theme = readTheme();
-byId("theme").addEventListener("click", () => {
-  const order = ["auto", "light", "dark"];
-  theme = order[(order.indexOf(theme) + 1) % order.length] ?? "auto";
-  try {
-    if (theme === "auto") localStorage.removeItem(THEME_KEY);
-    else localStorage.setItem(THEME_KEY, theme);
-  } catch {
-    // A browser with no storage keeps the theme until the next load.
-  }
-  applyTheme(theme);
-});
-applyTheme(theme);
+setupTheme(byId("theme") as HTMLButtonElement, "release-train-theme");
 
 byId("build").textContent = `${__BUILD__.sha} · ${__BUILD__.date}`;
 render();
