@@ -196,7 +196,7 @@ importers:
         version: 0.74.20(@mark1russell7/otel-ts@0.16.9)(@opentelemetry/api@1.10.0)(@procedures/client@0.60.1)(ws@8.23.4)(zod@4.6.7)
       '@mark1russell7/cue':
         specifier: ^8.0.0
-        version: 8.0.0
+        version: 8.0.1
       '@mark1russell7/ste-lint':
         specifier: ^0.12.0
         version: 0.12.5
@@ -222,11 +222,11 @@ importers:
         specifier: ^0.74.20
         version: 0.74.20(@mark1russell7/otel-ts@0.16.9)(@opentelemetry/api@1.10.0)(@procedures/client@0.60.1)(ws@8.23.4)(zod@4.6.7)
       '@mark1russell7/files':
-        specifier: ^0.0.17
-        version: 0.0.17
+        specifier: ^0.0.18
+        version: 0.0.18
       '@mark1russell7/optional':
         specifier: ^1.5.1
-        version: 1.10.1
+        version: 1.11.0
       '@mark1russell7/otel-ts':
         specifier: ^0.16.9
         version: 0.16.9
@@ -269,7 +269,7 @@ importers:
     devDependencies:
       '@mark1russell7/cue':
         specifier: ^8.0.0
-        version: 8.0.0
+        version: 8.0.1
       '@mark1russell7/rigor-generators':
         specifier: ^0.2.13
         version: 0.2.13
@@ -306,7 +306,7 @@ importers:
     devDependencies:
       '@mark1russell7/cue':
         specifier: ^8.0.0
-        version: 8.0.0
+        version: 8.0.1
       '@types/node':
         specifier: ^26.6.4
         version: 26.6.12
@@ -578,8 +578,8 @@ packages:
       zod:
         optional: true
 
-  '@mark1russell7/cue@8.0.0':
-    resolution: {integrity: sha512-v4bjYlm+zpIL2qCMlvGEwSfW0bMT4hq7xBTXZxeVLpBaXe7WIxb4jXtjMROZbhqyru1/UTu474uio6XzP99mhQ==}
+  '@mark1russell7/cue@8.0.1':
+    resolution: {integrity: sha512-0TxK7eyxDOn223+8uhSAoQAmCf9wRUlPqCzohgDtgp1L/AEYsw5CiSJ7UhdtFchfHRxfz5C4XEUATn4XWHRLfQ==}
     engines: {node: '>=22'}
     hasBin: true
 
@@ -591,8 +591,8 @@ packages:
     resolution: {integrity: sha512-5jfueYXiVZKzg7TZnGPqB0DWkAf9hOYkztld0ZMUHXGES2Hg1ztYkO8qp8IsJEtgWQqwmf7/3x+JO63ahNd6Mw==}
     engines: {node: '>=22'}
 
-  '@mark1russell7/files@0.0.17':
-    resolution: {integrity: sha512-L1oJznbK6nmt4gys/UX52cNWkcySx5HB0+rObTUu7GrpYSTCce68IHp9LZbwXL/g4m2Hxpeuz68J6dxqzFcEqg==}
+  '@mark1russell7/files@0.0.18':
+    resolution: {integrity: sha512-1WidfbdaifatmgW7gyefhpKbJqAxfnJH8maHe1guIpxmUhNKeib7CYFcdMb/PuA8XhN1AebPaRyAAiJ0Tse/Eg==}
     engines: {node: '>=22'}
 
   '@mark1russell7/files@0.0.3':
@@ -603,8 +603,8 @@ packages:
     resolution: {integrity: sha512-KakhISvwK/Q5NG8t7W+4kcyvaGZlHLIbHUeE4FgSMaIhYiK7kr8xzdu3iZEekNf20HuNXnXYRJPUmGHf1JfyyQ==}
     engines: {node: '>=22'}
 
-  '@mark1russell7/optional@1.10.1':
-    resolution: {integrity: sha512-APKLnMtuxmr/7anhUdYN/U0PPQWR7HvLkwQJwg+aZllNJzRKe7O+QMOFKv0jxOx39SPJQtPnf9N3X0nhX2qrGw==}
+  '@mark1russell7/optional@1.11.0':
+    resolution: {integrity: sha512-DS93Yblygp5HvsrKDZ/UACAidZMf0UfAqw74Xb8nlB/wC/6TyLqPIuhm4XX8O2uPIAYQr7XMeZxQG9QX95lQsQ==}
     engines: {node: '>=22.12'}
 
   '@mark1russell7/otel-ts@0.16.9':
@@ -1857,7 +1857,7 @@ snapshots:
   '@mark1russell7/collections@0.10.2(zod@4.6.7)':
     dependencies:
       '@mark1russell7/algebra': 0.8.10(zod@4.6.7)
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-statistics': 0.1.29
     transitivePeerDependencies:
       - zod
@@ -1865,7 +1865,7 @@ snapshots:
   '@mark1russell7/collections@0.11.6(zod@4.6.7)':
     dependencies:
       '@mark1russell7/algebra': 0.8.10(zod@4.6.7)
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-statistics': 0.2.51
     transitivePeerDependencies:
       - zod
@@ -1873,7 +1873,7 @@ snapshots:
   '@mark1russell7/collections@0.12.8(zod@4.6.7)':
     dependencies:
       '@mark1russell7/algebra': 0.9.24(zod@4.6.7)
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/otel-ts': 0.16.9
       '@mark1russell7/rigor-statistics': 0.2.51
     transitivePeerDependencies:
@@ -1907,7 +1907,7 @@ snapshots:
       '@mark1russell7/code-shape': 0.0.4
       '@mark1russell7/collections': 0.12.8(zod@4.6.7)
       '@mark1russell7/files': 0.0.13
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-generators': 0.2.14
       '@mark1russell7/service': 0.13.9(@mark1russell7/otel-ts@0.16.9)(@opentelemetry/api@1.10.0)(ws@8.23.4)(zod@4.6.7)
       '@mark1russell7/text': 0.0.40
@@ -1950,7 +1950,7 @@ snapshots:
       - pg
       - ws
 
-  '@mark1russell7/cue@8.0.0':
+  '@mark1russell7/cue@8.0.1':
     dependencies:
       '@mark1russell7/text': 0.0.52
 
@@ -1958,13 +1958,13 @@ snapshots:
 
   '@mark1russell7/files@0.0.16': {}
 
-  '@mark1russell7/files@0.0.17': {}
+  '@mark1russell7/files@0.0.18': {}
 
   '@mark1russell7/files@0.0.3': {}
 
   '@mark1russell7/integer@0.1.3': {}
 
-  '@mark1russell7/optional@1.10.1': {}
+  '@mark1russell7/optional@1.11.0': {}
 
   '@mark1russell7/otel-ts@0.16.9':
     dependencies:
@@ -1974,7 +1974,7 @@ snapshots:
   '@mark1russell7/package-id@0.1.4(zod@4.6.7)':
     dependencies:
       '@mark1russell7/collections': 0.12.8(zod@4.6.7)
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-generators': 0.2.13
       yaml: 2.9.1
     transitivePeerDependencies:
@@ -2037,13 +2037,13 @@ snapshots:
 
   '@mark1russell7/rigor-statistics@0.2.51':
     dependencies:
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-generators': 0.2.13
 
   '@mark1russell7/rigor-testkit@0.3.14(@opentelemetry/api@1.10.0)(fast-check@4.11.1)(vitest@5.1.2)':
     dependencies:
       '@mark1russell7/files': 0.0.16
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-generators': 0.2.14
       '@mark1russell7/rigor-statistics': 0.2.51
       '@mark1russell7/text': 0.0.52
@@ -2097,7 +2097,7 @@ snapshots:
   '@mark1russell7/site-pages@0.14.2':
     dependencies:
       '@mark1russell7/files': 0.0.13
-      '@mark1russell7/optional': 1.10.1
+      '@mark1russell7/optional': 1.11.0
       '@mark1russell7/rigor-statistics': 0.2.51
       '@mark1russell7/text': 0.0.40
       yaml: 2.9.1
