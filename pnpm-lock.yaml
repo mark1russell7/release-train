@@ -278,7 +278,7 @@ importers:
         version: 0.2.13
       '@mark1russell7/rigor-testkit':
         specifier: ^0.3.14
-        version: 0.3.14(@opentelemetry/api@1.10.0)(fast-check@4.11.1)(vitest@5.1.2)
+        version: 0.3.14(@opentelemetry/api@1.10.0)(fast-check@5.0.1)(vitest@5.1.2)
       '@types/node':
         specifier: ^26.6.4
         version: 26.6.12
@@ -289,8 +289,8 @@ importers:
         specifier: ^5.0.3
         version: 5.1.2(vitest@5.1.2)
       fast-check:
-        specifier: ^4.10.2
-        version: 4.11.1
+        specifier: ^5.0.0
+        version: 5.0.1
       typescript:
         specifier: ^7.0.2
         version: 7.1.2
@@ -1395,9 +1395,9 @@ packages:
     resolution: {integrity: sha512-KfYbmpRm0VbLjEvVa9yGwCi9GI34xvi7A/HXYWQO65CSD2u3MczUJSuwXKFIxlGsgBQizV9q5J9NHj4VG0n+pA==}
     engines: {node: '>=12.0.0'}
 
-  fast-check@4.11.1:
-    resolution: {integrity: sha512-Kj5b8mS4aSm19XLX0jMewF+uixh57G8Uw2kE5vhjXETUuJzAQ6r3j3c3intUplKjbw4q8nq9UkBHeSHw4gw5tA==}
-    engines: {node: '>=12.17.0'}
+  fast-check@5.0.1:
+    resolution: {integrity: sha512-QhqzI5HwDBlYie0+RelgFvb/M8vadSaq23nAGsVU8KDYrVAog+2xMJ7OOLLhQEsCR4hjQ+UMSNMXaBBnKjZ7fA==}
+    engines: {node: '>=22.12.0'}
 
   fast-string-truncated-width@3.0.3:
     resolution: {integrity: sha512-0jjjIEL6+0jag3l2XWWizO64/aZVtpiGE3t0Zgqxv0DPuxiMjvB3M24fCyhZUO4KomJQPj3LTSUnDP3GpdwC0g==}
@@ -2169,7 +2169,7 @@ snapshots:
       '@mark1russell7/optional': 1.12.0
       '@mark1russell7/rigor-generators': 0.2.13
 
-  '@mark1russell7/rigor-testkit@0.3.14(@opentelemetry/api@1.10.0)(fast-check@4.11.1)(vitest@5.1.2)':
+  '@mark1russell7/rigor-testkit@0.3.14(@opentelemetry/api@1.10.0)(fast-check@5.0.1)(vitest@5.1.2)':
     dependencies:
       '@mark1russell7/files': 0.0.16
       '@mark1russell7/optional': 1.12.0
@@ -2178,7 +2178,7 @@ snapshots:
       '@mark1russell7/text': 0.0.52
     optionalDependencies:
       '@opentelemetry/api': 1.10.0
-      fast-check: 4.11.1
+      fast-check: 5.0.1
       vitest: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@26.6.12)(@vitest/coverage-v8@5.1.2)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
 
   '@mark1russell7/service@0.13.9(@mark1russell7/otel-ts@0.16.9)(@opentelemetry/api@1.10.0)(ws@8.23.4)(zod@4.6.7)':
@@ -2558,7 +2558,7 @@ snapshots:
 
   expect-type@1.4.0: {}
 
-  fast-check@4.11.1:
+  fast-check@5.0.1:
     dependencies:
       pure-rand: 8.4.2
 
