@@ -218,6 +218,9 @@ importers:
       '@mark1russell7/api-report':
         specifier: ^0.7.3
         version: 0.7.3(@mark1russell7/otel-ts@0.16.9)(@opentelemetry/api@1.10.0)(@procedures/client@0.60.1)(ws@8.23.4)(zod@4.6.7)
+      '@mark1russell7/boundaries':
+        specifier: ^0.4.2
+        version: 0.4.3
       '@mark1russell7/conventions':
         specifier: ^0.74.20
         version: 0.74.20(@mark1russell7/otel-ts@0.16.9)(@opentelemetry/api@1.10.0)(@procedures/client@0.60.1)(ws@8.23.4)(zod@4.6.7)
@@ -568,6 +571,18 @@ packages:
     resolution: {integrity: sha512-6JyRHb6TIbVqmOMpDNZw5YHzM49AH/zCYC99tmVtjJzNgWQQWPV7/ubU4+v6YgSyj85AilosX7RXG8vciy7Oqw==}
     engines: {node: '>=22'}
     hasBin: true
+
+  '@mark1russell7/boundaries@0.4.3':
+    resolution: {integrity: sha512-jTCQVEXuxKd1EVS4sE4f/o8EfgxVBPsGOADu5scKK8tN3GjgWX0H1G0xlw1MamqNoaDBFBmb0SF+h7TFYlRPLA==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      '@swc/core': ^1.10.0
+      dependency-cruiser: ^17.0.0 || ^18.0.0
+    peerDependenciesMeta:
+      '@swc/core':
+        optional: true
+      dependency-cruiser:
+        optional: true
 
   '@mark1russell7/code-shape@0.0.4':
     resolution: {integrity: sha512-z/YDqwiJeAsVWqDOlhBEPninUC7k1veZsQwA0YNGIJ0JW4oywzL9fHAsmUzbCmEc8Ym8/AwJYH/MlhBTQaL/Iw==}
@@ -1932,6 +1947,8 @@ snapshots:
       - pg
       - ws
       - zod
+
+  '@mark1russell7/boundaries@0.4.3': {}
 
   '@mark1russell7/code-shape@0.0.4': {}
 

@@ -24,6 +24,7 @@ import type { AdvisoryReading, AdvisoryTarget, SecurityFix } from "./security.ts
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
 import { APART_MARK, BREAK_BRANCH, breakText, goesApart, isUpdateBranch, splitBreaking, type BreakPart } from "./break-apart.ts";
+import { POLICIES_WAIT } from "./spaces.ts";
 import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, releaseInFlight, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
 import type { RepoFiles, RunFacts, SyncFacts, SyncPush, SyncResult, SyncRule, SyncUpdater, WorkflowsMode } from "./sync.ts";
 import type { SyncStarts } from "./state.ts";
@@ -3014,10 +3015,15 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
           // The permission gate holds the pins: the need stays, and the report names the cause. An open pull request with
           // the old pins closes, so no merge moves the pins to a commit whose runs GitHub refuses.
           const gated = r.outcomes.some((x) => x.state === "held" && x.waits.includes(PERMISSIONS_WAIT));
+          // With no read of the import policies, the run does not know that the files are in sync. An open pull request can
+          // hold a policy, so it stays open.
+          const unread = !gated && r.outcomes.some((x) => x.waits.includes(POLICIES_WAIT));
           if (gated) record.cause = "permissions";
-          else s.starts?.done(repo);
+          else if (!unread) s.starts?.done(repo);
           const common = commonOf(r);
-          if (existing) {
+          if (existing && unread) {
+            result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: POLICIES_WAIT });
+          } else if (existing) {
             if (!o.dryRun) await closeTrainPr(repo, existing, gated ? "the permission gate holds the pins of the template" : "the template files of this repository are in sync now", SYNC_BRANCH);
             const why = gated ? `${PERMISSIONS_WAIT} Refer to the needs.` : "The template files are in sync.";
             result({ ...common, state: "closed", pr: prRef(existing), autoMerge: null, ci: null, detail: `${o.dryRun ? "The run closes this pull request: " : ""}${why}` });

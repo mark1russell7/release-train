@@ -34,6 +34,7 @@ import {
   syncRepo,
   workflowsRefused,
 } from "./sync.ts";
+import { POLICIES_WAIT } from "./spaces.ts";
 import type { RepoFiles, RunFacts, SyncFacts, SyncJob, SyncPush, SyncUpdater } from "./sync.ts";
 import type { Manifest, NpmInfo, RepoSnapshot, Resolved } from "./types.ts";
 import { needStarts } from "./state.ts";
@@ -839,6 +840,25 @@ describe("apply with the template sync", () => {
     expect(applySummary(r)).toContain("Needs a hand (template sync):");
   });
 
+  it("keeps the open pull request when the run did not read the import policies, and closes it when the files are in sync", async () => {
+    const run = async (importPolicies: RunFacts["importPolicies"]) => {
+      const open = { number: 5, html_url: `https://github.com/${OWNER}/demo-repo/pull/5`, node_id: "PR_5", title: "", body: "", state: "open", head: { sha: "s5", ref: SYNC_BRANCH }, base: { ref: "main" }, labels: [] };
+      const { gh, calls } = server(
+        repoRoutes("demo-repo", {
+          [`GET ${base}/demo-repo/git/trees/HEAD`]: () => [200, { tree: [{ path: ".dependency-cruiser.ts", type: "blob" }] }],
+          [`GET ${base}/demo-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "closed" ? [] : [open]],
+          [`PATCH ${base}/demo-repo/pulls/5`]: () => [200, {}],
+          [`POST ${base}/demo-repo/issues/5/comments`]: () => [201, {}],
+          [`DELETE ${base}/demo-repo/git/refs/heads/${SYNC_BRANCH}`]: () => [204, null],
+        }),
+      );
+      const r = await apply({ owner: OWNER, plan: onePlan("demo-repo"), gh, updater: noUpdates, dryRun: false, sync: { updater: syncer([]), facts: { ...runFacts(), importPolicies }, workflows: "no" } });
+      return { result: r.results.find((x) => x.kind === SYNC_KIND), closed: calls.some((c) => c.method === "PATCH" && c.body?.["state"] === "closed") };
+    };
+    expect(await run(null)).toMatchObject({ result: { state: "waiting", pr: { number: 5 }, detail: POLICIES_WAIT }, closed: false });
+    expect(await run(new Map())).toMatchObject({ result: { state: "closed", pr: { number: 5 } }, closed: true });
+  });
+
   it("waits when the collector skipped a repository, because the Renovate days need each repository", async () => {
     const { gh } = server(repoRoutes("demo-repo"));
     const lines: string[] = [];
@@ -1398,6 +1418,22 @@ describe("syncFacts", () => {
     expect(await r?.contains(MID)).toBe(true);
     expect(await r?.contains(OLD)).toBe(false);
     expect(calls.filter((c) => c.path.includes("/compare/")).length).toBe(2);
+  });
+
+  it("reads the import policies from the site of canon, and gives none when the site does not answer", async () => {
+    const template: Record<string, Handler> = {
+      [`GET ${base}/template/commits/main`]: () => [200, { sha: NEW }],
+      [`GET ${base}/template/git/trees/${NEW}`]: () => [200, { tree: [] }],
+    };
+    const policy = { space: "core", guards: { core: ["ci"] }, packages: { stray: null }, vets: [] };
+    const read = async (more: Record<string, Handler>) => {
+      const { gh, f } = server({ ...template, ...more });
+      return (await syncFacts({ gh, owner: OWNER, fetch: f, registry: "https://registry.example" }))?.importPolicies;
+    };
+    expect(await read({ "GET /canon/data/spaces.json": () => [200, { "example-owner/demo-repo": policy }] })).toEqual(new Map([["example-owner/demo-repo", policy]]));
+    expect(await read({})).toBeNull();
+    expect(await read({ "GET /canon/data/spaces.json": () => [200, "text"] })).toBeNull();
+    expect(await read({ "GET /canon/data/spaces.json": () => { throw new Error("offline"); } })).toBeNull();
   });
 
   it("pins the oldest first-parent commit of main with the surface of the head, so a docs commit moves no target", async () => {
