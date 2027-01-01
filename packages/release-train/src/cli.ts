@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { readFirst } from "./first.ts";
 import { endWarnings, extensionFaults, holdsOfFile, readHolds } from "./holds.ts";
 import type { HoldReading, LagHold } from "./holds.ts";
 import { applyHolds, lagOver, lagReport, lagSummary } from "./lag.ts";
 import type { LagReport } from "./lag.ts";
 import { accountOfRepos, authorizationOf, needShares, parseTokens, runAccounts, type Accounts } from "./accounts.ts";
-import { apply, applySummary, busyRunners, hashName, MAX_PUSHES, noReadLine, pendingVersions, publicReport, redactName } from "./apply.ts";
+import { apply, applySummary, busyRunners, hashName, MAX_PUSHES, noReadLine, pendingVersions, publicReport, redactName, skippedLine } from "./apply.ts";
 
 export { redactName };
 import type { ApplyReport } from "./apply.ts";
@@ -22,6 +23,7 @@ import { accountsGitHub, type GitHub, gitHub, pageRead, readRateLimit } from "./
 import { moveCheck, moveSummary } from "./move.ts";
 import { addProgress } from "./progress.ts";
 import type { Progress } from "./progress.ts";
+import { publicRanges, rangesOver, rangesSummary, readApps } from "./ranges.ts";
 import { awaitRelease, dispatchReleased } from "./release.ts";
 import { takeReplaced } from "./urgent.ts";
 import { needStarts, readState } from "./state.ts";
@@ -31,9 +33,11 @@ import { backfillTags, checkWriteWindow, defaultSince, ghCommand, tagRepos, tags
 import { formsOver, formsSummary, readTemplateForms } from "./summary-forms.ts";
 import { versionFixRun, versionFixSummary } from "./version-fix.ts";
 import { gitUpdater } from "./workspace.ts";
+import type { RunFn } from "./workspace.ts";
 import { RateStop, requestMeter } from "./meter.ts";
 import { keptGitHubFetch, keptSecretProblem, openTrainKept, sealTrainKept } from "./kept.ts";
 import type { KeptRun } from "./kept.ts";
+import type { RangeReads } from "./ranges-reads.ts";
 
 /** The options of the command line. */
 export interface CliOptions {
@@ -58,10 +62,12 @@ export interface CliOptions {
   report: string | null;
   /** `apply`: the author of the commits, as "Name <email>". */
   author: string | null;
-  /** `apply`: this option shows the names of the private repositories in the output. */
+  /** `apply` and `ranges`: this option shows the names of the private repositories in the output. */
   showPrivate: boolean;
   /** `apply`: the run starts the release workflows that start only by hand, and merges their version pull requests. */
   releaseDispatch: boolean;
+  /** `apply`: after a red CI, each breaking step of a repository gets its own pull request (break-apart.ts). */
+  breakApart: boolean;
   /** `apply`: the repositories whose breaking adoptions carry a cascade release, or "all". */
   cascade: string[] | "all";
   /** `await-release`: the maximum time of the wait, in minutes. */
@@ -79,8 +85,10 @@ export interface CliOptions {
   rateNeed: number | null;
   /** `apply`: the part of the hourly limit of each token that the train uses, above 0 and at most 1 (`DEFAULT_PART`). */
   ratePart: number;
-  /** `apply`: the longest wait for the reset of the rate limit, in minutes. */
+  /** `apply` and `ranges`: the longest wait for the reset of the rate limit, in minutes. */
   rateWait: number;
+  /** `ranges`: the most requests of the run, to GitHub and to npm together. */
+  maxRequests: number;
   /** `apply`: the public packages with a security fix. Their updates go first and pass the limit of pushes. */
   urgent: string[] | null;
   /** `apply`: the run takes the urgent names of each run that it replaced. Only a live run sets this option. */
@@ -89,16 +97,18 @@ export interface CliOptions {
   since: string;
   /** `tags`: this option makes the missing releases. Without it, the command makes no write. */
   write: boolean;
-  /** `lag`: the command exits with 1 when a row is over its limit. */
+  /** `lag` and `ranges`: the command exits with 1 when a row is over its limit, or when `ranges` has a part with no read. */
   gate: boolean;
-  /** `lag`, `holds` and `apply`: the file of the holds. */
+  /** `lag`, `holds`, `apply` and `ranges`: the file of the holds. */
   holds?: string;
+  /** `ranges`: the file of the app list. */
+  apps?: string;
   /** `apply`: the file of the first list (first.ts). The items of its repositories go first in the push queue. */
   first?: string;
   /** `apply`: the state file of the train. The run reads it at the start and writes it at the end. */
   state?: string;
   /**
-   * `apply`: the sealed file of the kept answers of the GitHub API. The run opens it at the start and seals it at the end. The
+   * `apply` and `ranges`: the sealed file of the kept answers of the GitHub API, and for `ranges` of npm too. The run opens it at the start and seals it at the end. The
    * secret of the seal is the environment variable RELEASE_TRAIN_KEPT_KEY. With no usable secret, the run keeps no answer.
    */
   kept?: string;
@@ -106,13 +116,15 @@ export interface CliOptions {
   fromReport?: string;
   /** `holds`: the earlier file of the holds. */
   before?: string;
-  /** `lag` and `holds`: the time of the run, for a test. */
+  /** `lag`, `holds` and `ranges`: the time of the run, for a test. */
   now?: Date;
   /** `move-check`: the npm name of the package that moves. */
   packageName?: string;
   /** `move-check`: the version on npm before the move. */
   from?: string;
-  /** `move-check`: the version on npm after the move, or the path of a tarball file. */
+  /** `report-move`: the folder of the checkout. The default is the folder of the shell. */
+  dir?: string;
+  /** `move-check`: the version on npm after the move, or the path of a tarball file. `report-move`: the new range of api-report. */
   to?: string;
   /** `move-check`: the repository after the move, as `owner/name`. */
   repo?: string;
@@ -139,6 +151,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     author: null,
     showPrivate: false,
     releaseDispatch: false,
+    breakApart: false,
     minutes: 20,
     cascade: "all",
     sync: true,
@@ -147,6 +160,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     rateNeed: null,
     ratePart: DEFAULT_PART,
     rateWait: DEFAULT_WAIT_MINUTES,
+    maxRequests: MAX_RANGE_REQUESTS,
     urgent: null,
     takeReplaced: false,
     since: defaultSince(),
@@ -176,12 +190,14 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     else if (a === "--author") o.author = value();
     else if (a === "--show-private") o.showPrivate = true;
     else if (a === "--release-dispatch") o.releaseDispatch = true;
+    else if (a === "--break-apart") o.breakApart = true;
     else if (a === "--minutes") o.minutes = Number(value());
     else if (a === "--no-sync") o.sync = false;
     else if (a === "--take-replaced") o.takeReplaced = true;
     else if (a === "--write") o.write = true;
     else if (a === "--gate") o.gate = true;
     else if (a === "--holds") o.holds = value();
+    else if (a === "--apps") o.apps = value();
     else if (a === "--first") o.first = value();
     else if (a === "--state") o.state = value();
     else if (a === "--kept") o.kept = value();
@@ -190,6 +206,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     else if (a === "--package") o.packageName = value();
     else if (a === "--from") o.from = value();
     else if (a === "--to") o.to = value();
+    else if (a === "--dir") o.dir = value();
     else if (a === "--repo") o.repo = value();
     else if (a === "--allow-field") o.allowFields.push(value());
     else if (a === "--allow-file") o.allowFiles.push(value());
@@ -207,6 +224,11 @@ export function parseArgs(argv: readonly string[]): CliOptions {
       const v = Number(value());
       if (!Number.isInteger(v) || v < 0) throw new Error(`--max-pushes needs a whole number of 0 or more.`);
       o.maxPushes = v;
+    }
+    else if (a === "--max-requests") {
+      const v = Number(value());
+      if (!Number.isInteger(v) || v < 1) throw new Error(`--max-requests needs a whole number of 1 or more.`);
+      o.maxRequests = v;
     }
     else if (a === "--rate-need") {
       const v = Number(value());
@@ -366,12 +388,16 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (o.command === "await-release") return runAwait(o);
   if (o.command === "tags") return runTags(o);
   if (o.command === "lag") return runLag(o);
+  if (o.command === "ranges") return runRanges(o);
+  if (o.command === "week") return runWeek(o);
+  if (o.command === "report-move") return runReportMove(o);
+  if (o.command === "report-list") return runReportList(o);
   if (o.command === "holds") return runHolds(o);
   if (o.command === "move-check") return runMoveCheck(o);
   if (o.command === "version-fix") return runVersionFix(o);
   if (o.command === "summary-forms") return runSummaryForms(o);
   if (o.command !== "plan" && o.command !== "apply") {
-    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "holds", "move-check", "version-fix" and "summary-forms".\n`);
+    process.stderr.write(`Unknown command ${o.command}. The commands are "plan", "apply", "await-release", "tags", "lag", "ranges", "week", "report-move", "report-list", "holds", "move-check", "version-fix" and "summary-forms".\n`);
     return 2;
   }
   return o.command === "apply" ? runApply(o) : runPlan(o);
@@ -453,10 +479,11 @@ async function runPlan(o: CliOptions): Promise<number> {
   const progress = o.progress ? await addProgress(p, { owner: o.owner, token: tok, accounts }) : {};
   const sync = o.sync ? await planSync(p, accounts, o.workflows, log) : null;
   const noRead = data.noRead ?? [];
-  const full = { ...p, progress, ...(sync ? { sync } : {}), ...(noRead.length > 0 ? { noRead } : {}) };
+  const skipped = data.skipped?.length ?? 0;
+  const full = { ...p, progress, ...(sync ? { sync } : {}), ...(noRead.length > 0 ? { noRead } : {}), ...(skipped > 0 ? { skipped } : {}) };
   if (o.out) writeFileSync(o.out, `${JSON.stringify(full, null, 2)}\n`);
-  if (o.writeDb) writeDb(o.writeDb, p, progress);
-  const text = `${summary(p, progress)}${noRead.length > 0 ? `\n${noReadLine(noRead)}` : ""}${sync ? `\n${syncSummary(sync)}` : ""}`;
+  if (o.writeDb) writeDb(o.writeDb, p, progress, new Date(), skipped > 0);
+  const text = `${summary(p, progress)}${noRead.length > 0 ? `\n${noReadLine(noRead)}` : ""}${skipped > 0 ? `\n${skippedLine(skipped)}` : ""}${sync ? `\n${syncSummary(sync)}` : ""}`;
   process.stdout.write(o.json ? `${JSON.stringify(full, null, 2)}\n` : `${text}\n`);
   return 0;
 }
@@ -659,22 +686,24 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
         hide(repos.filter((r) => r.private).map((r) => r.name));
         shareOf = needShares(accounts, repos);
       },
+      onPrivatePackages: hide,
       ...(read ? { npmTimes: read.state.npm } : {}),
     });
     // The collection turns a failed read of a repository into a warning, so a stop of the guard can end it without a throw.
     const collected = guard.stopped();
     if (collected) return await stopEarly(collected);
+    const skipped = data.skipped ?? [];
     const graph = buildGraph({ owner: o.owner, repos: data.repos, npm: data.npm, warnings: data.warnings });
     hide(graph.importers.filter((i) => i.repoPrivate).map((i) => i.name ?? ""));
     const p = plan(graph);
     // Without a state file the train keeps no first sight of a need, so the run gives no start for a need with no publish time.
     const starts = read ? needStarts(data.npm, read.state.seen, (o.now ?? new Date()).toISOString(), (k) => hashName(k, key)) : null;
     // The sync need of each listed repository stays in the state, also in a run with no sync or with --only.
-    starts?.keepSync(data.repos.map((r) => r.name));
+    starts?.keepSync([...data.repos, ...skipped].map((r) => r.name));
     const accountOf = accountOfRepos(o.owner, data.repos);
     // The updater writes the commits with this author, and apply reads it to find a commit of another author on a branch.
     const author = parseAuthor(o.author);
-    const updater = gitUpdater({ owner: o.owner, token: tok, accounts, accountOf, author, fetch: guard.fetch });
+    const updater = gitUpdater({ owner: o.owner, token: tok, accounts, accountOf, author, fetch: guard.fetch, log });
     const facts = o.sync ? await syncFacts({ gh, owner: o.owner, fetch: guard.fetch }) : null;
     const urgentList = urgent !== undefined ? urgent : await urgentNames(o, gh, log);
     const planned = guard.stopped();
@@ -688,10 +717,16 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       updater,
       sync: o.sync ? { updater, facts, workflows: o.workflows, ...(starts ? { starts: starts.sync } : {}) } : null,
       ...paceOptions({ ...o, urgent: urgentList }),
+      advisories: async (targets) => {
+        const { callAdvisories } = await import("./advisories-procedure.ts");
+        return callAdvisories(targets, { gh, osv: { fetch: guard.fetch, log } });
+      },
       runnersBusy: busyRunners(gh, accountOf, data.repos.map((r) => r.name)),
       dryRun: o.dryRun,
+      skipped: skipped.length,
       only: o.only,
       releaseDispatch: o.releaseDispatch,
+      breakApart: o.breakApart,
       cascade: o.cascade,
       holds: applyHolding(o, log),
       first: applyFirst(o, log),
@@ -702,6 +737,7 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
     });
     report.rateLimit = await rateReport();
     if ((data.noRead ?? []).length > 0) report.noRead = data.noRead ?? [];
+    if (skipped.length > 0) report.skipped = skipped.length;
     // A stop of the guard during the writes keeps the report: each write before the stop is in it.
     const applied = guard.stopped();
     if (applied && inActions) process.stdout.write(`::notice::${applied.message}\n`);
@@ -711,12 +747,16 @@ export async function runApply(o: CliOptions, deps: ApplyDeps = {}): Promise<num
       const requests = meter.routes().reduce((sum, r) => sum + r.count - r.notModified, 0);
       const prior = read?.state.costs ?? [];
       const costs = !o.dryRun && o.only === null && !applied ? addCost(prior, requests) : prior;
-      writeFileSync(o.state, `${JSON.stringify({ version: 1, npm: data.npmTimes ?? {}, seen: starts.seen(), costs, spent: spentNow() })}\n`);
+      // A skipped repository has no need and no package in this run, so its entries of the state before stay.
+      const before = skipped.length > 0 ? read?.state : undefined;
+      const npm = { ...before?.npm, ...data.npmTimes };
+      const seen = { ...before?.seen, ...starts.seen() };
+      writeFileSync(o.state, `${JSON.stringify({ version: 1, npm, seen, costs, spent: spentNow() })}\n`);
       const c = starts.counts();
       log(`need starts: ${c.npm} from npm, ${c.state} from the state, ${c.sync} sync waits from the state`);
     }
     // A complete run asked for each answer that it needs again, so the store keeps only the entries of this run.
-    keptComplete = o.only === null && !applied;
+    keptComplete = o.only === null && !applied && skipped.length === 0;
     return finish(report);
   } catch (e) {
     if (e instanceof RateStop && guardStop !== null) return await guardStop(e);
@@ -751,6 +791,178 @@ async function runLag(o: CliOptions): Promise<number> {
   if (o.out) writeFileSync(o.out, `${JSON.stringify(report, null, 2)}\n`);
   process.stdout.write(o.json ? `${JSON.stringify(report, null, 2)}\n` : `${lagSummary(report)}\n`);
   return o.gate && lagOver(report) ? 1 : 0;
+}
+
+/**
+ * The most requests of one run of `ranges`. On 2026-12-29, a run with no kept answers sent 1,479 requests for 67 public
+ * repositories and 217 packages. The daily run also reads the private ones, one third more repositories, so it
+ * sends approximately 2,000 requests. The limit is two times that count, so only a run with a fault gets to it.
+ */
+export const MAX_RANGE_REQUESTS = 4000;
+
+/** The parts of the command `ranges` that a test replaces. */
+export interface RangesCliDeps {
+  /** The `fetch` of the run. The default is the global `fetch`. */
+  fetch?: FetchFn;
+  /** The token of the home account. The default comes from the environment or from `gh`. */
+  token?: string | null;
+}
+
+/**
+ * The ranges command: it lists each range that excludes the newest npm version of a package of the owner (ranges.ts). It is
+ * the command line of the procedure `train.ranges`. It makes no write.
+ *
+ * Its output and its log give each private repository only as a hash, except with `--show-private`. With `--gate`, the
+ * exit code is 1 when a range misses an old repair with no hold, or when a part has no read. A failed run gives the exit code 1
+ * also with no `--gate`. The files of the apps and of the holds are input data.
+ */
+export async function runRanges(o: CliOptions, deps: RangesCliDeps = {}): Promise<number> {
+  const key = runKey(o);
+  if (key === null) return 2;
+  const secrets = new Set<string>();
+  const hide = (names: Iterable<string>): void => {
+    for (const name of names) {
+      if (secrets.has(name)) continue;
+      secrets.add(name);
+      // A mask goes to stderr. A workflow can send stdout to a file, and that file must have no name.
+      if (process.env["GITHUB_ACTIONS"] === "true") process.stderr.write(`::add-mask::${name}\n`);
+    }
+  };
+  const redact = (text: string): string => (o.showPrivate ? text : redactNames(text, secrets, key));
+  const log = (line: string): void => void process.stderr.write(`${redact(line)}\n`);
+  let reads: RangeReads | null = null;
+  let complete = false;
+  try {
+    const { openRangeReads } = await import("./ranges-reads.ts");
+    reads = await openRangeReads({
+      ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      maxRequests: o.maxRequests,
+      need: o.rateNeed ?? 0,
+      part: o.ratePart,
+      maxWaitMs: o.rateWait * 60_000,
+      kept: o.kept,
+      secret: process.env["RELEASE_TRAIN_KEPT_KEY"] ?? "",
+      log,
+    });
+    // The procedure client loads only for this command, so the other commands start as fast as before.
+    const { callRanges } = await import("./ranges-procedure.ts");
+    const now = o.now ?? new Date();
+    const report = await callRanges(
+      {
+        owner: o.owner,
+        publicOnly: o.publicOnly,
+        now: now.toISOString(),
+        apps: o.apps === undefined ? [] : readApps(JSON.parse(readFileSync(o.apps, "utf8"))),
+        holds: o.holds === undefined ? { holds: [], faults: [] } : holdsFromFile(o.holds, now),
+      },
+      {
+        // A hold can name a private repository by its hash, also in a run that shows the names. That run needs the same key.
+        label: (repo) => hashName(repo, o.showPrivate ? hashKey() : key),
+        accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
+        fetch: reads.fetch,
+        log,
+        onRepos: (repos) => hide(repos.filter((r) => r.private).map((r) => r.name)),
+        onPrivatePackages: hide,
+      },
+    );
+    complete = report.skipped === 0;
+    const shown = o.showPrivate ? report : publicRanges(report, key);
+    const json = `${redact(JSON.stringify(shown, null, 2))}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    const summary = `${redact(rangesSummary(shown))}\n`;
+    const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+    if (summaryFile) appendFileSync(summaryFile, summary);
+    process.stdout.write(o.json ? json : summary);
+    return o.gate && rangesOver(report) ? 1 : 0;
+  } catch (e) {
+    process.stderr.write(`${redact(e instanceof Error ? e.message : String(e))}\n`);
+    return 1;
+  } finally {
+    await reads?.close(complete);
+  }
+}
+
+/**
+ * The week command: it gives the measure of the last week of the train. It is the command line of the procedure `train.week`.
+ * It makes no write. The measure has no name of a repository. A failed read gives the exit code 1 and no numbers. `--now` does
+ * the same, because a search gives no past state.
+ */
+export async function runWeek(o: CliOptions, deps: RangesCliDeps & { now?: () => number } = {}): Promise<number> {
+  try {
+    if (o.now) throw new Error("The command week measures the present state only, so it takes no --now.");
+    const { callWeek } = await import("./week-procedure.ts");
+    const { trainWeekSummary } = await import("./train-week-read.ts");
+    const week = await callWeek(
+      { publicOnly: o.publicOnly },
+      { accounts: accountsOf(o, deps.token === undefined ? token() : deps.token), ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.now ? { now: deps.now } : {}) },
+    );
+    const json = `${JSON.stringify(week, null, 2)}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    process.stdout.write(o.json ? json : `${trainWeekSummary(week)}\n`);
+    return 0;
+  } catch (e) {
+    process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+}
+
+/** The parts of `runReportMove` that a test replaces. */
+export interface ReportMoveCliDeps {
+  run?: RunFn;
+}
+
+/** This function starts the command `report-move`. It gives 1 for a failed move, for a repository that does not fit and for a finding. */
+export async function runReportMove(o: CliOptions, deps: ReportMoveCliDeps = {}): Promise<number> {
+  try {
+    const { callReportMove } = await import("./reports-procedure.ts");
+    const { REPORT_RANGE, reportMoveSummary } = await import("./report-move.ts");
+    const move = await callReportMove({ dir: resolve(o.dir ?? "."), range: o.to ?? REPORT_RANGE }, { ...(deps.run ? { run: deps.run } : {}), log: (line) => void process.stderr.write(`${line}\n`) });
+    const json = `${JSON.stringify(move, null, 2)}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    process.stdout.write(o.json ? json : `${reportMoveSummary(move)}\n`);
+    return (move.status === "moved" && move.findings.length === 0) || move.status === "already" ? 0 : 1;
+  } catch (e) {
+    process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n`);
+    return 1;
+  }
+}
+
+/** This function starts the command `report-list`. With `--gate`, it gives 1 for an open repository and for a repository with no read. */
+export async function runReportList(o: CliOptions, deps: RangesCliDeps = {}): Promise<number> {
+  const key = runKey(o);
+  if (key === null) return 2;
+  const secrets = new Set<string>();
+  const redact = (text: string): string => (o.showPrivate ? text : redactNames(text, secrets, key));
+  try {
+    const { callReportList } = await import("./reports-procedure.ts");
+    const { FIRST_SEMVER, publicReports, reportsOpen, reportsSummary } = await import("./report-list.ts");
+    const list = await callReportList(
+      { owner: o.owner, target: o.to ?? FIRST_SEMVER, publicOnly: o.publicOnly },
+      {
+        accounts: accountsOf(o, deps.token === undefined ? token() : deps.token),
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        log: (line) => void process.stderr.write(`${redact(line)}\n`),
+        onRepos: (repos) => {
+          for (const repo of repos.filter((item) => item.private)) {
+            secrets.add(repo.name);
+            // A mask goes to stderr. A workflow can send stdout to a file, and that file must have no name.
+            if (process.env["GITHUB_ACTIONS"] === "true") process.stderr.write(`::add-mask::${repo.name}\n`);
+          }
+        },
+      },
+    );
+    const shown = o.showPrivate ? list : publicReports(list, key);
+    const json = `${redact(JSON.stringify(shown, null, 2))}\n`;
+    if (o.out) writeFileSync(o.out, json);
+    const summary = `${redact(reportsSummary(shown))}\n`;
+    const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+    if (summaryFile) appendFileSync(summaryFile, summary);
+    process.stdout.write(o.json ? json : summary);
+    return o.gate && reportsOpen(list) ? 1 : 0;
+  } catch (e) {
+    process.stderr.write(`${redact(e instanceof Error ? e.message : String(e))}\n`);
+    return 1;
+  }
 }
 
 /**
@@ -834,7 +1046,8 @@ async function readLag(o: CliOptions): Promise<LagReport> {
     repos: data.repos.map((r) => ({ name: r.name, private: r.private })),
     log,
   });
-  return noRead.length > 0 ? { ...report, noRead } : report;
+  const skipped = data.skipped?.length ?? 0;
+  return { ...report, ...(noRead.length > 0 ? { noRead } : {}), ...(skipped > 0 ? { skipped } : {}) };
 }
 
 async function runTags(o: CliOptions): Promise<number> {
@@ -854,10 +1067,14 @@ async function runTags(o: CliOptions): Promise<number> {
       onRepos: (repos) => {
         for (const r of repos) if (r.private) secrets.add(r.name);
       },
+      onPrivatePackages: (names) => {
+        for (const name of names) secrets.add(name);
+      },
     });
     const graph = buildGraph({ owner: o.owner, repos: data.repos, npm: data.npm, warnings: data.warnings });
     for (const p of graph.packages) if (p.repoPrivate) secrets.add(p.name);
-    const report = await backfillTags({
+    const skipped = data.skipped?.length ?? 0;
+    const tags = await backfillTags({
       owner: o.owner,
       repos: tagRepos(data.repos, graph.packages, o.only),
       gh: ghCommand,
@@ -865,6 +1082,7 @@ async function runTags(o: CliOptions): Promise<number> {
       write: o.write && !o.dryRun,
       log,
     });
+    const report = { ...tags, ...(skipped > 0 ? { skipped } : {}) };
     const json = `${redact(JSON.stringify(report, null, 2))}\n`;
     if (o.out) writeFileSync(o.out, json);
     process.stdout.write(o.json ? json : `${redact(tagsSummary(report))}\n`);

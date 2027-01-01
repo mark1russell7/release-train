@@ -3,7 +3,7 @@
   "name": "release-train-monorepo",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.24.0",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
     "node": ">=22"
   },
@@ -17,13 +17,14 @@
     "check:api": "api-report check"
   },
   "sitePages": {
-    "bareErrors": "fail"
+    "bareErrors": "fail",
+    "labels": "fail"
   },
   "devDependencies": {
-    "@mark1russell7/api-report": "^0.5.3",
-    "@mark1russell7/conventions": "^0.69.1",
-    "@mark1russell7/cue": "^2.1.5",
-    "@mark1russell7/ste-lint": "^0.12.0",
+    "@mark1russell7/api-report": "^0.7.3",
+    "@mark1russell7/conventions": "^0.74.20",
+    "@mark1russell7/cue": "^9.0.0",
+    "@mark1russell7/ste-lint": "^0.14.0",
     "@mark1russell7/template-cli": "^0.1.0",
     "publint": "^0.3.25",
     "tsx": "^4.23.15",

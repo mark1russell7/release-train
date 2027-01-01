@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import semver from "semver";
 import type { CiState } from "./apply.ts";
+import type { BehindMergeVerdict } from "./behind-merge.ts";
 
 /**
  * The mode of the candidate rules. `strict`: the rules of the code before the candidate rules. `shadow`: the train acts as in
@@ -151,13 +152,11 @@ export interface CandidateFacts {
   mergeable?: boolean | null;
   /** The count of commits of the default branch that are not in the candidate. Null when the read failed. */
   behind?: number | null;
-  /** True when the default branch changed a file of the surface of the candidate since the merge base. */
-  surfaceChanged?: boolean;
   /**
-   * True when GitHub cut a list of files of the surface check short, and no read of the git trees replaced it. Then
-   * `surfaceChanged` is true, and the check has no read.
+   * The decision of the rule of behind-merge.ts for a candidate that is behind. The strict rule uses the same rule. Null: the
+   * run has no policy for that rule, so each candidate that is behind gets a new build.
    */
-  surfaceCut?: boolean;
+  behindMerge?: BehindMergeVerdict | null;
   /** The count of the workflow runs of other branches that are queued or in progress. A run older than `stuckCiHours` does not count. */
   otherRuns?: number;
   /** The time of the last push of the last candidate, in milliseconds. Null when the branch had no candidate before. */
@@ -170,7 +169,7 @@ export interface CandidateFacts {
 }
 
 /** A fact that `decide` needs before it can decide. */
-export type CandidateNeed = "ci" | "mergeable" | "behind" | "surface" | "otherRuns" | "lastPush" | "cost" | "mainHealth";
+export type CandidateNeed = "ci" | "mergeable" | "behind" | "behindMerge" | "otherRuns" | "lastPush" | "cost" | "mainHealth";
 
 /** The rule that made a decision. */
 export type CandidateRule = "R0" | "R1" | "R2" | "R3" | "R4" | "R5" | "urgent" | "label" | "legacy";
@@ -190,8 +189,16 @@ export const CANDIDATE_CODES = [
   "building",
   "merge-refused",
   "not-mergeable",
-  "surface-list-cut",
-  "surface-changed",
+  "behind-no-policy",
+  "behind-base-age-no-read",
+  "behind-too-old",
+  "behind-main-files-no-read",
+  "behind-main-files-cut",
+  "behind-blocked-file",
+  "behind-mergeable-unknown",
+  "behind-not-mergeable",
+  "behind-test-merge-no-read",
+  "behind-test-merge-stale",
   "plan-changed-no-items",
   "plan-changed",
   "yield",
@@ -367,9 +374,11 @@ function green(p: CandidatePolicy, f: CandidateFacts, o: OpenCandidate, planChan
   if (f.behind === undefined) return { need: "behind" };
   const behind = f.behind === null || f.behind > 0;
   if (behind) {
-    if (f.surfaceChanged === undefined) return { need: "surface" };
-    if (f.surfaceChanged && f.surfaceCut) return stale("surface-list-cut", "GitHub cut a list of files of the surface check at 300 files, and no read of the git trees replaced it, so the check counts a change");
-    if (f.surfaceChanged) return stale("surface-changed", "the default branch changed a file of the surface of the candidate");
+    // The strict rule uses the same rule (behind-merge.ts), so one rule decides in each mode.
+    const v = f.behindMerge;
+    if (v === undefined) return { need: "behindMerge" };
+    if (v === null) return stale("behind-no-policy", "the candidate is behind, and the run has no policy to merge it as it is");
+    if (v.code !== "behind-merge") return stale(`behind-${v.code}`, `the candidate is behind, and it does not merge as it is: ${v.reason}`);
   }
   // 4b: a change of the plan. A missing or empty mark gives no read, and no read is not monotone. The mark of an update
   // is the items mark, and the mark of a sync is the files mark.
@@ -404,7 +413,7 @@ function green(p: CandidatePolicy, f: CandidateFacts, o: OpenCandidate, planChan
     }
   }
   // 4e: the merge. A merge with no read of the default branch has its own code, so the shadow data counts it.
-  const where = behind ? `green and ${f.behind ?? "some"} commit(s) behind, with no change of its surface` : "green on the current default branch";
+  const where = behind ? `green, and ${f.behindMerge?.reason ?? "behind"}` : "green on the current default branch";
   return { decision: { action: "merge", rule: "R2", code: !behind ? "green-current" : mainRead ? "green-behind" : "green-behind-main-no-read", reason: `${where}${planChanged ? ", and the plan change is monotone" : ""}${note}` } };
 }
 
@@ -445,7 +454,7 @@ const FIELD: Record<CandidateNeed, keyof CandidateFacts> = {
   ci: "ci",
   mergeable: "mergeable",
   behind: "behind",
-  surface: "surfaceChanged",
+  behindMerge: "behindMerge",
   otherRuns: "otherRuns",
   lastPush: "lastPushAt",
   cost: "costMinutes",
@@ -648,73 +657,4 @@ export function commitHealth(runs: readonly RunHealth[] | null | undefined): Com
   if (list.some((r) => r.status === "completed" && ["failure", "timed_out", "startup_failure"].includes(r.conclusion ?? ""))) return "red";
   if (list.some((r) => r.status !== "completed")) return "pending";
   return list.some((r) => r.conclusion === "success") ? "green" : "no-read";
-}
-
-/** The lockfile of pnpm, and the files that change how pnpm reads it. */
-const LOCK_FILES = ["pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc"];
-
-/**
- * This function gives the surface of a candidate: the files of the candidate, and the files of pnpm when the candidate
- * changes the lockfile.
- */
-export function surfaceOf(files: readonly string[]): string[] {
-  const surface = new Set(files);
-  if (files.some((f) => f === "pnpm-lock.yaml" || f.endsWith("/pnpm-lock.yaml"))) for (const f of LOCK_FILES) surface.add(f);
-  return [...surface].sort();
-}
-
-/**
- * This function tells if the default branch changed a file of the surface of a candidate. A list that GitHub cut short
- * counts as a change.
- */
-export function surfaceChanged(candidate: { files: readonly string[]; cut: boolean }, main: { files: readonly string[]; cut: boolean }): boolean {
-  if (candidate.cut || main.cut) return true;
-  const surface = new Set(surfaceOf(candidate.files));
-  return main.files.some((f) => surface.has(f));
-}
-
-/** One entry of a git tree: a file (blob), a folder (tree) or a submodule (commit). */
-export interface TreeEntry {
-  path: string;
-  mode: string;
-  type: string;
-  sha: string;
-}
-
-/** A reader of one level of a git tree, by the sha of the tree or of a commit, or by a branch. Null: the read failed. */
-export type TreeRead = (treeish: string) => Promise<readonly TreeEntry[] | null>;
-
-/**
- * This function tells if a file of `paths` is different in the git trees `from` and `to`. It reads the two trees one
- * level at a time, along the paths only. Two folders with the same sha have the same files, so the read stops there. A
- * file that is in one tree only, or that has a different sha or mode, is a change. A treeish of null is an empty tree,
- * with no read. Null: a read failed, and no change was found before it.
- */
-export async function treePathsChanged(read: TreeRead, from: string | null, to: string | null, paths: readonly string[]): Promise<boolean | null> {
-  if (paths.length === 0 || (from === null && to === null)) return false;
-  const [a, b] = await Promise.all([from === null ? [] : read(from), to === null ? [] : read(to)]);
-  if (a === null || b === null) return null;
-  const byName = (list: readonly TreeEntry[]) => new Map(list.map((e) => [e.path, e]));
-  const ta = byName(a);
-  const tb = byName(b);
-  // The paths below each entry of this level. An empty rest is the entry itself.
-  const below = new Map<string, string[]>();
-  for (const p of paths) {
-    const i = p.indexOf("/");
-    const name = i < 0 ? p : p.slice(0, i);
-    below.set(name, [...(below.get(name) ?? []), i < 0 ? "" : p.slice(i + 1)]);
-  }
-  const same = (name: string): boolean => `${ta.get(name)?.mode} ${ta.get(name)?.sha}` === `${tb.get(name)?.mode} ${tb.get(name)?.sha}`;
-  // The files of this level first: a change found here needs no read of a deeper level.
-  for (const [name, rests] of below) if (rests.includes("") && !same(name)) return true;
-  const folder = (e: TreeEntry | undefined): string | null => (e?.type === "tree" ? e.sha : null);
-  const reads: Promise<boolean | null>[] = [];
-  for (const [name, rests] of below) {
-    const deeper = rests.filter((r) => r !== "");
-    const fa = folder(ta.get(name));
-    const fb = folder(tb.get(name));
-    if (deeper.length > 0 && fa !== fb) reads.push(treePathsChanged(read, fa, fb, deeper));
-  }
-  const found = await Promise.all(reads);
-  return found.includes(true) ? true : found.includes(null) ? null : false;
 }

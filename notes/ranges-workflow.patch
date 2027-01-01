@@ -1,0 +1,86 @@
+diff --git a/.github/workflows/ranges.yml b/.github/workflows/ranges.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/ranges.yml
+@@ -0,0 +1,81 @@
++# The ranges that exclude the newest npm version of a package of the owner. The run changes no repository. It fails when a
++# range misses a repair that is older than 3 days with no valid hold in range-holds.json. It also fails when it cannot read a
++# part, for example when npm gives no answer. The file range-apps.json lists the apps.
++# The App token reads the private repositories too, with the permission to read contents only. The log, the summary and the
++# artifact show each private repository only as a hash, with the key RELEASE_TRAIN_HASH_KEY.
++name: Ranges
++
++on:
++  workflow_dispatch:
++  schedule:
++    - cron: "40 7 * * *"
++
++permissions:
++  contents: read
++
++concurrency:
++  group: ranges
++  cancel-in-progress: false
++
++# The other GitHub account with repositories of the train, as in train.yml.
++env:
++  ALSO_OWNER: metrograph-labs
++
++jobs:
++  ranges:
++    runs-on: ubuntu-latest
++    timeout-minutes: 15
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++      - uses: mark1russell7/template/.github/actions/setup-pnpm@b7155a3633c8412450706a6074830f2b1028cd45 # main
++      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
++        with:
++          node-version: 26
++          cache: pnpm
++      - uses: mark1russell7/template/.github/actions/pnpm-install@b7155a3633c8412450706a6074830f2b1028cd45 # main
++      - id: app
++        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
++        with:
++          app-id: ${{ secrets.RELEASE_TRAIN_APP_ID }}
++          private-key: ${{ secrets.RELEASE_TRAIN_APP_KEY }}
++          owner: ${{ github.repository_owner }}
++          permission-contents: read
++      # With no token of this account, the report says that the account has no read, and the gate fails.
++      - id: app_also
++        continue-on-error: true
++        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
++        with:
++          app-id: ${{ secrets.RELEASE_TRAIN_APP_ID }}
++          private-key: ${{ secrets.RELEASE_TRAIN_APP_KEY }}
++          owner: ${{ env.ALSO_OWNER }}
++          permission-contents: read
++      # The kept answers of GitHub and npm: the next run reads only what changed. The file is sealed, because others can read the
++      # cache of this public repository. Each run saves a new cache, and the next run restores the newest one.
++      - name: Restore the kept answers
++        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
++        with:
++          path: ranges-kept.sealed
++          key: ranges-kept-${{ github.run_id }}-${{ github.run_attempt }}
++          restore-keys: ranges-kept-
++      - name: Read the ranges
++        env:
++          GH_TOKEN: ${{ steps.app.outputs.token }}
++          GH_TOKENS: ${{ format('{{"{0}":"{1}"}}', env.ALSO_OWNER, steps.app_also.outputs.token) }}
++          RELEASE_TRAIN_HASH_KEY: ${{ secrets.RELEASE_TRAIN_HASH_KEY }}
++          # The seal takes its own key from this secret with its own label, so the two uses do not share a key.
++          RELEASE_TRAIN_KEPT_KEY: ${{ secrets.RELEASE_TRAIN_HASH_KEY }}
++        run: node --no-warnings packages/release-train/src/bin.ts ranges --owner "$GITHUB_REPOSITORY_OWNER" --also-owner "$ALSO_OWNER" --apps range-apps.json --holds range-holds.json --gate --out ranges.json --kept ranges-kept.sealed --rate-wait 0
++      - name: Save the kept answers
++        if: always() && hashFiles('ranges-kept.sealed') != ''
++        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
++        with:
++          path: ranges-kept.sealed
++          key: ranges-kept-${{ github.run_id }}-${{ github.run_attempt }}
++      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
++        if: always()
++        with:
++          name: ranges
++          path: ranges.json
++          if-no-files-found: ignore

@@ -2,9 +2,10 @@ import { retry, retryAfterDelay, type Clock } from "@mark1russell7/service";
 import type { Backoff } from "@mark1russell7/service/backoff";
 import { accountOfPath, authorizationOf, repositoryIdOf, runAccounts, type Accounts } from "./accounts.ts";
 import { attestationsUrl, workflowProvenance, type Attestations } from "./attest.ts";
-import { RateStop } from "./meter.ts";
-import { DEP_TYPES } from "./types.ts";
-import type { DepType, LockKind, Manifest, ManifestFile, NpmInfo, Provenance, PullVersion, RepoSnapshot } from "./types.ts";
+import { RunStop } from "./meter.ts";
+import { namedRequest, NetworkError, networkReason } from "./network-error.ts";
+import { DEP_TYPES, hasCiWorkflow } from "./types.ts";
+import type { DepType, LockKind, Manifest, ManifestFault, ManifestFile, NpmInfo, Provenance, PullVersion, RepoSnapshot } from "./types.ts";
 import { manifestWorkspaces, matchWorkspaces, parseNpmLock, parsePnpmLock, parsePnpmWorkspace } from "./parse.ts";
 import type { NpmTimes } from "./state.ts";
 
@@ -34,6 +35,11 @@ export interface CollectOptions {
   log?: (line: string) => void;
   /** The collector gives the list of repositories to this function before it reads them, for example to hide private names. */
   onRepos?: (repos: readonly { name: string; private: boolean; account: string }[]) => void;
+  /**
+   * The collector gives the package names of the private repositories to this function before the first npm read. An npm error
+   * names its request, so the caller can hide these names in it.
+   */
+  onPrivatePackages?: (names: readonly string[]) => void;
   /** These options control the retries of the GitHub reads. */
   retry?: RetryOptions;
   /**
@@ -41,6 +47,32 @@ export interface CollectOptions {
    * `modified` time is not the time here. Absent: the collector reads each full document.
    */
   npmTimes?: Readonly<Record<string, NpmTimes>>;
+  /**
+   * When this option is true, the collector reads no lockfile and no open pull request. The snapshots then have no resolved
+   * version. A command that needs only the ranges saves these reads.
+   */
+  manifestsOnly?: boolean;
+  /**
+   * This function picks the packages whose `CHANGELOG.md` the collector reads, after it read the manifests and npm. The default
+   * reads none. A caller that needs the change notes of some packages saves the other reads.
+   */
+  changelogsOf?: (data: Pick<Collected, "repos" | "npm">) => readonly PackagePlace[];
+  /** This number is the most repositories that the collector skips after a failed read. The default is `MAX_SKIPPED_REPOS`. */
+  maxSkipped?: number;
+}
+
+/**
+ * The limit of the skipped repositories of one run. One lost request is a fault of the network and stops only its own
+ * repository. More lost repositories are a fault of GitHub or of the run, so the run fails.
+ */
+export const MAX_SKIPPED_REPOS = 3;
+
+/** A repository that the collector skipped, because one of its reads failed after the retries. */
+export interface SkippedRepo {
+  name: string;
+  private: boolean;
+  /** The text of the last error. It names the path and the cause. */
+  reason: string;
 }
 
 /** The options of the retries of a GitHub read. Each time is in milliseconds. */
@@ -161,6 +193,20 @@ export function manifestFolder(file: string): string | null {
   return file.endsWith("/package.json") ? file.slice(0, -"/package.json".length) : null;
 }
 
+/** The place of a package on GitHub: its name, its repository and its folder. */
+export interface PackagePlace {
+  name: string;
+  repo: string;
+  path: string;
+}
+
+/** The read of one `CHANGELOG.md`. A null text with no fault is a package with no such file. */
+export interface ChangelogRead {
+  text: string | null;
+  /** The reason of a failed read, or null. */
+  fault: string | null;
+}
+
 /** The data that `collect` gives to the graph builder. */
 export interface Collected {
   repos: RepoSnapshot[];
@@ -170,8 +216,15 @@ export interface Collected {
   npmTimes?: Record<string, NpmTimes>;
   /** The count of the full npm documents that the collector read. */
   fullReads?: number;
+  /** The `CHANGELOG.md` of each package that `changelogsOf` picked, by the npm name. */
+  changelogs?: Record<string, ChangelogRead>;
   /** The accounts that the collector did not read, because they have no token. */
   noRead?: string[];
+  /**
+   * The repositories that the collector skipped after a failed read. Absent: it read each repository. They are not in
+   * `repos`, so the data of this run cannot tell that a repository, a need or an action ended.
+   */
+  skipped?: SkippedRepo[];
 }
 
 export interface GhRepo {
@@ -199,9 +252,19 @@ export class HttpError extends Error {
   readonly status: number;
   constructor(status: number, url: string, tries = 1, rateLimit: string | null = null) {
     super(failureText(status, url, tries, rateLimit));
+    this.name = "HttpError";
     this.status = status;
   }
 }
+
+/**
+ * This function tells if an error is a failed read of one repository that can pass with time: a network error, or a 5xx.
+ * A rate limit (403 or 429) and a permission error are not faults of one repository, so they stop the run.
+ */
+const lostRead = (error: unknown): error is NetworkError | HttpError => error instanceof NetworkError || (error instanceof HttpError && error.status >= 500);
+
+/** This function gives the names of the skipped repositories, each with its reason. */
+const skippedText = (skipped: Iterable<SkippedRepo>): string => [...skipped].map((s) => `${s.name} (${s.reason})`).join(", ");
 
 /** This function starts the tasks with a limit on the number of tasks at one time. */
 export async function pool<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
@@ -366,23 +429,24 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
   const maxAfter = opts.retry?.maxRetryAfter ?? 60_000;
   // retry of @mark1russell7/service makes the tries. A 429, a 5xx or a 403 with `retry-after` throws BusyAnswer, so that it
   // gets a new try. A 403 with no rate limit is a real permission error, so it gets no new try. A spent primary rate limit
-  // gets no new try here (spentLimit). A stop of the guard of the run (RateStop) gets no new try. After the last try, the
+  // gets no new try here (spentLimit). A stop of the run (RunStop) gets no new try. After the last try, the
   // read gives the last answer, and the caller throws HttpError with the count of tries.
-  const gh: FetchFn = (url, init) =>
+  // The body is a part of the try, because a connection can also break off after the headers.
+  const gh = (url: string, init?: RequestInit): Promise<{ res: Response; text: string }> =>
     retry(
       async () => {
         const res = await f(url, init);
         if (triesAgain(res)) throw new BusyAnswer(res, url);
-        return res;
+        return { res, text: res.ok ? await res.text() : "" };
       },
       {
         ...(opts.retry?.backoff ?? DEFAULT_BACKOFF),
         tries: attempts,
-        retryable: (error) => !(error instanceof RateStop),
+        retryable: (error) => !(error instanceof RunStop),
         ...(opts.retry?.clock ? { clock: opts.retry.clock } : {}),
         ...(opts.retry?.random ? { random: opts.retry.random } : {}),
         delayOf: (error, attempt) => {
-          log(`retry ${attempt} of ${attempts - 1}: ${error instanceof Error ? error.message : String(error)}${error instanceof BusyAnswer ? "" : ` for ${url}`}`);
+          log(`retry ${attempt} of ${attempts - 1}: ${error instanceof BusyAnswer ? error.message : `${networkReason(error)} for ${url}`}`);
           // A 5xx and a 429 with no rate limit header wait for the backoff. A `retry-after` waits for its seconds, up to the cap.
           if (!(error instanceof BusyAnswer) || (error.response.status !== 429 && error.response.status !== 403)) return null;
           const wait = rateLimitWait(error.response.headers, Date.now());
@@ -390,10 +454,10 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
         },
       },
     ).then(
-      (res) => res,
+      (answer) => answer,
       async (error: unknown) => {
-        if (!(error instanceof BusyAnswer)) throw error;
-        return error.response;
+        if (error instanceof BusyAnswer) return { res: error.response, text: "" };
+        throw error instanceof RunStop ? error : new NetworkError(init?.method ?? "GET", url, error, attempts);
       },
     );
   const failure = (res: Response, url: string): HttpError =>
@@ -414,12 +478,12 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
 
   const ghJson = async <T>(url: string, account?: string): Promise<{ data: T; next: string | null }> => {
     const as = account ?? accountOfPath(url, ids, api) ?? accounts.home;
-    const res = await gh(url.startsWith("http") ? url : `${api}${url}`, { headers: ghHeaders("application/vnd.github+json", as) });
+    const { res, text } = await gh(url.startsWith("http") ? url : `${api}${url}`, { headers: ghHeaders("application/vnd.github+json", as) });
     if (!res.ok) throw failure(res, url);
     const next = nextLink(res.headers.get("link"));
     const id = repositoryIdOf(next);
     if (id !== null) ids.set(id, as);
-    return { data: (await res.json()) as T, next };
+    return { data: await namedRequest("GET", url, async () => JSON.parse(text) as T), next };
   };
 
   // The account of each repository of the list. The list sets it before the first read of a repository.
@@ -428,10 +492,10 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
 
   const ghRaw = async (repo: string, path: string, ref: string): Promise<string | null> => {
     const url = `${api}/repos/${slug(repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(ref)}`;
-    const res = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
+    const { res, text } = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
     if (res.status === 404) return null;
     if (!res.ok) throw failure(res, url);
-    return res.text();
+    return text;
   };
 
   // A file of a tree, read by the SHA of its blob. The answer of a blob cannot change, so a kept answer of an earlier run is
@@ -439,10 +503,10 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
   // the run read, and not of a later commit of the branch.
   const ghBlob = async (repo: string, sha: string): Promise<string | null> => {
     const url = `${api}/repos/${slug(repo)}/git/blobs/${sha}`;
-    const res = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
+    const { res, text } = await gh(url, { headers: ghHeaders("application/vnd.github.raw", accountOf.get(repo) ?? accounts.home) });
     if (res.status === 404) return null;
     if (!res.ok) throw failure(res, url);
-    return res.text();
+    return text;
   };
 
   const paginate = async <T>(first: string): Promise<T[]> => {
@@ -462,6 +526,23 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
   opts.onRepos?.(ghRepos.map((r) => ({ name: r.name, private: r.private, account: r.account })));
   log(`repositories: ${ghRepos.length}${listed.noRead.length > 0 ? `, no read of the accounts ${listed.noRead.join(", ")}` : ""}`);
 
+  // A failed read of one repository skips that repository. More skips than the limit stop the run with each name.
+  const maxSkipped = opts.maxSkipped ?? MAX_SKIPPED_REPOS;
+  const skipped = new Map<string, SkippedRepo>();
+  const orSkip = async <T>(repo: { name: string; private: boolean }, read: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await read();
+    } catch (error) {
+      if (!lostRead(error)) throw error;
+      skipped.set(repo.name, { name: repo.name, private: repo.private, reason: error.message });
+      log(`skipped the repository ${repo.name}, because a read failed: ${error.message}`);
+      if (skipped.size > maxSkipped) {
+        throw new Error(`The reads of ${skipped.size} repositories failed, and the limit is ${maxSkipped}: ${skippedText(skipped.values())}`, { cause: error });
+      }
+      return null;
+    }
+  };
+
   // Phase 1: the manifests of each repository.
   interface Partial1 {
     snap: RepoSnapshot;
@@ -469,7 +550,13 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     /** The SHA of the blob of each file of the tree, by path. */
     blobs: ReadonlyMap<string, string | undefined>;
   }
-  const phase1 = await pool(ghRepos, limit, async (r): Promise<Partial1 | null> => {
+  // Each file of the tree is read by its blob. A file that is not in the tree needs no read.
+  const readFile = (repo: { name: string; defaultBranch: string }, blobs: Partial1["blobs"], path: string): Promise<string | null> => {
+    if (!blobs.has(path)) return Promise.resolve(null);
+    const sha = blobs.get(path);
+    return fullSha(sha) ? ghBlob(repo.name, sha) : ghRaw(repo.name, path, repo.defaultBranch);
+  };
+  const manifestsOf = async (r: AccountRepo): Promise<Partial1 | null> => {
     const snap: RepoSnapshot = {
       name: r.name,
       account: r.account,
@@ -490,14 +577,13 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       if (e instanceof HttpError && (e.status === 409 || e.status === 404)) return null;
       throw e;
     }
-    if (tree.truncated) snap.warnings.push("The git tree is too large. GitHub gave only a part of it.");
+    const unread = (path: string, reason: string): void => void (snap.unread ??= [] as ManifestFault[]).push({ path, reason });
+    if (tree.truncated) {
+      snap.warnings.push("The git tree is too large. GitHub gave only a part of it.");
+      unread("", "The git tree is too large, so the run did not see each package.json.");
+    }
     const blobs = new Map(tree.tree.filter((t) => t.type === "blob").map((t) => [t.path, t.sha] as const));
-    // Each file of the tree is read by its blob. A file that is not in the tree needs no read.
-    const read = (path: string): Promise<string | null> => {
-      if (!blobs.has(path)) return Promise.resolve(null);
-      const sha = blobs.get(path);
-      return fullSha(sha) ? ghBlob(r.name, sha) : ghRaw(r.name, path, r.default_branch);
-    };
+    const read = (path: string): Promise<string | null> => readFile(snap, blobs, path);
     if (!blobs.has("package.json")) return null;
     const rootText = await read("package.json");
     if (rootText === null) return null;
@@ -506,6 +592,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       root = JSON.parse(rootText) as Manifest;
     } catch {
       snap.warnings.push("The root package.json is not valid JSON.");
+      unread("", "The package.json is not valid JSON.");
       return { snap, lockPath: null, blobs };
     }
     snap.manifests.push({ path: "", manifest: root });
@@ -533,6 +620,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
           return { path: d, manifest: JSON.parse(text) as Manifest };
         } catch {
           snap.warnings.push(`${d}/package.json is not valid JSON.`);
+          unread(d, "The package.json is not valid JSON.");
           return null;
         }
       });
@@ -545,19 +633,23 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     else if (blobs.has("package-lock.json")) [lockKind, lockPath] = ["npm", "package-lock.json"];
     else if (blobs.has("yarn.lock")) lockKind = "yarn";
     snap.lockKind = lockKind;
+    snap.ci = hasCiWorkflow(blobs.keys());
     snap.pendingChangesets = [...blobs.keys()].filter((b) => b.startsWith(".changeset/") && b.endsWith(".md") && b !== ".changeset/README.md").length;
     return { snap, lockPath, blobs };
-  });
-  const snaps = phase1.filter((p): p is Partial1 => p !== null);
+  };
+  const phase1 = await pool(ghRepos, limit, (r) => orSkip(r, () => manifestsOf(r)));
+  const withManifests = phase1.filter((p): p is Partial1 => p !== null);
 
   // The names of the packages of the owner.
   const owned = new Set<string>();
-  for (const { snap } of snaps) {
+  for (const { snap } of withManifests) {
     for (const { manifest: m } of snap.manifests) if (m.name && m.private !== true) owned.add(m.name);
   }
 
+  opts.onPrivatePackages?.(withManifests.filter(({ snap }) => snap.private).flatMap(({ snap }) => snap.manifests.flatMap(({ manifest: m }) => (m.name ? [m.name] : []))));
+
   // Phase 2: the lockfiles, only for a repository that depends on a package of the owner.
-  await pool(snaps, limit, async ({ snap, lockPath, blobs }) => {
+  const readLock = async ({ snap, lockPath, blobs }: Partial1): Promise<void> => {
     if (!lockPath) return;
     const used = new Set<string>();
     for (const { manifest: m } of snap.manifests) {
@@ -575,10 +667,14 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     } catch {
       snap.warnings.push(`${lockPath} could not be read.`);
     }
-  });
+  };
+  if (opts.manifestsOnly !== true) await pool(withManifests, limit, (one) => orSkip(one.snap, () => readLock(one)));
+  // A repository whose lockfile had no read has no resolved versions, so the plan does not get it.
+  const snaps = withManifests.filter(({ snap }) => !skipped.has(snap.name));
+  if (snaps.length === 0 && skipped.size > 0) throw new Error(`The run read no repository: ${skippedText(skipped.values())}`);
 
   // Phase 2b: the versions that the open pull requests set, so that the plan finds two pull requests with one version.
-  await pool(snaps, limit, async ({ snap }) => {
+  await pool(opts.manifestsOnly === true ? [] : snaps, limit, async ({ snap }) => {
     const folders = new Set(snap.manifests.filter((m) => typeof m.manifest.version === "string").map((m) => m.path));
     if (folders.size === 0) return;
     try {
@@ -598,11 +694,15 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     }
   });
 
+  // An npm read gets no new try. Its network error names the request, with the package name as a person writes it. Thus a
+  // caller that hides the name of a private package finds it in the text.
+  const npmGet: FetchFn = (url, init) => namedRequest("GET", url.replaceAll(/%2f/gi, "/").replaceAll(/%40/g, "@"), () => f(url, init));
+
   // A package is foreign when its npm repository is not of an account of the run and no maintainer is the owner.
   const npmUser = (opts.npmUser ?? opts.owner).toLowerCase();
   const own = [accounts.home, ...accounts.others].map((a) => a.toLowerCase());
   const isForeign = async (n: string, version: string): Promise<boolean> => {
-    const res = await f(`${registry}/${n.replaceAll("/", "%2f")}/${encodeURIComponent(version)}`, { headers: { "user-agent": "release-train" } });
+    const res = await npmGet(`${registry}/${n.replaceAll("/", "%2f")}/${encodeURIComponent(version)}`, { headers: { "user-agent": "release-train" } });
     if (!res.ok) return false;
     const m = (await res.json()) as { repository?: string | { url?: string }; maintainers?: { name?: string }[] };
     const repoUrl = (typeof m.repository === "string" ? m.repository : (m.repository?.url ?? "")).toLowerCase();
@@ -613,7 +713,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
 
   // The provenance of a version: the workflow of its SLSA attestation. null when npm has no attestation of it.
   const provenanceOf = async (n: string, version: string): Promise<Provenance | null> => {
-    const res = await f(attestationsUrl(registry, n, version), { headers: { "user-agent": "release-train" } });
+    const res = await npmGet(attestationsUrl(registry, n, version), { headers: { "user-agent": "release-train" } });
     if (!res.ok) return null;
     return workflowProvenance((await res.json()) as Attestations);
   };
@@ -628,7 +728,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
       return Object.keys(known.times).length > 0 ? known.times : undefined;
     }
     fullReads++;
-    const res = await f(url, { headers: { accept: "application/json", "user-agent": "release-train" } });
+    const res = await npmGet(url, { headers: { accept: "application/json", "user-agent": "release-train" } });
     if (!res.ok) {
       warnings.push(`npm gave HTTP ${res.status} for the full document of ${n}.`);
       return undefined;
@@ -643,7 +743,7 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
   const names = [...owned].sort();
   const infos = await pool(names, limit, async (n): Promise<[string, NpmInfo]> => {
     const url = `${registry}/${n.replaceAll("/", "%2f")}`;
-    const res = await f(url, { headers: { accept: "application/vnd.npm.install-v1+json", "user-agent": "release-train" } });
+    const res = await npmGet(url, { headers: { accept: "application/vnd.npm.install-v1+json", "user-agent": "release-train" } });
     if (res.status === 404) return [n, { exists: false, latest: null }];
     if (!res.ok) {
       warnings.push(`npm gave HTTP ${res.status} for ${n}.`);
@@ -657,5 +757,28 @@ export async function collect(opts: CollectOptions): Promise<Collected> {
     return [n, { exists: true, latest, foreign, ...known, ...(latest && !foreign ? { provenance: await provenanceOf(n, latest) } : {}), ...(times ? { times } : {}) }];
   });
   log(`packages: ${names.length}, full npm documents read: ${fullReads}`);
-  return { repos: snaps.map((s) => s.snap), npm: Object.fromEntries(infos), warnings, npmTimes, fullReads, noRead: listed.noRead };
+  const read = { repos: snaps.map((s) => s.snap), npm: Object.fromEntries(infos) };
+
+  // Phase 4: the change notes of the packages that the caller picked. A lost read stays a fact of its package.
+  const changelogOf = async (place: PackagePlace): Promise<[string, ChangelogRead]> => {
+    const from = snaps.find(({ snap }) => snap.name === place.repo);
+    if (from === undefined) return [place.name, { text: null, fault: null }];
+    try {
+      return [place.name, { text: await readFile(from.snap, from.blobs, place.path === "" ? "CHANGELOG.md" : `${place.path}/CHANGELOG.md`), fault: null }];
+    } catch (error) {
+      if (!lostRead(error)) throw error;
+      log(`no change notes of ${place.name}, because a read failed: ${error.message}`);
+      return [place.name, { text: null, fault: error.message }];
+    }
+  };
+  const changelogs = opts.changelogsOf === undefined ? undefined : Object.fromEntries(await pool(opts.changelogsOf(read), limit, changelogOf));
+  return {
+    ...read,
+    ...(changelogs ? { changelogs } : {}),
+    warnings,
+    npmTimes,
+    fullReads,
+    noRead: listed.noRead,
+    ...(skipped.size > 0 ? { skipped: [...skipped.values()].sort((a, b) => a.name.localeCompare(b.name)) } : {}),
+  };
 }

@@ -1,17 +1,24 @@
 // All names in these tests are made up. No test uses the network.
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { summary } from "./cli.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseArgs, runApply, summary } from "./cli.ts";
+import { withoutEndSlash } from "@mark1russell7/files/url-path";
 import { retryAfterDelay, type Clock } from "@mark1russell7/service";
-import { collect, HttpError, listRepos, manifestFolder, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
+import { collect, HttpError, listRepos, manifestFolder, MAX_SKIPPED_REPOS, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
 import type { FetchFn, GhRepo, PageRead } from "./collect.ts";
 import { docId, writeDb } from "./db.ts";
 import { keptGitHubFetch } from "./kept.ts";
+import { gitHub } from "./github.ts";
+import { RateStop } from "./meter.ts";
+import { NetworkError, networkReason } from "./network-error.ts";
 import { keptStore } from "polite-crawler/api";
 import { buildGraph, publicView } from "./graph.ts";
+import { accountOfPath } from "./accounts.ts";
+import { routeTemplate } from "./meter.ts";
+import { repositoryOf } from "./move.ts";
 import { matchWorkspaces, parseNpmLock, parsePnpmLock, parseSpec } from "./parse.ts";
 import { plan } from "./plan.ts";
 import { addProgress, checkState } from "./progress.ts";
@@ -109,6 +116,7 @@ const REPOS: FakeRepo[] = [
     files: {
       "package.json": JSON.stringify({ name: "core-monorepo", private: true }),
       "pnpm-workspace.yaml": "packages:\n  - packages/*\n  - '!packages/skip'\n",
+      ".github/workflows/ci.yml": "on: push\n",
       "packages/core/package.json": JSON.stringify({ name: "@ex/core", version: "1.4.0" }),
       "packages/fresh/package.json": JSON.stringify({ name: "@ex/fresh", version: "0.1.0", dependencies: { "@ex/core": "workspace:*" } }),
       "packages/skip/package.json": JSON.stringify({ name: "@ex/skip", version: "1.0.0" }),
@@ -167,7 +175,7 @@ describe("parse", () => {
   });
 });
 
-/** The copy of release-train 0.2.9, word for word: the reference of the move to `globToRegExp` of conventions. */
+/** The copy of release-train 0.2.9, word for word: the reference of the move to `globToRegExp` of `@mark1russell7/files`. */
 function copyGlobToRegExp(glob: string): RegExp {
   const start = glob.startsWith("./") ? 2 : 0;
   let end = glob.length;
@@ -193,18 +201,19 @@ function copyGlobToRegExp(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-describe("the workspace globs of conventions and the copy of release-train 0.2.9", () => {
+describe("the workspace globs of the home and the copy of release-train 0.2.9", () => {
   const globs = [
     "packages/*", "packages/**", "apps/*", "./packages/*", "packages/*/", "./packages/**/", "**", "**/*",
     "packages/*/*", "tools/?x", "packages/a.b", "packages/(x)", "packages/{a,b}", "docs", "packages/**/test", "**/test/**",
+    "packages/[ab]", "/", "",
   ];
   const paths = [
     "packages", "packages/a", "packages/a/b", "packages/a/b/c", "apps/web", "apps", "tools/ax", "tools/abx", "packages/a.b",
-    "packages/aXb", "packages/(x)", "packages/b", "packages/{a,b}", "docs", "docs/x", "packages/a/test",
+    "packages/aXb", "packages/(x)", "packages/b", "packages/{a,b}", "packages/[ab]", "docs", "docs/x", "packages/a/test",
     "packages/test", "x/test/y", "test", "test/a",
   ];
 
-  it("agree on each pair of a glob and a path, except the three forms where conventions reads the glob as pnpm does", () => {
+  it("agree on each pair of a glob and a path, except the four forms where the home reads the glob as pnpm does", () => {
     const differ: string[] = [];
     let same = 0;
     for (const glob of globs) {
@@ -226,8 +235,54 @@ describe("the workspace globs of conventions and the copy of release-train 0.2.9
       "**/test/** packages/a/test true",
       "**/test/** packages/test true",
       "**/test/** test true",
+      // `[ab]` is one character of the set, not the text "[ab]"
+      "packages/[ab] packages/a true",
+      "packages/[ab] packages/b true",
+      "packages/[ab] packages/[ab] false",
     ]);
-    expect(same).toBe(globs.length * paths.length - 8);
+    expect(same).toBe(globs.length * paths.length - 11);
+  });
+});
+
+/** The function of release-train before the move to `withoutEndSlash` of `@mark1russell7/files`, word for word. */
+function copyWithoutEndSlashes(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === "/") end -= 1;
+  return text.slice(0, end);
+}
+
+/** The path of a URL after the path of the base, or null, as `accountOfPath` and `routeTemplate` had it before the move, word for word. */
+function copyAfterBase(pathname: string, basePath: string): string | null {
+  const prefix = basePath.replace(/\/+$/, "");
+  if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) return null;
+  return pathname.slice(prefix.length);
+}
+
+describe("the end slashes of the home and the copy of release-train", () => {
+  it("give the same account and the same route for each base and path of the API", () => {
+    const host = "https://ghe.example.test";
+    const answers = ["", "/", "/api/v3", "/api/v3/", "/api/v3//"].flatMap((base) =>
+      ["/repos/ex/one", "/api/v3/repos/ex/one", "/api/v3", "/api/v30/repos/ex/one", "/", "//repos/ex/one"].map((path) => {
+        const after = copyAfterBase(new URL(host + path).pathname, new URL(host + base).pathname);
+        const got = [accountOfPath(host + path, new Map(), host + base), routeTemplate("GET", host + path, host + base)];
+        expect([base, path, ...got]).toEqual([base, path, after === null ? null : accountOfPath(after), after === null ? null : routeTemplate("GET", host + after, host)]);
+        return got[0];
+      }),
+    );
+    expect(answers.filter((account) => account === "ex")).toHaveLength(7);
+  });
+
+  it("agree on each text with a character that is not a slash", () => {
+    for (const text of ["", "a", "a/", "a//", "/a", "/a/", "//a//", "https://registry.example/", "github:ex/one/", `a${"/".repeat(5000)}`]) {
+      expect(withoutEndSlash(text)).toBe(copyWithoutEndSlashes(text));
+    }
+  });
+
+  it("differ for a text of slashes only: the home keeps one slash, and no workspace and no repository has that name", () => {
+    expect([withoutEndSlash("/"), withoutEndSlash("//")]).toEqual(["/", "/"]);
+    expect([copyWithoutEndSlashes("/"), copyWithoutEndSlashes("//")]).toEqual(["", ""]);
+    expect(matchWorkspaces(["/", "//"], ["", "a", "/"])).toEqual(["/"]);
+    expect(repositoryOf("//")).toBeNull();
   });
 });
 
@@ -300,6 +355,9 @@ describe("collect with a mocked fetch", () => {
     // Only a submodule in a folder of the workspace counts
     expect(core?.submodules).toEqual(["packages/linked"]);
     expect(data.repos.find((r) => r.name === "app-repo")?.submodules).toBeUndefined();
+    // A workflow file on the default branch means that a push starts CI
+    expect(core?.ci).toBe(true);
+    expect(data.repos.find((r) => r.name === "app-repo")?.ci).toBe(false);
     expect(data.npm["@ex/fresh"]).toEqual({ exists: false, latest: null });
 
     const p = plan(buildGraph({ owner: "example-owner", repos: data.repos, npm: data.npm }));
@@ -421,10 +479,17 @@ describe("writeDb", () => {
     const summaryDoc = JSON.parse(readFileSync(join(dir, "db", "meta", "summary.json"), "utf8")) as { owner: string };
     expect(summaryDoc.owner).toBe("example-owner");
 
-    const p2 = { ...p1, actions: p1.actions.filter((a) => a.id !== "update:app-repo") };
+    const p2 = { ...p1, actions: p1.actions.filter((a) => a.id !== "update:app-repo"), nodes: p1.nodes.filter((n) => n.id !== "app-repo:.") };
+    // The collector skipped a repository, so an action or a node that is missing did not end.
+    writeDb(dir, p2, {}, new Date("2026-01-01T12:00:00Z"), true);
+    expect(readdirSync(join(dir, "db", "actions")).sort()).toEqual(actions);
+    expect(readdirSync(join(dir, "db", "nodes"))).toContain(`${docId("app-repo:.")}.json`);
+    expect(existsSync(join(dir, "db", "done"))).toBe(false);
+
     writeDb(dir, p2, {}, new Date("2026-01-02T00:00:00Z"));
     expect(readdirSync(join(dir, "db", "done"))).toEqual([`${docId("update:app-repo")}.json`]);
-    expect(readdirSync(join(dir, "db", "history"))).toHaveLength(2);
+    expect(readdirSync(join(dir, "db", "nodes"))).not.toContain(`${docId("app-repo:.")}.json`);
+    expect(readdirSync(join(dir, "db", "history"))).toHaveLength(3);
   });
 
   it("writes an alert for red CI, keeps its first date and removes it when CI is green", async () => {
@@ -439,6 +504,9 @@ describe("writeDb", () => {
     const alert = JSON.parse(readFileSync(file, "utf8")) as { since: string; url: string; relay: string };
     expect([alert.since, alert.url]).toEqual(["2026-01-01T00:00:00.000Z", red["update:app-repo"].url]);
     expect(alert.relay).toContain("maintainer");
+    // The run skipped the repository of the alert: the alert stays. Then CI is green, and the alert ends.
+    writeDb(dir, { ...p, actions: p.actions.filter((a) => a.id !== "update:app-repo") }, {}, new Date("2026-01-02T12:00:00Z"), true);
+    expect(readdirSync(join(dir, "db", "alerts"))).toHaveLength(1);
     writeDb(dir, p, {}, new Date("2026-01-03T00:00:00Z"));
     expect(readdirSync(join(dir, "db", "alerts"))).toEqual([]);
   });
@@ -619,6 +687,125 @@ describe("the retries of the GitHub reads", () => {
     expect(n).toBe(2);
   });
 
+  /** The error of the fetch of Node.js: the reason is only in its cause. */
+  const reset = () => new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) });
+  /** This function gives a fetch whose reads of the paths of `match` fail. */
+  const lossy = (repos: FakeRepo[], match: (path: string) => boolean, fail: () => Response = () => { throw reset(); }): FetchFn => {
+    const inner = fakeFetch(repos, { "@ex/core": "1.4.0" });
+    return async (url, init) => (match(new URL(url).pathname) ? fail() : inner(url, init));
+  };
+  const run = (f: FetchFn, more: Partial<Parameters<typeof collect>[0]> = {}) => {
+    const lines: string[] = [];
+    return { lines, data: collect({ owner: "example-owner", token: null, fetch: f, retry: { ...noWait(), attempts: 3 }, log: (line) => lines.push(line), ...more }) };
+  };
+  const tree = (name: string) => `/repos/example-owner/${name}/git/trees/main`;
+
+  it("names the method, the path and the cause of a network error in the last error", async () => {
+    const list = await run(async () => { throw reset(); }).data.catch((e: unknown) => e);
+    expect(list).toBeInstanceOf(NetworkError);
+    expect((list as Error).message).toBe(`GET ${LIST_PATH} after 3 tries: fetch failed (ECONNRESET)`);
+    const client = gitHub({ token: "t", fetch: async () => { throw reset(); } });
+    await expect(client.request("PATCH", "/repos/o/r/pulls/7", {})).rejects.toThrow("PATCH /repos/o/r/pulls/7: fetch failed (ECONNRESET)");
+    await expect(client.text?.("/repos/o/r/actions/jobs/1/logs")).rejects.toThrow("GET /repos/o/r/actions/jobs/1/logs: fetch failed (ECONNRESET)");
+    await expect(client.graphql("query", {})).rejects.toThrow("POST /graphql: fetch failed (ECONNRESET)");
+    // A body that breaks off is a network error too.
+    const cut = new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
+    await expect(gitHub({ token: "t", fetch: async () => cut }).request("GET", "/user")).rejects.toThrow("GET /user: fetch failed (ECONNRESET)");
+    const cutGraphql = new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
+    await expect(gitHub({ token: "t", fetch: async () => cutGraphql }).graphql("query", {})).rejects.toThrow("POST /graphql: fetch failed (ECONNRESET)");
+    // A complete body with no JSON gives no data, as before.
+    expect(await gitHub({ token: "t", fetch: async () => new Response("", { status: 200 }) }).graphql("query", {})).toEqual({ data: null, errors: [] });
+  });
+
+  it("does not change a stop of the guard of the run", async () => {
+    const stop = new RateStop("The guard stops the run.", "2026-01-01T00:00:00.000Z");
+    await expect(gitHub({ token: "t", fetch: async () => { throw stop; } }).request("GET", "/user")).rejects.toBe(stop);
+    await expect(run(lossy(REPOS, (p) => p === tree("app-repo"), () => { throw stop; })).data).rejects.toBe(stop);
+  });
+
+  it("finds the reason in the chain of causes", () => {
+    expect(networkReason(reset())).toBe("fetch failed (ECONNRESET)");
+    expect(networkReason(new TypeError("fetch failed", { cause: new Error("outer", { cause: new Error("bad port") }) }))).toBe("fetch failed (bad port)");
+    expect(networkReason(new TypeError("fetch failed"))).toBe("fetch failed");
+    expect(networkReason("down")).toBe("down");
+    const loop = new Error("again");
+    loop.cause = loop;
+    expect(networkReason(loop)).toBe("again");
+  });
+
+  it("skips a repository whose read fails after its retries, and names it in the log", async () => {
+    const { data, lines } = run(lossy(REPOS, (p) => p === tree("app-repo")));
+    const got = await data;
+    expect(got.repos.map((r) => r.name)).not.toContain("app-repo");
+    expect(got.repos.map((r) => r.name)).toContain("core-repo");
+    const path = `${tree("app-repo")}?recursive=1`;
+    expect(got.skipped).toEqual([{ name: "app-repo", private: false, reason: `GET ${path} after 3 tries: fetch failed (ECONNRESET)` }]);
+    expect(lines).toContain(`skipped the repository app-repo, because a read failed: GET ${path} after 3 tries: fetch failed (ECONNRESET)`);
+    expect(lines).toContain(`retry 1 of 2: fetch failed (ECONNRESET) for ${API}${path}`);
+    // A run with no failed read has no such field.
+    expect(await run(fakeFetch(REPOS, { "@ex/core": "1.4.0" })).data).not.toHaveProperty("skipped");
+  });
+
+  it("skips a repository with a 5xx after the retries, or with no read of its lockfile", async () => {
+    const down = await run(lossy(REPOS, (p) => p === tree("app-repo"), () => new Response("down", { status: 502 }))).data;
+    expect(down.skipped).toMatchObject([{ name: "app-repo", reason: expect.stringMatching(/^HTTP 502 for .* after 3 tries$/) as string }]);
+    // The manifests are read, but the plan cannot know the resolved versions.
+    const lock = await run(lossy(REPOS, (p) => p === "/repos/example-owner/app-repo/contents/pnpm-lock.yaml")).data;
+    expect(lock.skipped).toMatchObject([{ name: "app-repo" }]);
+    expect(lock.repos.map((r) => r.name)).not.toContain("app-repo");
+  });
+
+  it("fails when more repositories than the limit have a failed read, and names each one", async () => {
+    const some = (n: number): FakeRepo[] => Array.from({ length: n + 1 }, (_, i) => ({ name: `repo-${i}`, files: { "package.json": JSON.stringify({ name: `p${i}`, private: true }) } }));
+    const lost = (p: string): boolean => p.includes("/git/trees/") && p !== tree("repo-0");
+    expect(MAX_SKIPPED_REPOS).toBe(3);
+    const atLimit = await run(lossy(some(3), lost)).data;
+    expect(atLimit.skipped?.map((s) => s.name)).toEqual(["repo-1", "repo-2", "repo-3"]);
+    const over = await run(lossy(some(4), lost)).data.catch((e: unknown) => e);
+    expect(over).toBeInstanceOf(Error);
+    expect((over as Error).message).toMatch(/^The reads of 4 repositories failed, and the limit is 3: /);
+    for (const name of ["repo-1", "repo-2", "repo-3", "repo-4"]) expect((over as Error).message).toContain(`${name} (GET ${tree(name)}`);
+    await expect(run(lossy(some(1), lost), { maxSkipped: 0 }).data).rejects.toThrow("The reads of 1 repositories failed, and the limit is 0");
+    // The limit does not hide a run that read nothing.
+    await expect(run(lossy(some(1), (p) => p.includes("/git/trees/"))).data).rejects.toThrow("The run read no repository: repo-0 (");
+  });
+
+  it("tries again when the connection breaks off in the body of an answer", async () => {
+    const cutBody = (): Response => new Response(new ReadableStream({ start: (c) => c.error(reset()) }), { status: 200 });
+    for (const path of [tree("app-repo"), "/repos/example-owner/app-repo/contents/pnpm-lock.yaml"]) {
+      const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0" });
+      let cuts = 0;
+      const once: FetchFn = async (url, init) => (new URL(url).pathname === path && cuts++ === 0 ? cutBody() : inner(url, init));
+      const got = await run(once).data;
+      expect(cuts).toBe(2);
+      expect(got).not.toHaveProperty("skipped");
+      expect(got.repos.map((r) => r.name)).toContain("app-repo");
+    }
+    const each = await run(lossy(REPOS, (p) => p === tree("app-repo"), cutBody)).data;
+    expect(each.skipped).toMatchObject([{ name: "app-repo", reason: expect.stringContaining("after 3 tries: fetch failed (ECONNRESET)") as string }]);
+  });
+
+  it("gives the package names of the private repositories before the first npm read", async () => {
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0" });
+    let known: readonly string[] | null = null;
+    let early = 0;
+    const f: FetchFn = async (url, init) => {
+      if (url.startsWith(`${REG}/`) && known === null) early++;
+      return inner(url, init);
+    };
+    await run(f, { onPrivatePackages: (names) => (known = names) }).data;
+    expect(early).toBe(0);
+    expect(known).toContain("@ex/hidden");
+    expect(known).not.toContain("@ex/core");
+  });
+
+  it("does not skip a repository with a permission error or a rate limit", async () => {
+    for (const [status, headers] of [[403, {}], [429, { "retry-after": "1" }]] as const) {
+      const f = lossy(REPOS, (p) => p === tree("app-repo"), () => new Response("no", { status, headers }));
+      await expect(run(f).data).rejects.toThrow(`HTTP ${status} for ${tree("app-repo")}`);
+    }
+  });
+
   it("reads the seconds and the date forms of Retry-After with retryAfterDelay of the service", () => {
     const now = Date.parse("2026-01-01T00:00:00Z");
     expect(retryAfterDelay("5", now)).toBe(5000);
@@ -721,5 +908,130 @@ describe("listRepos", () => {
     expect((await listRepos(read, opts("ghs_x", true))).map((r) => r.name)).toEqual(["a"]);
     expect((await listRepos(read, opts(null))).map((r) => r.name)).toEqual(["a", "secret-app"]);
     expect(seen).toEqual([PUBLIC, PUBLIC]);
+  });
+});
+
+describe("runApply with a skipped repository", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  // The run has the real backoff, so this test takes some seconds.
+  it("keeps the state of the run before, counts the skip in the report and shows no private name", async () => {
+    for (const [name, value] of [["GH_TOKEN", "example-token"], ["RELEASE_TRAIN_HASH_KEY", "example-key"], ["GITHUB_ACTIONS", ""], ["GITHUB_STEP_SUMMARY", ""]] as const) vi.stubEnv(name, value);
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const dir = mkdtempSync(join(tmpdir(), "skipped-"));
+    dirs.push(dir);
+    const report = join(dir, "apply.json");
+    const state = join(dir, "state.json");
+    const kept = { modified: "2026-01-01T00:00:00.000Z", times: { "1.0.0": "2026-01-01T00:00:00.000Z" } };
+    writeFileSync(state, JSON.stringify({ version: 1, npm: { "@ex/hidden": kept }, seen: { "a-key": "2026-01-01T00:00:00.000Z" }, costs: [] }));
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0", "vendored-lib": "1.0.0" });
+    const fetch: FetchFn = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.includes("/hidden-repo/")) throw new TypeError("fetch failed", { cause: Object.assign(new Error("read"), { code: "ECONNRESET" }) });
+      if (path === "/rate_limit") return new Response(JSON.stringify({ resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } }), { status: 200 });
+      if (path.endsWith("/pulls") || path.includes("advisories")) return new Response("[]", { status: 200 });
+      const answer = await inner(url, init);
+      return answer.status === 500 ? new Response("{}", { status: 404 }) : answer;
+    };
+    const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0", "--report", report, "--state", state]), { fetch });
+    const text = (spy: typeof stderr): string => spy.mock.calls.map((c) => String(c[0])).join("");
+    expect({ code, log: text(stderr) }).toMatchObject({ code: 0, log: expect.stringMatching(/skipped the repository .*ECONNRESET/) as string });
+    expect(text(stdout)).toContain("No read: the reads of 1 repository failed, so the run did not read or change it.");
+    expect(`${text(stderr)}${text(stdout)}${readFileSync(report, "utf8")}`).not.toContain("hidden");
+    expect(JSON.parse(readFileSync(report, "utf8"))).toMatchObject({ skipped: 1 });
+    expect(JSON.parse(readFileSync(state, "utf8"))).toMatchObject({ npm: { "@ex/hidden": kept }, seen: { "a-key": "2026-01-01T00:00:00.000Z" } });
+  }, 60_000);
+});
+
+describe("runApply with a failed npm read of a private package", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("shows the request and the cause, and not the private name", async () => {
+    for (const [name, value] of [["GH_TOKEN", "example-token"], ["RELEASE_TRAIN_HASH_KEY", "example-key"], ["GITHUB_ACTIONS", ""], ["GITHUB_STEP_SUMMARY", ""]] as const) vi.stubEnv(name, value);
+    const out = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const err = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0", "vendored-lib": "1.0.0" });
+    const fetch: FetchFn = async (url, init) => {
+      const { origin, pathname } = new URL(url);
+      if (origin === REG && decodeURIComponent(pathname).includes("@ex/hidden")) throw new TypeError("fetch failed", { cause: Object.assign(new Error("read"), { code: "ECONNRESET" }) });
+      if (pathname === "/rate_limit") return new Response(JSON.stringify({ resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } }), { status: 200 });
+      const answer = await inner(url, init);
+      return answer.status === 500 ? new Response("{}", { status: 404 }) : answer;
+    };
+    const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0"]), { fetch });
+    const log = [...err.mock.calls, ...out.mock.calls].map((c) => String(c[0])).join("");
+    expect({ code, log }).toMatchObject({ code: 1, log: expect.stringMatching(/GET \/\S+: fetch failed \(ECONNRESET\)/) as string });
+    expect(log).not.toContain("hidden");
+  });
+});
+
+describe("runApply and the published advisories", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("finds a security update in a full dry run with no urgent name", async () => {
+    vi.stubEnv("GH_TOKEN", "example-token");
+    vi.stubEnv("RELEASE_TRAIN_HASH_KEY", "example-key");
+    vi.stubEnv("GITHUB_ACTIONS", "");
+    vi.stubEnv("GITHUB_STEP_SUMMARY", "");
+    vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    const report = join(mkdtempSync(join(tmpdir(), "advisories-")), "apply.json");
+    const inner = fakeFetch(REPOS, { "@ex/core": "1.4.0", "vendored-lib": "1.0.0" });
+    const asked: string[] = [];
+    const answers: Record<string, unknown> = {
+      "/advisories": [],
+      "/repos/example-owner/core-repo/security-advisories": [
+        { ghsa_id: "GHSA-aaaa-bbbb-cccc", state: "published", withdrawn_at: null, vulnerabilities: [{ package: { ecosystem: "npm", name: "@ex/core" }, vulnerable_version_range: "<= 1.3.0" }] },
+      ],
+      "/rate_limit": { resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } },
+    };
+    const osvRequests: string[] = [];
+    // OSV has a wider copy of the advisory of GitHub, and the record of a malicious version that only OSV has.
+    const osvRecords: Record<string, unknown> = {
+      "GHSA-aaaa-bbbb-cccc": { ranges: [{ type: "SEMVER", events: [{ introduced: "0" }] }] },
+      "MAL-2026-1": { versions: ["1.3.0", "1.2.0"] },
+    };
+    const osvAnswer = (path: string, init?: RequestInit): unknown => {
+      const id = path.split("/").at(-1) ?? "";
+      if (id !== "querybatch") return { id, affected: [{ package: { ecosystem: "npm", name: "@ex/core" }, ...(osvRecords[id] as object) }] };
+      const { queries } = JSON.parse(String(init?.body)) as { queries: { package: { name: string } }[] };
+      return { results: queries.map((q) => (q.package.name === "@ex/core" ? { vulns: Object.keys(osvRecords).map((key) => ({ id: key })) } : {})) };
+    };
+    const fetch: FetchFn = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (url.startsWith("https://api.osv.dev/")) {
+        osvRequests.push(`${url} ${String(init?.body)} ${JSON.stringify([...new Headers(init?.headers)])}`);
+        return Response.json(osvAnswer(path, init));
+      }
+      if (path.includes("advisories")) asked.push(url);
+      if (path in answers) return new Response(JSON.stringify(answers[path]), { status: 200 });
+      if (/^\/repos\/example-owner\/[^/]+$/.test(path)) return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      if (path.endsWith("/pulls")) return new Response("[]", { status: 200 });
+      const answer = await inner(url, init);
+      // The fake has no answer for the other reads of apply. A 500 starts the waits of the retry, so the test gives a 404.
+      return answer.status === 500 ? new Response("{}", { status: 404 }) : answer;
+    };
+    const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0", "--report", report]), { fetch });
+    expect({ code, log: stderr.mock.calls.map((c) => String(c[0])).join("") }).toMatchObject({ code: 0, log: expect.stringContaining("GHSA-aaaa-bbbb-cccc") as string });
+    const written: unknown = JSON.parse(readFileSync(report, "utf8"));
+    expect(written).toMatchObject({ security: { updates: 2, advisories: expect.arrayContaining(["GHSA-aaaa-bbbb-cccc", "MAL-2026-1"]) as string[], coveredUpdates: 0, failed: 0 } });
+    // The name of a private package stays out of each request.
+    expect(asked).toHaveLength(2);
+    expect(asked.join(" ")).not.toContain("hidden");
+    // OSV gets the batch and the two records, with no token.
+    expect(osvRequests).toHaveLength(3);
+    expect(osvRequests.join(" ")).not.toMatch(/hidden|example-token|authorization/);
   });
 });

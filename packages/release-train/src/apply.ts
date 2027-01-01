@@ -18,15 +18,20 @@ import { outsideLine, RateStop, readsOutside, refusalLine, routeLines } from "./
 import type { LagHold } from "./holds.ts";
 import { adoptWhy, moveSets } from "./plan.ts";
 import type { Action, ActionItem, Plan } from "./plan.ts";
-import { UPDATE_SCRIPT, type DepType, type LockKind, type RepoHooks } from "./types.ts";
+import { UPDATE_SCRIPT, hasCiWorkflow, manifestKey, type DepType, type LockKind, type RepoHooks } from "./types.ts";
+import { securityChanges, securityText } from "./security.ts";
+import type { AdvisoryReading, AdvisoryTarget, SecurityFix } from "./security.ts";
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
+import { APART_MARK, BREAK_BRANCH, breakText, goesApart, isUpdateBranch, splitBreaking, type BreakPart } from "./break-apart.ts";
 import { PERMISSIONS_WAIT, SYNC_BRANCH, SYNC_KIND, SYNC_RULES, SYNC_TITLE, TEMPLATE_REPO, apiFiles, releaseInFlight, renovateDays, syncBody, syncNeeds, syncRepo } from "./sync.ts";
 import type { RepoFiles, RunFacts, SyncFacts, SyncPush, SyncResult, SyncRule, SyncUpdater, WorkflowsMode } from "./sync.ts";
 import type { SyncStarts } from "./state.ts";
 
 /** The branch of each pull request of the release train. */
 export const TRAIN_BRANCH = "release-train/update";
+/** The most pages of open pull requests that one run reads from a repository. */
+const OPEN_PAGES_MAX = 5;
 /** The label of each pull request of the release train. */
 export const TRAIN_LABEL = "release-train";
 /** The label of a pull request of the release train with a failed CI. */
@@ -65,6 +70,8 @@ export interface UpdateItem {
   path: string;
   dependent: string | null;
   dep: string;
+  /** The key of the dependency in the manifest. Not set: it is `dep`. It is set for an npm alias, where it is the alias. */
+  key?: string;
   type: DepType;
   range: string;
   /** The new range of a breaking adoption. It is null for a lockfile update. */
@@ -104,6 +111,12 @@ export interface RepoUpdate {
   ageScopes?: string[] | null;
   /** The packages of the update that a person named as urgent. A young version of such a package does not wait. */
   urgentDeps?: string[];
+  /** The breaking step of this update, when the breaking steps of the repository go apart (break-apart.ts). Not set: the update branch. */
+  breaking?: BreakPart;
+  /** The breaking steps that have their own pull requests. Only the update branch of a repository with a split has them. */
+  apart?: string[];
+  /** The security fixes that the train found in the items (security.ts). The pull request tells them. */
+  security?: SecurityFix[];
   fingerprint: string;
 }
 
@@ -151,7 +164,7 @@ const RUNTIME = new Set(["dependencies", "peerDependencies", "optionalDependenci
 
 /** This function gives a short fingerprint of the changes of an update. */
 export function fingerprint(items: readonly UpdateItem[], ageScopes: readonly string[] | null = null, releases: readonly ReleaseItem[] = []): string {
-  const keys = items.map((i) => [i.path, i.type, i.dep, i.newRange ?? "", i.to].join("|")).sort();
+  const keys = items.map((i) => [i.path, i.type, i.dep, ...(i.key !== undefined ? [i.key] : []), i.newRange ?? "", i.to].join("|")).sort();
   for (const r of releases) keys.push(`release|${r.name}|${r.from}`);
   if (ageScopes && ageScopes.length > 0) keys.push(`settings|minimumReleaseAgeExclude|${ageScopes.join(",")}`);
   return createHash("sha256").update(keys.join("\n")).digest("hex").slice(0, 12);
@@ -246,6 +259,7 @@ export function selectUpdates(p: Plan, only: readonly string[] | null = null, ca
       path: i.path,
       dependent: i.dependent,
       dep: i.dep,
+      ...(i.key !== undefined ? { key: i.key } : {}),
       type: i.type,
       range: i.range,
       newRange: i.newRange,
@@ -316,14 +330,17 @@ export interface UpdateResult {
    * `pushed`: the branch has a new commit. `same`: the branch already has these changes.
    * `no-change`: the update changes no file. `unresolved`: the lockfile holds no target version.
    * `young`: each target version is younger than the minimumReleaseAge of pnpm. `failed`: an error.
+   * `tarball`: the registry does not give the tarball of a target version yet, so the update changed nothing.
    */
-  status: "pushed" | "same" | "no-change" | "unresolved" | "young" | "failed";
+  status: "pushed" | "same" | "no-change" | "unresolved" | "young" | "tarball" | "failed";
   sha: string | null;
   changes: LockChange[];
   /** The packages that do not have their target version in the lockfile after the update. */
   unresolved: string[];
   /** The packages that wait for the minimumReleaseAge of pnpm. The update leaves them out. */
   young: YoungItem[];
+  /** The versions with no tarball on the registry yet, as `name@version`. Only the status `tarball` has them. */
+  tarballs?: string[];
   /** The exact versions that the update puts into `minimumReleaseAgeExclude`, because a person named them as urgent. */
   urgentAge?: string[];
   tool: string | null;
@@ -393,7 +410,7 @@ export interface RepoResult {
   needs?: string[];
   /** This value is true when a push waits for a later run: for the limit of pushes, or a sync push for the busy runners. */
   paced?: boolean;
-  /** This value is true when the update changes a package of `urgent`. */
+  /** This value is true when the update changes a package of `urgent`, or when the train found a security fix in it. */
   urgent?: boolean;
   /** The count of the items of the repository that stay for a later run. A private repository gives only this count. */
   held?: number;
@@ -409,6 +426,37 @@ export function noReadLine(accounts: readonly string[]): string {
   return `No read: the run has no token for the accounts ${accounts.join(", ")}, so it did not read or change their repositories.`;
 }
 
+/**
+ * This function gives the summary line of the repositories that the collector skipped after a failed read. It has only the
+ * count, so it stays public. The log of the run names each one.
+ */
+export function skippedLine(count: number): string {
+  return `No read: the reads of ${count} ${count === 1 ? "repository" : "repositories"} failed, so the run did not read or change ${count === 1 ? "it" : "them"}. The log names each one.`;
+}
+
+/** The security updates of a run. It names no repository, so the report stays public. */
+export interface SecurityReport {
+  /** The count of the public packages whose advisories the run asked for. */
+  packages: number;
+  /** The count of the ready updates with a security fix. */
+  updates: number;
+  /**
+   * The ids of the published advisories that the updates of public repositories correct. The list has no advisory that
+   * only a private repository is open to, because the report is public.
+   */
+  advisories: string[];
+  /** The changes of public repositories that correct these advisories, each one time. They are the reason of the first place. */
+  reasons: SecurityFix[];
+  /** The count of the ready updates with a new version that an advisory of the old version still covers. */
+  coveredUpdates: number;
+  /** These changes of public repositories, each one time. Such a change does not make its update urgent. */
+  covered: SecurityFix[];
+  /** The count of the lists of advisories that the run did not read to the end. The database of OSV is one list. */
+  failed: number;
+  /** The count of the ranges with a form that the train cannot read. */
+  unreadable: number;
+}
+
 /** The result of one run of the train. */
 export interface ApplyReport {
   owner: string;
@@ -420,8 +468,12 @@ export interface ApplyReport {
    * names are of accounts, not of repositories, so the report stays public. The command `apply` adds them.
    */
   noRead?: string[];
+  /** The count of the repositories that the collector skipped after a failed read. The report has only the count, so it stays public. */
+  skipped?: number;
   /** The public packages whose version on main is not on npm yet. The release workflow of each repository publishes them. */
   inFlight?: { name: string; version: string }[];
+  /** The security updates that the train found by itself. Absent: the run read no advisories. */
+  security?: SecurityReport;
   /** The count of the names of `urgent` that change no ready update. The report has only the count, so it stays public. */
   urgentUnused?: number;
   /** The count of the updates whose need had no known start, so their wait started at the start of the run. */
@@ -449,7 +501,7 @@ export interface CandidatePair {
  * rule. The mode `one-candidate` has the same causes, so a decision that such a cause holds is not a difference between the rules.
  * In the mode `one-candidate`, it stops the applied decision of the rules.
  * `limit`: the limit of pushes of the run. `busy`: the busy runners stop a sync push. `young`: the target versions are
- * younger than the minimumReleaseAge of pnpm. `release-run`: a merge that changes workflow files waits for the release
+ * younger than the minimumReleaseAge of pnpm. `tarball`: the registry does not give the tarball of a target version yet. `release-run`: a merge that changes workflow files waits for the release
  * runs. `skip`: the update or the sync changes no file. `error`: the work in the clone failed.
  * `release-check`: the repository publishes, and no release check passed on the head commit (see `releaseCheckLets`).
  * `merge-failed`: GitHub refused the merge of a candidate, and no push follows. Only the mode `one-candidate` gives it.
@@ -457,7 +509,7 @@ export interface CandidatePair {
  * `merge-gate`: the change covers a merge gate of the repository, and its commit status is missing, not `success` or old (see `merge-gates.ts`).
  * `permissions`: the permission gate holds the pins of the template sync. A called workflow at the new commit asks for more permissions than its caller job grants (see the entry /permissions of @mark1russell7/conventions).
  */
-export type HeldCause = "limit" | "busy" | "young" | "release-run" | "release-check" | "skip" | "error" | "merge-failed" | "other-commits" | "merge-gate" | "permissions";
+export type HeldCause = "limit" | "busy" | "young" | "tarball" | "release-run" | "release-check" | "skip" | "error" | "merge-failed" | "other-commits" | "merge-gate" | "permissions";
 
 /**
  * A decision of the candidate rules in a count. `not read`: the run read no fact for the branch. In a held pair, the branch
@@ -553,6 +605,11 @@ export interface ApplyOptions {
   gh: GitHub;
   updater: Updater;
   dryRun: boolean;
+  /**
+   * The count of the repositories that the collector skipped after a failed read. The plan does not have their packages, so it
+   * cannot tell that an update is not necessary. With a count of more than 0, the run closes no pull request for that reason.
+   */
+  skipped?: number;
   only?: readonly string[] | null;
   log?: (line: string) => void;
   /** This function gives the name of a repository for the log. The default hides each private name. */
@@ -581,10 +638,16 @@ export interface ApplyOptions {
   /** A sync push waits while `runnersBusy` gives this number of jobs or more. The default is `BUSY_LIMIT`. An update push does not wait. */
   busyLimit?: number;
   /**
-   * The names of public packages with a security fix. A person gives them. An update of such a package goes first, does not
+   * The names of public packages with a security fix. A person gives them, and `advisories` finds the others. An update of such a package goes first, does not
    * wait for `maxPushes` and does not use its count. All other checks stay. A private package has no effect here.
    */
   urgent?: readonly string[] | null;
+  /**
+   * This function reads the advisories of the public packages that the ready updates change (security.ts). An update that
+   * takes a repository out of an advisory then goes first, as an update of `urgent` does. The age rule stays for it, because
+   * no person named its version. Absent or null: the train finds no security update by itself.
+   */
+  advisories?: ((targets: readonly AdvisoryTarget[]) => Promise<AdvisoryReading>) | null;
   /**
    * The repositories whose items go first in the queue of a run, as `account/name` (first.ts). The owner sets this list
    * from the priority of the work. An item of the list still waits for `maxPushes` and for all other checks. Only a public
@@ -609,6 +672,11 @@ export interface ApplyOptions {
    * (behind-merge.ts). The default is `BEHIND_MERGE_POLICY`. Null: the strict rule, so each branch that is behind gets a new build.
    */
   behindMerge?: BehindMergePolicy | null;
+  /**
+   * True: after a red CI, each breaking step of a repository gets its own pull request (break-apart.ts). The other
+   * updates stay on the update branch. Absent: each update stays in one pull request.
+   */
+  breakApart?: boolean;
   /** This function waits, between two reads of the mergeable state of GitHub. The default waits with a timer. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -639,6 +707,12 @@ export const BUSY_LIMIT = 30;
  * 6 jobs (CI, the scans, the reviews), so 5 pushes start approximately 30 jobs.
  */
 export const MAX_PUSHES = 5;
+
+/**
+ * The wait text of a pull request in a repository with no workflow file. No check starts, and the train merges only
+ * after a green CI. So the pull request waits until the repository gets a CI workflow.
+ */
+export const NO_CI_WAIT: string = "The repository has no CI workflow, so no check starts. The train merges only after a green CI: add a CI workflow to the repository.";
 
 /** The time between two scheduled runs of the train. The order of the pushes moves one place in this time. */
 export const RUN_MS: number = 30 * 60_000;
@@ -831,14 +905,21 @@ export function prTitle(u: RepoUpdate): string {
   if (u.items.length === 0) return "chore(pnpm): no release age wait for the packages of the owner";
   const deps = [...new Set(u.items.map((i) => i.dep))];
   const what = deps.length === 1 ? (deps[0] as string) : `${deps.length} packages`;
+  if (u.breaking) return `chore(deps): breaking step of ${what}`;
   return `chore(deps): release train update of ${what}`;
 }
 
+/** The break section of the changelog of one package, for the pull request of its breaking step. */
+export interface BreakNote {
+  dep: string;
+  text: string;
+}
+
 /** This function gives the body of the pull request of an update. */
-export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unresolved" | "tool"> & { young?: YoungItem[]; releases?: ReleaseDone[]; fixed?: string[]; reverted?: string[]; apiReports?: string[]; apiReportError?: string; apiReportStep?: string; fixStep?: string; fixError?: string | null; urgentAge?: string[]; versionFixes?: FixDone[]; updateFiles?: string[] }) | null, marks: TrailerMarks | null = null): string {
+export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unresolved" | "tool"> & { young?: YoungItem[]; releases?: ReleaseDone[]; fixed?: string[]; reverted?: string[]; apiReports?: string[]; apiReportError?: string; apiReportStep?: string; fixStep?: string; fixError?: string | null; urgentAge?: string[]; versionFixes?: FixDone[]; updateFiles?: string[] }) | null, marks: TrailerMarks | null = null, breaks: readonly BreakNote[] = []): string {
   const lockOf = new Map((r?.changes ?? []).map((c) => [`${c.path}|${c.dep}`, c]));
   const rows = u.items.map((i) => {
-    const c = lockOf.get(`${i.path}|${i.dep}`);
+    const c = lockOf.get(`${i.path}|${manifestKey(i)}`);
     const range = i.newRange ? `\`${i.range}\` -> \`${i.newRange}\`` : `\`${i.range}\` (no change)`;
     const lock = `${c?.from ?? i.from ?? "none"} -> ${c?.to ?? i.to}`;
     return `| \`${i.dep}\` | \`${i.path || "."}\` | ${i.type} | ${range} | ${lock} |`;
@@ -865,6 +946,27 @@ export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unreso
     `${u.why} (plan action \`${u.actionId}\`, kind \`${u.kind}\`, wave ${u.wave}).`,
     "",
   ];
+  if (u.breaking) {
+    lines.push(
+      "## Breaking step",
+      "",
+      "The update of this repository failed in CI. So the train puts each breaking step in its own pull request, and the other updates do not wait for it. When CI is red here, add a commit with the code change to this branch. The train keeps that commit.",
+      "",
+      ...(breaks.length > 0 ? breaks.flatMap((b) => [`### The breaks of \`${b.dep}\``, "", b.text, ""]) : ["The changelog of the package marks no break between the two versions, or the train cannot read it here.", ""]),
+    );
+  }
+  if (u.apart) {
+    lines.push(
+      "## Breaking steps apart",
+      "",
+      "These breaking steps have their own pull requests, so they do not hold the updates of this one:",
+      "",
+      ...u.apart.map((a) => `- \`${a}\``),
+      "",
+      APART_MARK,
+      "",
+    );
+  }
   const done = r?.releases ?? [];
   if (done.length > 0) {
     const via = done[0]?.via === "changeset" ? "a changeset" : "the new version in `package.json`";
@@ -958,6 +1060,10 @@ export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unreso
   else for (const c of other) lines.push(`- \`${c.dep}\` in \`${c.path || "."}\`: ${c.from ?? "none"} -> ${c.to ?? "removed"}`);
   if (r && r.unresolved.length > 0) {
     lines.push("", `The lockfile does not hold the target version of: ${r.unresolved.map((d) => `\`${d}\``).join(", ")}. A next run tries again.`);
+  }
+  if (u.security && u.security.length > 0) {
+    lines.push("", "This update corrects published security advisories, so it goes before the other updates of the train:", "");
+    for (const f of u.security) lines.push(`- ${securityText(f, true)}`);
   }
   if (r?.urgentAge && r.urgentAge.length > 0) {
     const list = r.urgentAge.map((e) => `\`${e}\``).join(", ");
@@ -1185,6 +1291,26 @@ export function errorNote(reasons: readonly string[], day: string): { body: stri
   return { body, mark };
 }
 
+/**
+ * The mark of the wait note of the train on a pull request. The rule, the code and the end of the wait follow it, so a
+ * program can read them: `<!-- release-train:wait rule=R3 code=pace-wait until=<ISO time> -->`.
+ */
+export const WAIT_MARK = "<!-- release-train:wait";
+
+/**
+ * This function gives the body and the mark of the wait note on a pull request. A decision with no end time gives null.
+ * The note tells the rule, the reason and the time. The run log also has them, but the owner of a repository does
+ * not read that log. Two decisions with one rule, one code and one time have one mark, so a later run writes nothing.
+ */
+export function waitNote(d: CandidateDecision, repo: string, retryLabel: string): { body: string; mark: string } | null {
+  if (d.action !== "wait" || d.until === undefined) return null;
+  const until = new Date(d.until).toISOString();
+  const mark = `${WAIT_MARK} rule=${d.rule} code=${d.code} until=${until} -->`;
+  const pass = d.rule === "R3" ? `start the train with \`only=${repo}\`, or add the label \`${retryLabel}\`` : `add the label \`${retryLabel}\``;
+  const body = `The release train waits before its next push to this pull request.\n\n- Rule: ${d.rule} (\`${d.code}\`)\n- Reason: ${d.reason}\n- The wait ends at: ${until}\n\nThe first run of the train after that time decides again. To pass the wait, ${pass}. The train edits this note when the wait changes. The note stays when the wait ends.\n\n${mark}\n\n${CLAUDE_LINE}`;
+  return { body, mark };
+}
+
 /** This function removes the names, the links and the details of each private repository from a report. */
 export function publicReport(r: ApplyReport, key = ""): ApplyReport {
   return {
@@ -1202,6 +1328,7 @@ export function publicReport(r: ApplyReport, key = ""): ApplyReport {
 export function applySummary(r: ApplyReport): string {
   const lines = [`Release train apply for ${r.owner} at ${r.at}${r.dryRun ? " (dry run)" : ""}`];
   if (r.noRead !== undefined && r.noRead.length > 0) lines.push(noReadLine(r.noRead));
+  if (r.skipped !== undefined && r.skipped > 0) lines.push(skippedLine(r.skipped));
   const prStates = new Set<RepoState>(["planned", "opened", "updated", "unchanged", "merged", "blocked"]);
   const isPr = (x: RepoResult): boolean => prStates.has(x.state) && x.kind !== SYNC_KIND && x.kind !== MERGE_KIND;
   const waves = [...new Set(r.results.filter(isPr).map((x) => x.wave ?? 0))].sort((a, b) => a - b);
@@ -1238,6 +1365,17 @@ export function applySummary(r: ApplyReport): string {
   if (urgent.length > 0) {
     const states = [...new Set(urgent.map((x) => x.state))].map((s) => `${s} ${urgent.filter((x) => x.state === s).length}`).join(", ");
     lines.push(`Urgent: ${urgent.length} (${states}). Public: ${urgent.filter((x) => !x.private).map((x) => x.repo).join(", ") || "none"}. Count of private repositories: ${urgent.filter((x) => x.private).length}.`);
+  }
+  if (r.security) {
+    const s = r.security;
+    lines.push(`Security updates that the train found: ${s.updates}${s.advisories.length > 0 ? ` (${s.advisories.join(", ")})` : ""}, in ${s.packages} packages.`);
+    for (const f of s.reasons) lines.push(`Goes first: ${securityText(f)}.`);
+    if (s.coveredUpdates > 0) {
+      lines.push(`Updates whose new version an advisory still covers, so the advisory does not make them urgent: ${s.coveredUpdates}.`);
+      for (const f of s.covered) lines.push(`Still covered: ${securityText(f)}.`);
+    }
+    if (s.failed > 0) lines.push(`No read: ${s.failed} lists of advisories. A security update can wait its usual time.`);
+    if (s.unreadable > 0) lines.push(`Advisory ranges with a form that the train cannot read: ${s.unreadable}.`);
   }
   if (r.urgentUnused) lines.push(`Urgent names with no ready update: ${r.urgentUnused}.`);
   if (r.startFallbacks) lines.push(`Updates with no known start of their need, which wait from the start of this run: ${r.startFallbacks}.`);
@@ -1360,6 +1498,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   }
   const sel = selectUpdates(o.plan, o.only ?? null, o.cascade ?? "all", flying, o.holds ?? []);
   const privateOf = new Map(o.plan.repos.map((r) => [r.name, r.private]));
+  /** The repositories of the plan with no workflow file on the default branch (`RepoInfo.ci`). A push to them starts no CI run. */
+  const noCi = new Set(o.plan.repos.filter((r) => r.ci === false).map((r) => r.name));
+  /** This function tells if a push to a repository starts CI: the repository has CI, or the push writes a workflow file. */
+  const startsCi = (repo: string, writesWorkflow = false): boolean => writesWorkflow || !noCi.has(repo);
   const scan = o.plan.repos.map((r) => r.name).filter((n) => !o.only || o.only.includes(n));
   const results = sofar.results;
   const result = (x: Omit<RepoResult, "private"> & { private?: boolean }): RepoResult => {
@@ -1371,10 +1513,42 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   };
 
   /**
+   * This function writes one note of the train on a pull request: a comment with a mark that starts with `kind`. It edits
+   * the note when the mark changes, and it writes nothing when the mark is the same. A failed read writes nothing, so a
+   * later run does not write a second note. A fault of a note goes to the log and does not stop the run.
+   */
+  const writeNote = async (repo: string, number: number, what: string, kind: string, note: { body: string; mark: string }): Promise<void> => {
+    const name = label(repo, privateOf.get(repo) ?? true);
+    try {
+      const seen = await gh.request<{ id: number; body?: string }[]>("GET", `${at(repo)}/issues/${number}/comments?per_page=100`);
+      if (!seen.ok) {
+        log(`${name}: no ${what}, because GitHub did not list the comments of the pull request (HTTP ${seen.status}).`);
+        return;
+      }
+      const old = (seen.data ?? []).find((c) => (c.body ?? "").includes(kind));
+      if (old && (old.body ?? "").includes(note.mark)) return;
+      const w = old
+        ? await gh.request("PATCH", `${at(repo)}/issues/comments/${old.id}`, { body: note.body })
+        : await gh.request("POST", `${at(repo)}/issues/${number}/comments`, { body: note.body });
+      log(w.ok ? `${name}: the ${what} on the pull request tells the reason.` : `${name}: the write of the ${what} failed (HTTP ${w.status}).`);
+    } catch (e) {
+      stopOn(e);
+      // The message can have the address of the request, so the log of a private repository has no message.
+      log(`${name}: the ${what} failed${privateOf.get(repo) ?? true ? "." : `: ${e instanceof Error ? e.message : String(e)}`}`);
+    }
+  };
+
+  /** This function writes the wait note of a pull request, for a decision that waits until a time (waitNote). */
+  const tellWait = async (repo: string, pr: Pull, d: CandidateDecision): Promise<void> => {
+    const note = waitNote(d, repo, policy.retryLabel);
+    if (note !== null) await writeNote(repo, pr.number, "wait note", WAIT_MARK, note);
+  };
+
+  /**
    * This function writes the error note of each pull request with an error in this run. The note is one comment, and the
    * train edits it when the reasons change. The names of the other private repositories in a reason become their hashes.
-   * A failed read writes nothing, so a later run does not write a second note. The note stays when the error ends. The
-   * train reads the comments only of a pull request with an error, so a run spends no request on the others.
+   * The note stays when the error ends. The train reads the comments only of a pull request with an error, so a run spends
+   * no request on the others.
    */
   const errorNotes = async (): Promise<void> => {
     const day = (o.now ?? new Date()).toISOString().slice(0, 10);
@@ -1389,26 +1563,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       if (!note.reasons.includes(reason)) note.reasons.push(reason);
       notes.set(key, note);
     }
-    for (const n of notes.values()) {
-      const name = label(n.repo, privateOf.get(n.repo) ?? true);
-      try {
-        const note = errorNote(n.reasons, day);
-        const seen = await gh.request<{ id: number; body?: string }[]>("GET", `${at(n.repo)}/issues/${n.number}/comments?per_page=100`);
-        if (!seen.ok) {
-          log(`${name}: no error note, because GitHub did not list the comments of the pull request (HTTP ${seen.status}).`);
-          continue;
-        }
-        const old = (seen.data ?? []).find((c) => (c.body ?? "").includes(ERROR_MARK));
-        if (old && (old.body ?? "").includes(note.mark)) continue;
-        const w = old
-          ? await gh.request("PATCH", `${at(n.repo)}/issues/comments/${old.id}`, { body: note.body })
-          : await gh.request("POST", `${at(n.repo)}/issues/${n.number}/comments`, { body: note.body });
-        log(w.ok ? `${name}: the error note on the pull request tells the reason.` : `${name}: the write of the error note failed (HTTP ${w.status}).`);
-      } catch (e) {
-        stopOn(e);
-        log(`${name}: the error note failed: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
+    for (const n of notes.values()) await writeNote(n.repo, n.number, "error note", ERROR_MARK, errorNote(n.reasons, day));
   };
 
   /** This function reads the open pull request of a branch of the train, in each repository of the plan. */
@@ -1421,7 +1576,31 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     });
     return found;
   };
-  const open = await openOf(TRAIN_BRANCH);
+  /**
+   * This function reads the open pull requests of the update branch and of the breaking steps, in each repository of the
+   * plan. One list gives both, so it costs one request for each repository, as the read of one branch does. A branch of a
+   * fork can have the name of a branch of the train, so only a branch of the same repository counts.
+   */
+  const openUpdates = async (): Promise<{ update: Map<string, Pull>; breaking: Map<string, Pull[]> }> => {
+    const update = new Map<string, Pull>();
+    const breaking = new Map<string, Pull[]>();
+    await pool(scan, o.concurrency ?? 6, async (repo) => {
+      for (let page = 1; page <= OPEN_PAGES_MAX; page++) {
+        const res = await gh.request<Pull[]>("GET", `${at(repo)}/pulls?state=open&per_page=100&page=${page}`);
+        for (const p of res.data ?? []) {
+          if (p.head.repo !== undefined && p.head.repo?.full_name !== `${accountOf(repo)}/${repo}`) continue;
+          if (p.head.ref === TRAIN_BRANCH) update.set(repo, p);
+          else if (p.head.ref.startsWith(BREAK_BRANCH)) breaking.set(repo, [...(breaking.get(repo) ?? []), p]);
+        }
+        if ((res.data ?? []).length < 100) break;
+      }
+    });
+    return { update, breaking };
+  };
+  const opened = o.breakApart ? await openUpdates() : { update: await openOf(TRAIN_BRANCH), breaking: new Map<string, Pull[]>() };
+  const open = opened.update;
+  /** This function gives the open pull request of an update: the one of its breaking step, or the one of the update branch. */
+  const openFor = (u: RepoUpdate): Pull | undefined => (u.breaking ? opened.breaking.get(u.repo)?.find((p) => p.head.ref === u.breaking?.branch) : open.get(u.repo));
 
   /**
    * This function makes the labels of the train that a repository does not have. It reads the labels of the repository
@@ -1627,11 +1806,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     // The merge starts CI as a push does, so it counts in the limit of pushes of the run.
     const done = caught.get(`${repo}#${pr.number}`);
     if (done !== undefined) return { ...done, pushed: false };
-    const wait = limitWait();
+    const wait = limitWait(repo);
     if (wait !== null) return { note: ` The merge of ${main} into the branch waits: ${wait}`, pushed: false, limited: true };
     const r = await gh.request("PUT", `${at(repo)}/pulls/${pr.number}/update-branch`, { expected_head_sha: pr.head.sha });
     if (r.ok) {
-      pushes += 1;
+      countPush(repo);
       return { note: ` The train merged ${main} into the branch, so CI runs again.`, pushed: true, limited: false };
     }
     return no(r.status === 422 ? conflict : ` The update of the branch failed (HTTP ${r.status}).`);
@@ -1652,7 +1831,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     branch: string,
     cmp: { behind: number; baseAgeHours: number | null; mergeBase: string | null; mainHead: string | null },
   ): Promise<BehindMergeVerdict | null> => {
-    if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return null;
+    if (behindPolicy === null || (!isUpdateBranch(branch) && branch !== SYNC_BRANCH)) return null;
     // One read for each head on each head of the default branch: the check before the rebuild and settle share it.
     const key = cmp.mainHead === null ? null : `${repo}#${pr.number}@${pr.head.sha}...${cmp.mainHead}`;
     const known = key === null ? undefined : behindRead.get(key);
@@ -1777,7 +1956,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     if (full.data?.mergeable === false) return true;
     const cmp = await compareOf(repo, existing.head.sha, defaultBranch);
     if (!cmp || cmp.behind === 0) return false;
-    if (behindPolicy === null || (branch !== TRAIN_BRANCH && branch !== SYNC_BRANCH)) return true;
+    if (behindPolicy === null || (!isUpdateBranch(branch) && branch !== SYNC_BRANCH)) return true;
     const why = (v: BehindMergeVerdict) => rebuildWhy.set(`${repo}@${branch}`, ` The branch was ${cmp.behind} commit(s) behind ${defaultBranch}. It did not merge as it was [${v.code}]: ${v.reason}.`);
     // A decision of the rule with no read needs no read of the CI either (3 requests).
     const early = behindMergeNoRead(behindPolicy, cmp);
@@ -1855,7 +2034,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     await ensureLabels(repo);
     if (!hasLabel(pr, TRAIN_LABEL)) await gh.request("POST", `${at(repo)}/issues/${pr.number}/labels`, { labels: [TRAIN_LABEL] });
     const autoMerge = await disableAutoMerge(pr, repo);
-    const how = "The train merges it on green in a later run.";
+    // A repository with no CI gets no check, so its pull request waits for a CI workflow, not for a later run.
+    const how = noCi.has(repo) ? NO_CI_WAIT : "The train merges it on green in a later run.";
     if (state === "opened" || state === "updated") {
       result({ ...p.common, state, pr: prRef(pr), autoMerge, ci: "none", detail: `${how}${p.note}` });
       return;
@@ -1879,7 +2059,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   // share of the policy selects the repositories of the mode `one-candidate`. The other repositories stay in `shadow`.
   const policy = o.candidatePolicy ?? CANDIDATE_POLICY;
   const nowMs = (o.now ?? new Date()).getTime();
-  const reader = candidateReader(gh, accountOf, policy, nowMs, [TRAIN_BRANCH, SYNC_BRANCH]);
+  const reader = candidateReader(gh, accountOf, policy, nowMs, [TRAIN_BRANCH, SYNC_BRANCH], { policy: behindPolicy, sleep });
   const pairs = new Map<string, CandidatePair>();
   const heldPairs = new Map<string, CandidateHeld>();
   const actedCounts = new Map<string, CandidateActed>();
@@ -2070,6 +2250,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       // A red candidate keeps the blocked label, as in the strict rule.
       const failed = ci === "failed";
       if (failed && !hasLabel(pr, BLOCKED_LABEL)) await gh.request("POST", `${at(repo)}/issues/${pr.number}/labels`, { labels: [BLOCKED_LABEL] });
+      await tellWait(repo, pr, d);
       result({ ...common, state: failed ? "blocked" : "unchanged", pr: prRef(pr), autoMerge, ci, detail: `${d.reason}.` });
       return null;
     }
@@ -2114,6 +2295,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         record.facts = next.facts;
         if (next.decision.action === "push") return next.decision;
         record.cause = "merge-failed";
+        await tellWait(repo, pr, next.decision);
         result({ ...common, state: "unchanged", pr: prRef(pr), autoMerge, ci, detail: `CI is green, but ${failed}. ${next.decision.reason}.` });
         return null;
       } catch {
@@ -2195,9 +2377,16 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const runStart = (o.now ?? new Date()).toISOString();
   const slot = Math.floor((o.now ?? new Date()).getTime() / RUN_MS);
   let pushes = 0;
-  /** This function gives the reason why a push waits for the limit of pushes, or null when it can push. */
-  const limitWait = (): string | null =>
-    o.maxPushes !== undefined && pushes >= o.maxPushes ? `This run pushed ${pushes} branches, the most of one run, because the runners are shared. A later run pushes this one.` : null;
+  /**
+   * This function gives the reason why a push to a repository waits for the limit of pushes, or null when it can push. The
+   * limit protects the shared runners, so it holds only a push that starts CI (refer to `startsCi`).
+   */
+  const limitWait = (repo: string, writesWorkflow = false): string | null =>
+    startsCi(repo, writesWorkflow) && o.maxPushes !== undefined && pushes >= o.maxPushes ? `This run pushed ${pushes} branches, the most of one run, because the runners are shared. A later run pushes this one.` : null;
+  /** This function counts a push in the limit of the run. A push that starts no CI run does not count. */
+  const countPush = (repo: string, writesWorkflow = false): void => {
+    if (startsCi(repo, writesWorkflow)) pushes += 1;
+  };
   /**
    * This map holds the merges of the default branch into labeled pull requests in the queue of this run. The key is
    * `repo#number`, and the value is the outcome of the merge. The function catchUp gives its text later, with no second merge.
@@ -2214,11 +2403,46 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   // Only a public name counts: GitHub shows the input of a run, so a private name must not change what a run does.
   const publicPackages = new Set(o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate).map((n) => n.name));
   const urgentNames = new Set((o.urgent ?? []).filter((n) => publicPackages.has(n)));
-  const isUrgent = (u: RepoUpdate): boolean => u.items.some((i) => urgentNames.has(i.dep));
+  // The security updates that no person named. The requests hold only public names, as the urgent names do.
+  const fixesOf = new Map<string, SecurityFix[]>();
+  const coveredOf = new Map<string, SecurityFix[]>();
+  let security: SecurityReport | null = null;
+  if (o.advisories) {
+    const deps = new Set(sel.ready.flatMap((u) => u.items.map((i) => i.dep)));
+    const targets = o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate && deps.has(n.name)).map((n) => ({ package: n.name, repo: `${accountOf(n.repo)}/${n.repo}` }));
+    const read = targets.length > 0 ? await o.advisories(targets) : { ranges: [], failed: 0, unreadable: 0 };
+    for (const u of sel.ready) {
+      const { fixes, covered } = securityChanges(u.items, read.ranges);
+      if (fixes.length > 0) fixesOf.set(u.actionId, fixes);
+      if (covered.length > 0) coveredOf.set(u.actionId, covered);
+    }
+    // The report is public, so it has the changes of public repositories only. The counts have all the updates.
+    const shown = (of: ReadonlyMap<string, SecurityFix[]>): SecurityFix[] => {
+      const changes = sel.ready.filter((u) => !u.private).flatMap((u) => of.get(u.actionId) ?? []);
+      return [...new Map(changes.map((f) => [`${f.dep}|${f.from}|${f.to}`, f])).values()];
+    };
+    const reasons = shown(fixesOf);
+    const advisories = [...new Set(reasons.flatMap((f) => f.advisories.map((a) => a.id)))].sort();
+    security = {
+      packages: new Set(targets.map((t) => t.package)).size,
+      updates: fixesOf.size,
+      advisories,
+      reasons,
+      coveredUpdates: coveredOf.size,
+      covered: shown(coveredOf),
+      failed: read.failed,
+      unreadable: read.unreadable,
+    };
+    if (fixesOf.size > 0) log(`Security updates that the train found: ${fixesOf.size}${advisories.length > 0 ? ` (${advisories.join(", ")})` : ""}. They go first.`);
+    if (read.failed > 0) log(`::warning::The run did not read ${read.failed} lists of advisories, so a security update can wait its usual time.`);
+  }
+  const isUrgent = (u: RepoUpdate): boolean => fixesOf.has(u.actionId) || u.items.some((i) => urgentNames.has(i.dep));
   // The same rule for the first list: the log of a run is public, so a private name must not change what a run does.
   const fullName = (repo: string): string => `${accountOf(repo)}/${repo}`;
   const firstRepos = new Set(o.plan.repos.filter((r) => !r.private && (o.first ?? []).includes(fullName(r.name))).map((r) => r.name));
   const isFirst = (repo: string): boolean => firstRepos.has(repo);
+  // A count only: the log of a run is public.
+  if (pacing && noCi.size > 0) log(`${noCi.size === 1 ? "1 repository" : `${noCi.size} repositories`} of the plan have no CI workflow: their pushes are outside the limit of pushes, and their pull requests do not merge.`);
   if (pacing && (o.first ?? []).length > 0) {
     const names = [...firstRepos].map(fullName).sort();
     const other = (o.first ?? []).length - names.length;
@@ -2414,8 +2638,23 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     return items;
   };
 
-  // 1. Close each open pull request of the train that the plan no longer needs.
-  for (const [repo, pr] of open) {
+  // 0. Split the update of each repository whose CI is red, or whose breaking steps are apart already (break-apart.ts).
+  if (o.breakApart) sel.ready = await splitReady();
+  const branches = new Set(sel.ready.flatMap((u) => (u.breaking ? [`${u.repo}@${u.breaking.branch}`] : [])));
+  const waits = new Set(sel.waiting.map((w) => w.repo));
+
+  // 1. Close each open pull request of the train that the plan no longer needs. A plan with a skipped repository is not complete, so
+  // it closes none: the update can be for a package of that repository.
+  const complete = (o.skipped ?? 0) === 0;
+  for (const [repo, prs] of complete ? opened.breaking : []) {
+    for (const pr of prs) {
+      if (branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
+      const base0 = { repo, actionId: null, kind: null, wave: null, items: 0, pr: prRef(pr), autoMerge: null, ci: null };
+      if (!o.dryRun) await closeTrainPr(repo, pr, "the plan has no such breaking step for this repository now", pr.head.ref);
+      result({ ...base0, state: "closed", detail: o.dryRun ? "The run closes this pull request: the plan has no such breaking step." : "The plan has no such breaking step for the repository." });
+    }
+  }
+  for (const [repo, pr] of complete ? open : []) {
     if (sel.needed.has(repo)) continue;
     if (o.dryRun) {
       result({ repo, actionId: null, kind: null, wave: null, state: "closed", items: 0, pr: { number: pr.number, url: pr.html_url }, autoMerge: null, ci: null, detail: "The run closes this pull request: the plan has no update for the repository." });
@@ -2423,6 +2662,15 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     }
     await closeTrainPr(repo, pr, "the plan has no update for this repository now");
     result({ repo, actionId: null, kind: null, wave: null, state: "closed", items: 0, pr: { number: pr.number, url: pr.html_url }, autoMerge: null, ci: null, detail: "The plan has no update for the repository." });
+  }
+
+  // In a plan that is not complete, such a pull request stays as it is. The skipped repository can have a release in flight
+  // that holds its ranges, so the run does not merge it. The report names it.
+  for (const [repo, prs] of complete ? [] : [...[...open].map(([name, pr]) => [name, [pr]] as const), ...opened.breaking]) {
+    for (const pr of prs) {
+      if (pr === open.get(repo) ? sel.needed.has(repo) : branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
+      result({ repo, actionId: null, kind: null, wave: null, state: "waiting", items: 0, pr: prRef(pr), autoMerge: null, ci: null, detail: "The plan is not complete, because the reads of a repository failed. It has no update for this pull request, so the pull request waits for a complete plan." });
+    }
   }
 
   // 2. The adoptions that wait for a release. An open pull request of the train in such a repository still merges on green,
@@ -2440,11 +2688,23 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     result({ ...base0, state: "waiting", pr: pr ? { number: pr.number, url: pr.html_url } : null, ci: null, detail: `It waits for ${w.dependsOn.join(", ") || "the target versions on npm"}.` });
   }
 
+  // An open pull request of a breaking step in a repository that waits: it merges on green too, with the same exception.
+  for (const w of sel.waiting) {
+    if (o.dryRun || w.holdsOpen === true) continue;
+    for (const pr of opened.breaking.get(w.repo) ?? []) {
+      await disableAutoMerge(pr, w.repo);
+      const s = await settle(w.repo, pr, await metaOf(w.repo), pr.head.ref);
+      result({ repo: w.repo, private: w.private, actionId: w.actionId, kind: null, wave: w.wave, items: 0, autoMerge: null, state: s.state === "unchanged" ? "waiting" : s.state, pr: prRef(pr), ci: s.ci, detail: s.detail, ...mergedOf(s) });
+    }
+  }
+
   // 3 and 4. The adoptions of the current wave, the template sync and the merges of main into labeled pull requests. One
   // limit covers all of them, so with a pace they are in one queue with one key: the effective wait (see `inheritedWait`).
   // The wait of an action is the time of the last push of the open pull request of the train in its repository. An urgent
   // update goes first and does not count in the limit. A push that finishes a green pull request goes before new work.
   const trainPushed = pacing ? await pushedAt(open) : new Map<string, string | undefined>();
+  const breakPushed = new Map<string, string | undefined>();
+  if (pacing) for (const [repo, prs] of opened.breaking) for (const pr of prs) breakPushed.set(`${repo}@${pr.head.ref}`, await pushTime(repo, pr));
   const dependentsOf = new Map<string, string[]>();
   for (const a of o.plan.actions) for (const d of a.dependsOn) dependentsOf.set(d, [...(dependentsOf.get(d) ?? []), a.id]);
   const actionRepo = new Map(o.plan.actions.map((a) => [a.id, a.kind === "release" ? null : a.repo]));
@@ -2471,10 +2731,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     // another action waits for inherits the wait of that action, so it goes first when the action waited long.
     // An update with no open pull request waits from the start of its need, so its key does not renew in each run.
     const list = pacing ? rotate(sel.ready, slot) : sel.ready;
-    const finishing = await pool(list, o.concurrency ?? 6, (u) => (isUrgent(u) ? Promise.resolve(true) : finishes(u.repo, open.get(u.repo))));
+    const finishing = await pool(list, o.concurrency ?? 6, (u) => (isUrgent(u) ? Promise.resolve(true) : finishes(u.repo, openFor(u))));
     return list.map((u, tie) => {
       const need = pacing ? o.needSince?.(u) : undefined;
-      const pushed = trainPushed.get(u.repo);
+      const pushed = u.breaking ? breakPushed.get(`${u.repo}@${u.breaking.branch}`) : trainPushed.get(u.repo);
       if (pacing && pushed === undefined && need === undefined && !isUrgent(u)) {
         startFallbacks++;
         log(`${label(u.repo, u.private)}: the start of the need is not known, so the update waits from the start of this run.`);
@@ -2489,6 +2749,57 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     });
   }
 
+  /**
+   * This function splits each ready update whose breaking steps go apart. The order of the parts is the update with no
+   * break first, so its push does not wait behind a break. A commit of another author on the red update branch keeps the
+   * update whole: that person repairs the update as it is.
+   */
+  async function splitReady(): Promise<RepoUpdate[]> {
+    const sets = moveSets(o.plan.nodes.filter((n) => n.kind === "package").map((n) => n.name), o.plan.edges);
+    const out: RepoUpdate[] = [];
+    for (const u of sel.ready) {
+      const pr = open.get(u.repo) ?? null;
+      const apart = opened.breaking.get(u.repo) ?? [];
+      const why = goesApart({ update: pr, breaking: apart.length });
+      const parts = why === null ? [u] : splitBreaking(u, sets, new Set(apart.map((p) => p.head.ref)));
+      if (parts.length > 1 && why === "red" && pr !== null) {
+        const meta = await metaOf(u.repo);
+        if ((await othersHold(u.repo, pr, meta?.default_branch ?? "main", modeOf(u.repo, u.private))) !== null) {
+          log(`${label(u.repo, u.private)}: the update is red, and its branch has a commit of another author, so its breaking steps stay in it.`);
+          out.push(u);
+          continue;
+        }
+      }
+      if (parts.length > 1) log(`${label(u.repo, u.private)}: ${parts.filter((p) => p.breaking).length} breaking step(s) go apart, because ${why === "red" ? "the CI of the update failed" : "they are apart since an earlier run"}.`);
+      out.push(...parts);
+    }
+    return out;
+  }
+
+  /**
+   * This function reads the break sections of the changelogs for the pull request of a breaking step. A public
+   * repository gets no text of a private package. A changelog that is not readable gives no text, and stops nothing.
+   */
+  async function breakNotes(u: RepoUpdate): Promise<BreakNote[]> {
+    const notes: BreakNote[] = [];
+    if (!u.breaking) return notes;
+    for (const dep of u.breaking.deps) {
+      const item = u.items.find((i) => i.dep === dep && i.newRange !== null);
+      const node = o.plan.nodes.find((n) => n.kind === "package" && n.name === dep);
+      if (!item || !node || (node.repoPrivate && !u.private)) continue;
+      try {
+        const path = [node.path, "CHANGELOG.md"].filter(Boolean).join("/");
+        const file = await gh.request<{ content?: string }>("GET", `${at(node.repo)}/contents/${path}`);
+        const text = file.data?.content ? breakText(Buffer.from(file.data.content, "base64").toString("utf8"), item.from, item.to) : null;
+        if (text !== null) notes.push({ dep, text });
+      } catch (e) {
+        stopOn(e);
+        log(`${label(u.repo, u.private)}: the changelog of a breaking step is not readable.`);
+      }
+    }
+    return notes;
+  }
+
   /** This function applies one adoption, and counts the pair of the mode `shadow` or the applied decision of the mode `one-candidate`. */
   async function updateOne(u: RepoUpdate): Promise<void> {
     const record = decisionRecord();
@@ -2499,7 +2810,8 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
 
   /** This function applies one adoption: one branch and one pull request for the repository. */
   async function updateRepo(u: RepoUpdate, record: DecisionRecord): Promise<void> {
-    const existing = open.get(u.repo) ?? null;
+    const existing = openFor(u) ?? null;
+    const branch = u.breaking?.branch ?? TRAIN_BRANCH;
     const urgent = isUrgent(u);
     const common = { repo: u.repo, private: u.private, actionId: u.actionId, kind: u.kind, wave: u.wave, items: u.items.length, ...(urgent ? { urgent } : {}), ...(u.held ? { held: u.held.items } : {}) };
     if (u.lockKind === "yarn") {
@@ -2518,34 +2830,44 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       const meta = metaRes.data;
       if (!existing) {
         // A person closed a pull request with the same changes: the train does not open it again.
-        const declined = await declinedPr(u.repo, TRAIN_BRANCH, u.fingerprint);
+        const declined = await declinedPr(u.repo, branch, u.fingerprint);
         if (declined) {
           result({ ...common, state: "declined", pr: prRef(declined), autoMerge: null, ci: null, detail: "A closed pull request has the same changes. The train does not open it again." });
           return;
         }
       }
+      if (existing && !complete && !urgent && bodyFingerprint(existing.body) !== u.fingerprint) {
+        // The plan has no package of a skipped repository, so its update can have fewer changes than the pull request. The
+        // pull request keeps its changes. It does not merge in this run, because a release in flight can hold a range that
+        // the plan does not show. The next complete plan updates it.
+        const why = "The plan is not complete, because the reads of a repository failed. The run does not replace the changes of the pull request.";
+        if (!o.dryRun) await disableAutoMerge(existing, u.repo);
+        record.cause = "skip";
+        result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: why });
+        return;
+      }
       const mode = modeOf(u.repo, u.private);
-      const target = { repo: u.repo, private: u.private, branch: TRAIN_BRANCH, defaultBranch: meta.default_branch, pr: existing };
+      const target = { repo: u.repo, private: u.private, branch, defaultBranch: meta.default_branch, pr: existing };
       // A branch with no candidate always gets a push from the strict rule. When the limit of the run holds that push, it
       // is held before the rules, so the mode shadow reads no fact for it.
-      const heldFirst: HeldCause | null = !existing && !urgent && limitWait() !== null ? "limit" : null;
+      const heldFirst: HeldCause | null = !existing && !urgent && limitWait(u.repo) !== null ? "limit" : null;
       const step = await candidateStep(mode, "update", common, target, meta, { fingerprint: u.fingerprint, items: candidateItems(u.items) }, urgent, record, heldFirst);
       if (step.done) return;
       const act = step.act;
-      const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch, TRAIN_BRANCH);
+      const rebuild = act ? act.rebuild === true : await needsRebuild(u.repo, existing, meta.default_branch, branch);
       // A branch with these changes on the current default branch needs no push.
       const due = act !== null || !existing || rebuild || bodyFingerprint(existing.body) !== u.fingerprint;
-      const wait = urgent ? null : limitWait();
+      const wait = urgent ? null : limitWait(u.repo);
       // A commit of another author on the branch: the push waits, so it does not drop that commit. The retry label lets a person ask for a new build.
       const others = existing && due && wait === null && !act?.removeLabel ? await othersHold(u.repo, existing, meta.default_branch, mode) : null;
       if (existing && others !== null) {
-        result({ ...common, pr: prRef(existing), ...(await keepBranch(u.repo, existing, meta, TRAIN_BRANCH, others, record)) });
+        result({ ...common, pr: prRef(existing), ...(await keepBranch(u.repo, existing, meta, branch, others, record)) });
         return;
       }
       if (o.dryRun && (wait === null || !due)) {
         const hooks = plannedHooks(o.plan.repos.find((x) => x.name === u.repo)?.hooks, u);
         const what =!existing ? "The run opens a pull request" : due ? `The run updates PR #${existing.number}` : `The run keeps PR #${existing.number}`;
-        if (due && !urgent) pushes += 1;
+        if (due && !urgent) countPush(u.repo);
         result({ ...common, state: "planned", pr: prRef(existing), autoMerge: null, ci: null, detail: `${what} for ${u.items.length === 0 ? "the pnpm settings" : `${u.items.length} ${u.items.length === 1 ? "change" : "changes"}`}${u.items.length > 0 && u.ageScopes ? " and the pnpm settings" : ""}${u.releases?.length ? `, with the release of ${u.releases.map((x) => x.name).join(", ")}` : ""}.${hooks.length > 0 ? ` It starts ${hooks.join(", then ")}.` : ""}` });
         return;
       }
@@ -2559,7 +2881,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       if (wait !== null) {
         // No clone: each clone can push. The next run reads the plan again, so it pushes the newest versions.
         if (existing && !o.dryRun) await disableAutoMerge(existing, u.repo);
-        const s = existing && !o.dryRun ? await settle(u.repo, existing, meta) : null;
+        const s = existing && !o.dryRun ? await settle(u.repo, existing, meta, branch) : null;
         const state: RepoState = !s || (due && s.state === "unchanged") ? "waiting" : s.state;
         record.cause = state === "waiting" ? "limit" : (s?.held ?? null);
         record.caughtUp = s?.caughtUp === true;
@@ -2570,7 +2892,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       }
       const urgentDeps = [...new Set(u.items.map((i) => i.dep).filter((dep) => urgentNames.has(dep)))];
       const r = await o.updater.update(urgent ? { ...u, urgentDeps } : u, { defaultBranch: meta.default_branch, rebuild });
-      if (r.status === "pushed" && !urgent) pushes += 1;
+      if (r.status === "pushed" && !urgent) countPush(u.repo);
       if (r.status === "failed") {
         record.cause = "error";
         result({ ...common, state: "error", pr: prRef(existing), autoMerge: null, ci: null, detail: `The update failed: ${r.error ?? "unknown error"}` });
@@ -2580,8 +2902,14 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         record.cause = "young";
         // CI refuses a lockfile with a version younger than the minimumReleaseAge of pnpm. The update waits for its age.
         const ready = r.young.map((y) => `${y.dep}@${y.version} at ${y.readyAt}`).join(", ");
-        if (existing) await closeTrainPr(u.repo, existing, `its versions are younger than the minimumReleaseAge of pnpm. A later run opens it again (ready: ${ready})`);
+        if (existing) await closeTrainPr(u.repo, existing, `its versions are younger than the minimumReleaseAge of pnpm. A later run opens it again (ready: ${ready})`, branch);
         result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: `It waits for the minimumReleaseAge of pnpm: ${ready}.${existing ? " The train closed the pull request." : ""}` });
+        return;
+      }
+      if (r.status === "tarball") {
+        record.cause = "tarball";
+        // An install of such a version fails in CI. An open pull request stays as it is, and the next run tries again.
+        result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: `It waits for the tarball of ${(r.tarballs ?? []).join(", ")} on npm.` });
         return;
       }
       if ((r.status === "no-change" || r.status === "unresolved") && !existing) {
@@ -2592,18 +2920,19 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       }
       const filesLine = updateFilesLine(label(u.repo, u.private), u.private, r.updateFiles ?? []);
       if (filesLine !== null) log(filesLine);
-      const shown: RepoUpdate = { ...u, items: u.items.filter((i) => !r.young.some((y) => y.dep === i.dep)) };
+      const isShown = (i: { dep: string }): boolean => !r.young.some((y) => y.dep === i.dep);
+      const shown: RepoUpdate = { ...u, items: u.items.filter(isShown), security: (fixesOf.get(u.actionId) ?? []).filter(isShown) };
       const pushed = r.status === "pushed";
       await publish({
         common,
-        branch: TRAIN_BRANCH,
+        branch,
         existing,
         meta,
         pushed,
         sha: r.sha,
         title: prTitle(shown),
-        body: prBody(shown, r, marksOf(mode, attemptOf(existing, u.fingerprint, pushed, act, record.facts?.ci?.state === "failed"), candidateItems(shown.items))),
-        note: `${rebuildWhy.get(`${u.repo}@${TRAIN_BRANCH}`) ?? ""}${r.unresolved.length > 0 ? ` Unresolved: ${r.unresolved.join(", ")}.` : ""}`,
+        body: prBody(shown, r, marksOf(mode, attemptOf(existing, u.fingerprint, pushed, act, record.facts?.ci?.state === "failed"), candidateItems(shown.items)), await breakNotes(shown)),
+        note: `${rebuildWhy.get(`${u.repo}@${branch}`) ?? ""}${r.unresolved.length > 0 ? ` Unresolved: ${r.unresolved.join(", ")}.` : ""}`,
         settle: act === null,
         ...(act?.removeLabel ? { removeLabel: policy.retryLabel } : {}),
         record,
@@ -2623,6 +2952,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   async function syncQueue(s: SyncOptions, tie0: number): Promise<Turn[]> {
     if (!s.facts) {
       log("Template sync: the template is not readable, so the sync waits.");
+      return [];
+    }
+    if (!complete) {
+      // The Renovate days balance the load of all repositories. With no read of one of them, a day can move for no reason.
+      log("Template sync: the plan is not complete, so the sync waits.");
       return [];
     }
     const rules = s.rules ?? SYNC_RULES;
@@ -2711,8 +3045,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         const target = { repo, private: isPrivate, branch: SYNC_BRANCH, defaultBranch: meta.default_branch, pr: existing };
         // A branch with no candidate always gets a push from the strict rule. When the limit of the run or the busy runners
         // hold that push, it is held before the rules, so the mode shadow reads no fact for it. The wait is read one time.
+        // A sync that writes a workflow file starts CI also in a repository with no CI, so its push counts.
+        const writesWorkflow = hasCiWorkflow(Object.keys(planned.writes));
         const waitOf = async (): Promise<{ wait: string | null; cause: HeldCause | null }> => {
-          const limit = limitWait();
+          if (!startsCi(repo, writesWorkflow)) return { wait: null, cause: null };
+          const limit = limitWait(repo, writesWorkflow);
           if (limit !== null) return { wait: limit, cause: "limit" };
           const busy = await busyWait(repo);
           return { wait: busy, cause: busy !== null ? "busy" : null };
@@ -2754,7 +3091,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
         if (firstMerge && existing && (await keepBuild(existing))) return;
         if (o.dryRun) {
           const what = existing ? `The run updates PR #${existing.number}` : "The run opens a pull request";
-          if (!same) pushes += 1;
+          if (!same) countPush(repo, writesWorkflow);
           result({ ...commonOf(planned), state: "planned", pr: prRef(existing), autoMerge: null, ci: null, detail: `${what} for the template sync: ${applied(planned).join(", ")}.` });
           return;
         }
@@ -2763,7 +3100,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
           // The branch has these changes already: no clone and no push.
           r = { status: "same", sha: existing.head.sha, result: planned, tool: null, error: null };
         } else {
-          pushes += 1;
+          countPush(repo, writesWorkflow);
           const ctx = { defaultBranch: meta.default_branch, rebuild };
           r = await s.updater.sync({ repo, facts, workflows, rules }, ctx);
           if (r.status === "workflows-denied" && workflows) {
@@ -2917,6 +3254,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     dryRun: o.dryRun,
     results,
     inFlight,
+    ...(security ? { security } : {}),
     ...(urgentUnused > 0 ? { urgentUnused } : {}),
     ...(startFallbacks > 0 ? { startFallbacks } : {}),
     ...(policy.mode !== "strict"

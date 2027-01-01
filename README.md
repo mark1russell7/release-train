@@ -16,6 +16,19 @@ A package is a `package.json` with a name and without `"private": true`. An edge
 
 The prefix of `GH_TOKEN` gives the list of the repositories. An installation token (`ghs_`) reads the list of its installation. The token of the owner reads each repository of the owner. Another token reads the public repositories. A failed read of the list stops the command, because a different list is not a correct answer.
 
+### A failed read
+
+- A read of GitHub gets up to 4 tries. A network error, a 5xx and a rate limit with `retry-after` start a new try. The read of the body is a part of each try.
+- The last error names the method, the path, the count of tries and the cause, for example `fetch failed (ECONNRESET)`.
+- When a read of one repository fails after its tries, the run skips that repository. The log names it with the error. The report and the summary give the count.
+- When more than 3 repositories fail (`MAX_SKIPPED_REPOS`), the run fails and names each one. A run that read no repository also fails.
+- A rate limit and a permission error are not faults of one repository, so they do not skip it.
+- A run with a skip has no complete plan. So it closes no pull request for a missing update, and `--write-db` moves no action to `done`. The state of the skipped repository stays.
+- The plan can have other changes than an open pull request of the train, or no update for it. Then the pull request keeps its changes and waits. The report names it. Only a security update replaces the changes.
+- Such a pull request does not merge in that run, because a release in flight can hold its ranges.
+- The template sync also waits, because the Renovate days need the files of each repository.
+- The gate of the command `lag` fails when a repository has no read, because its lag is not known.
+
 ### Several accounts
 
 The home account (`--owner`) has the template, the npm scope and the GitHub App of the train. Each other account (`--also-owner <account>`, one or more times) has only repositories.
@@ -78,22 +91,23 @@ The site at <https://mark1russell7.github.io/release-train/> is a plan explorer.
 `apply` makes the plan again from the real state, then changes the repositories. It keeps no state between runs.
 
 - It applies only the items that are ready. npm has the target version of such an item, and nothing holds it. Refer to "A partial update".
-- Each repository gets one branch `release-train/update` and one combined pull request. A next run updates that branch and does not open a second pull request.
+- Each repository gets one branch `release-train/update` and one combined pull request. Only a red update with a breaking step gets more branches. Refer to "A breaking step goes apart". A next run updates that branch and does not open a second pull request.
 - A breaking adoption changes the range to a caret range of the new version (`^x.y.z`).
 - The lockfile comes from the package manager of the repository. For pnpm, the train sets each range to the exact target version and starts `pnpm install --lockfile-only`. Then it sets each range to its final value (the old range, or the new caret range) and starts the install again, and a check with `--frozen-lockfile` must pass. For npm, it uses `npm install` and `npm update` with `--package-lock-only`. The train does not write a lockfile itself.
 - The train does not use `pnpm update`, because it also updates the dependencies of each package. A dependency with a `github:` specifier and no commit gets the newest commit when pnpm resolves the lockfile. The pull request body lists such changes under "Other lockfile changes".
 - pnpm 11 and later refuse a version that is younger than `minimumReleaseAge` (1 day by default, from `pnpm-workspace.yaml` or `.npmrc`). The train leaves out such a version and adds it in a later run. When each version of a repository is too young, the repository waits, and the train closes its open pull request with a mark. The train opens again a pull request that it closed itself, but not one that a person closed.
+- The registry can list a new version some minutes before its tarball is ready. Before the train builds a branch, it sends a `HEAD` request to the tarball of each new version and waits for the answer 200 (`tarballs.ts`). It waits at most 150 seconds between the requests of one tarball, and one time in a run for each version. When a tarball is still not ready, the repository waits for the next run. Its open pull request stays as it is. The held cause is `tarball`.
 - The train updates the packages of the owner (`@<owner>/*` and `@procedures/*`), so their new versions must not wait. The train puts these two scopes into `minimumReleaseAgeExclude` in `pnpm-workspace.yaml` and removes each entry that they cover (for example `@<owner>/name@1.0.2`). The wait stays for all other packages. A repository that uses pnpm 11 or later and has no `pnpm-workspace.yaml` gets a new file with only this setting. The change goes into the combined pull request. A repository with no update gets a pull request with only this change.
 - The body of the pull request tells each change, the reason, and each other lockfile change. It has the label `release-train`.
 - Only the train merges its pull requests. It turns off the native auto-merge of GitHub, and it merges a green pull request in a later run.
-- Before a merge, the train compares the branch with the default branch. Under the strict rule, a branch that is behind gets a new build from the default branch, with a new install, and CI runs again. A merge of two lockfile changes can give a lockfile with no entry for a version, with no git conflict. The candidate rules build a branch again only when the default branch changed a file of its surface. Refer to "The candidate rules".
+- Before a merge, the train compares the branch with the default branch. Under the strict rule, a branch that is behind gets a new build from the default branch, with a new install, and CI runs again. A merge of two lockfile changes can give a lockfile with no entry for a version, with no git conflict. The one exception is the rule of the next item. The strict rule and the candidate rules both use it. Refer to "The candidate rules".
 - A green branch of the train or of the template sync can merge while it is behind, with no new build (`behind-merge.ts`). Each of these facts must hold:
   - The commit of the merge base is 24 hours old or newer. The count of the commits behind is no limit. A busy default branch can take 100 commits in one hour.
-  - The commits behind change no `package.json`, lockfile, `.npmrc` or `pnpm-workspace.yaml` in any folder, and no file in `.github/workflows/`. A list of files that GitHub cut counts as a change.
+  - The commits behind change no `package.json`, lockfile, `.npmrc` or `pnpm-workspace.yaml` in any folder, and no file in `.github/workflows/`. GitHub cuts a list of files at 300 files. Then the train finds the changed files in the git trees of the merge base and of the default branch. It reads the trees one folder at a time, 200 trees at most. Two folders with the same sha have the same files, so the read stops there. A failed read, or a change past the limit, counts as a change.
   - GitHub can merge the branch, and the first parent of its test merge commit is the current head of the default branch.
 - GitHub computes the mergeable state in the background, so a null state is no answer. The train reads it again, up to 5 times, 10 seconds apart. After 5 null reads, the branch gets a new build, and the detail gives the code `mergeable-unknown`.
 - Each merge of a branch that is behind gets the label `release-train:merged-behind`. For 7 days, each later run reads the CI of its merge commit. A red merge commit on a green first parent gets a revert pull request, the label `release-train:reverted` and a comment. The train does not merge the revert. A person reads the cause first.
-- The option `behindMerge: null` of `apply` keeps the strict rule.
+- The option `behindMerge: null` of `apply` turns this rule off in each mode. Each branch that is behind then gets a new build.
 - A branch can change a file in `.github/workflows/`. Then it does not merge while a run of the release workflow on the default branch is queued, waits or is in progress. The run tags the commit of its version, and GitHub refuses that tag (HTTP 403) when a merge changed a workflow file before it. The train merges in a later run, after the release.
 - A repository publishes when its default branch has `.github/workflows/release.yml`. In such a repository, a merge needs a passed release check on the head commit. The check is a check run `release-check`, or `<job> / release-check` of a caller of `reusable-ci.yml` of the template. The check starts the release build on the commit of the pull request. Thus a merge cannot stop the release of the default branch. An example: an update changes a shipped file, and its version is already on npm. A skipped check passes only in a private repository, where `reusable-ci.yml` runs it only with the input `release-check-private`. When GitHub does not tell if the repository publishes, the merge waits. The held cause is `release-check`.
 - A repository can declare merge gates in its root `package.json`, in the field `releaseTrain.mergeGates`. A gate holds a merge until a system of the owner says that the change is safe. For example, a computer can set the commit status `install-fits` when the install of a lockfile change fits in its memory.
@@ -110,6 +124,7 @@ The site at <https://mark1russell7.github.io/release-train/> is a plan explorer.
 - When CI fails, the pull request stays open with the label `release-train:blocked`. In the mode `one-candidate`, the label `release-train:retry` gives one new build.
 - A commit of another author on the branch of an open pull request holds the push. A new build from the default branch drops that commit, so the train keeps the branch. It writes one comment for each head of the branch, and it merges the pull request at green CI with the commit. To get a new build, remove the commit from the branch, or add the label `release-train:retry` in the mode `one-candidate`. A commit of the train has the git email or the GitHub user of `--author`. When GitHub does not list each commit of the branch, the push waits too.
 - When the train cannot act on an open pull request, it writes the reason in one comment on that pull request. It edits the comment when the reason changes. The public report of a private repository gives only the state. Thus this comment is the place where the reason is readable, and only by the readers of the repository. The names of the other private repositories in the reason become their hashes. The comment stays when the error ends.
+- When a rule holds the next push until a time, the train writes one wait note on the pull request. The note gives the rule, the reason and the time. Examples are the pace of R3 and the backoff of R5. The train edits the note when the wait changes, and the note stays when the wait ends. Its mark is `<!-- release-train:wait rule=R3 code=pace-wait until=<time> -->`, so a program can read the wait. A run with `only=<repo>` passes the pace.
 - A pull request of another author with the label `train-merge` (for example a Renovate pin of a workflow action) merges by the same rules. A merge by Renovate or by the auto-merge of GitHub does not wait for a release run, so the train merges these pull requests. It takes only a branch of the same repository into the default branch, and it does not delete the branch. A Renovate branch that is behind gets a tick in its rebase box, so Renovate rebases it and CI runs again. This step comes after the releases of the run.
 - A green branch of the same repository can be behind, with no conflict and no rebase box. The train merges the default branch into it (the update-branch API), and CI starts again. That merge counts as a push in the limit of the run. It takes its turn by the time of the last push of the head, in one order with the pushes. Only a conflict gets a line for the author.
 - The train closes its pull request when the plan has no update for the repository.
@@ -127,12 +142,30 @@ node packages/release-train/src/bin.ts apply --only <repo> --report apply.json
 - `--show-private` shows the private names in the output. Do not use it in CI.
 - `--cascade <repos>` sets the repositories (comma-separated) whose breaking adoptions carry a release, or `all` (the default). In other repositories with a release, the items that change a published range wait.
 - `--release-dispatch` starts the release workflows that start only by hand. Refer to "Releases".
+- `--break-apart` splits a red update, so each breaking step gets its own pull request. Refer to "A breaking step goes apart".
 - `--max-pushes <n>` is the most branches that one run pushes (default 5). The update branches and the sync branches share this limit. The other repositories get `waiting`, and a later run pushes them.
 - `--urgent <packages>` names public packages with a security fix (comma-separated). Refer to "An urgent update".
 - `--first <file>` names the file of the first list. Refer to "The first list".
 - `--rate-need <n>` is a fixed count of GitHub requests that a run needs at its start. With no value, the need comes from the last full applies. `0` turns off the gate. Refer to "The rate budget".
 - `--rate-part <part>` is the part of the hourly limit of each token that the train uses, above 0 and at most 1 (default 0.5). Refer to "The rate budget".
 - `--rate-wait <minutes>` is the longest wait for the reset of the rate limit (default 20). Refer to "The rate budget".
+
+### A breaking step goes apart
+
+One pull request has all updates of a repository. A breaking step (a MAJOR, or a MINOR before 1.0.0) can need a code change that the train cannot make. Then each other update of the repository waits behind it.
+
+The measure of 2026-12-22 read the 2,291 update pull requests of the 30 days before it. 53 of them were red for more than a day. 42 of these 53 (79 %) had a breaking step, and 56 % of all pull requests had one. 25 had two breaking steps or more. This is an upper limit, because a red pull request with a breaking step can be red for another reason.
+
+With `--break-apart`, the train splits an update after its CI failed (`break-apart.ts`):
+
+- Each breaking step gets a branch `release-train/break-<package>` and its own pull request. The other updates stay on `release-train/update`, and they merge on green.
+- A green update stays in one pull request, because each branch starts one more CI run.
+- Packages of one set stay together. The breaking steps that change a published range stay together too, with the version bump of their release. Refer to "A partial update".
+- The pull request of a breaking step has the text of the changelog between the two versions, when a section has a break mark. The marks are `### Breaking` and "has breaking changes". A public repository gets no text of a private package.
+- To correct a breaking step, add a commit to its branch. The train keeps that commit, as on each of its branches.
+- When the red update already has a commit of another author, the train does not split it.
+- The steps stay apart while one of their pull requests is open. After that, the next update is one pull request again.
+- The train closes the pull request of a step that the plan no longer has.
 
 ### A partial update
 
@@ -153,7 +186,7 @@ The plan does not group items by set. The train reads the sets from the edges of
 - A lockfile item and an item in `devDependencies` change nothing on npm, so they do not wait for the release.
 - The train publishes no package of a private repository, so this rule does not apply there.
 
-One branch stays the design. A later run makes the update again from the default branch, with a new fingerprint, and it pushes to the open pull request. The train does not close the pull request for this. When no item can go, the repository is in the waiting list and an open pull request still merges on green.
+One branch stays the design, except for a breaking step that goes apart. A later run makes the update again from the default branch, with a new fingerprint, and it pushes to the open pull request. The train does not close the pull request for this. When no item can go, the repository is in the waiting list and an open pull request still merges on green.
 
 The body of the pull request gives the names of the packages that wait. The report gives only the count, in the field `held`, and the summary has one line for all repositories. A private repository stays a count or a hash.
 
@@ -190,12 +223,12 @@ The policy is data: `CANDIDATE_POLICY` in `candidate-policy.ts`. The function `d
 
 - R0, the yield: a green candidate waits while the workflows of other branches are in progress or queued. A workflow run that is older than 6 hours does not count. The candidate waits for 24 hours at most from the start of its pull request.
 - R1, no preemption: the train does not push while CI of the candidate is in progress. An urgent update is the exception. A workflow run that is older than 6 hours does not count as in progress.
-- R2, exact staleness: a green candidate is stale only in two cases. GitHub cannot merge it, or the default branch changed a file of its surface since the merge base. To be behind is not a reason.
+- R2, staleness: a green candidate is stale when GitHub cannot merge it. A green candidate that is behind is stale also when the rule of `behind-merge.ts` refuses its merge. The strict rule uses the same rule, so one rule decides in each mode.
 - R3, the pace: a new push waits `clamp(cost / rate, 1 h, 24 h)` after the last push of the branch. An urgent update and `--only` pass the pace.
 - R4, a red default branch: the head of the default branch is red in the checks of the candidate. Then a green candidate that is behind gets a new build. R3 paces this push.
 - R5, a red candidate: the train builds it again only for three reasons. They are a new plan, the label `release-train:retry`, or a moved default branch after the backoff.
 
-The surface of a candidate is the list of the files that it changes. When the candidate changes the lockfile, the surface also has `pnpm-lock.yaml`, `pnpm-workspace.yaml` and `.npmrc`. GitHub cuts a list of files at 300 files. When GitHub cuts the list of the default branch, the train reads each file of the surface in two git trees. The trees are of the merge base and of the default branch. The train compares the sha and the mode of each file. It reads the trees one folder at a time, along the surface paths only. Two folders with the same sha have the same files, so the read stops there. A cut list of the candidate, or a failed read of the trees, counts as a change, with its own reason in the log. A failed read also counts as a change.
+The rule of `behind-merge.ts` does not look at the files that the candidate changes. An install file or a workflow file in the commits behind makes the candidate stale, also when the candidate does not change that file. The CI of the candidate did not run with that install. An older form of R2 compared only the files of the candidate, and it could merge such a branch.
 
 The cost of R3 is the CI minutes of the last candidate. For a public repository, the cost is the runner minutes, at a rate of 5 minutes an hour. For a private repository, the cost is the billed minutes, at a rate of 1 minute an hour. Each job is rounded up, a Windows job counts 2 times and a macOS job counts 10 times. A job of zero length costs 0. The last candidate is the newest pull request of the branch, open or closed, so the train keeps no new state.
 
@@ -219,7 +252,7 @@ The field `mode` of the policy has three values. The default is `one-candidate` 
 
 - `strict`: the train acts by the strict rule and reads no fact of the candidate rules.
 - `shadow`: the train acts by the strict rule. It also reads the facts, logs the decision next to the strict action and counts each pair in the summary. Each decision has a code: a short fixed id of the step that made it, for example `green-behind`, `main-red` or `pace-wait`. The log of a private repository has its hash label and the code, but no reason.
-  - Two cases that have the same rule also have different codes. A list of files that GitHub cut gives `surface-list-cut`, and a real change of the surface gives `surface-changed`. A merge of a candidate that is behind with no read of the default branch gives `green-behind-main-no-read`, and a merge with a read gives `green-behind`.
+  - Two cases that have the same rule also have different codes. The code of a candidate that is stale by the rule of `behind-merge.ts` is `behind-` and the code of that rule. For example, a changed lockfile gives `behind-blocked-file`, and an old merge base gives `behind-too-old`. A merge of a candidate that is behind with no read of the default branch gives `green-behind-main-no-read`, and a merge with a read gives `green-behind`.
   - The log line of a pair is `<label>: candidate rules (<kind>): strict <action>, candidate <action> by <rule> [<code>]: <reason>.`. The line of a private repository stops after the code.
   - The table of the pairs in the summary has the columns strict rule, candidate rules, rule, code and count. In the report, each row of `candidates.pairs` is `{ today, next, rule, code, count }`.
   - A pair goes into the table only when the candidate rules can decide differently from the strict rule. A merge of the default branch into a candidate starts CI, so it counts as a strict push.
@@ -234,7 +267,7 @@ The field `mode` of the policy has three values. The default is `one-candidate` 
   - The summary has a third table, "Applied decisions", with the columns decision, rule, code, held by, result and count. An empty value shows as `-`. In the report, each row of `candidates.acted` is `{ action, rule, code, held, state, count }`, sorted by count from high to low.
   - The field `candidates.share` of the report is the share of the policy. The summary line is `Candidate rules (mode <mode>, share <share>): <A> decisions applied, <N> decisions compared, <M> held by the run before the rules, <K> GitHub requests for their facts.`.
 
-The facts cost GitHub requests, all with GET. CI costs 3, mergeable 1, behind 1, surface 1, the runs of other branches 2 and the last push 1 or 2. The cost of the last candidate is 1 request, plus 1 for each of its workflow runs. The default branch costs 2 requests after the CI read: its head commit and the runs of that commit. With a bound, it costs 2 more requests for the closed pull requests, plus 1 for each train merge in the window. The run keeps each response, and the summary gives the count of the requests.
+The facts cost GitHub requests, all with GET. CI costs 3, mergeable 1, behind 1, the runs of other branches 2 and the last push 1 or 2. The rule of a branch that is behind costs 1 or 2: a new read of the pull request and its test merge commit. A cut list of files adds the reads of the git trees. The cost of the last candidate is 1 request, plus 1 for each of its workflow runs. The default branch costs 2 requests after the CI read: its head commit and the runs of that commit. With a bound, it costs 2 more requests for the closed pull requests, plus 1 for each train merge in the window. The run keeps each response, and the summary gives the count of the requests.
 
 Each result with the state `merged` has the field `mergedBehind` in the report. It is the count of the commits of the default branch that were not in the branch at the merge. Null tells that the train has no read. The strict rule merges only at 0. The field is a count, so the report keeps it for a private repository.
 
@@ -300,7 +333,25 @@ The file `train-first.json` in the root of this repository holds the first list.
 
 ### An urgent update
 
-A person names the package. The train does not detect a security update. A run from the schedule or from a `released` event has no urgent names.
+An update goes first when the train finds a security fix in it, or when a person names its package.
+
+**The train finds the fix.** Each run reads the published advisories of the public packages that its ready updates change. An update is urgent when an advisory covers the version that the repository has, and does not cover the new version.
+
+- The train reads two lists of GitHub: the global list of reviewed advisories, and the published advisories of the repository of each package. Thus a fix goes first from the time when a maintainer publishes the advisory.
+- The train also reads the public database of [OSV](https://osv.dev), which has the records of malicious packages too. One batch query gives the ids, and one request gives each record.
+- A request holds only the names of public packages and public repositories. The requests to OSV have no key and no version.
+- The procedure `train.advisories` does the reads. It sends a span, the counts of the reading and a log record.
+- `@mark1russell7/package-id` tells if a range covers a version. The train does not use a range that it cannot read, and the summary counts it.
+- A withdrawn advisory has no effect.
+- A fix with no published advisory is not visible to the train. Publish the advisory in the repository of the package, or name the package.
+- The age rule stays for such an update, because no person named the version.
+- The pull request gives the link of each advisory, its level and the first good version. The summary gives the same facts for public repositories, and only the count for private ones.
+- An advisory that also covers the new version does not make the update urgent. The summary has a line `Still covered` for it.
+- A read that fails, is late or is not complete gives a warning, and the update then goes in its usual order. The read of OSV ends after 30 seconds at most.
+- A name of a person wins: the update is then urgent also when no advisory asks for it.
+- A run that stops at the rate budget reads no advisories. The next run finds the fix.
+
+**A person names the package.** Use it for a fix with no advisory. A run from the schedule or from a `released` event has no urgent names of a person.
 
 ```sh
 gh workflow run train.yml -R <owner>/release-train -f dry-run=false -f urgent=<package>
@@ -434,6 +485,114 @@ A release can wait on purpose. Without a hold, the gate then stays red, and a ne
 - `lag-flip.ts` is the flip test. In one job, a new package over the limit fails while another is held. A date in the past fails, and a held row alone passes. A hold 3 days before its date passes with a warning. The workflows `lag.yml` and `lag-holds.yml` start it.
 - `--from-report <file>` reads a saved report in place of the repositories, and `--now <time>` sets the time of the run. The flip test uses both.
 
+### Ranges that exclude the newest version
+
+A user gets a new version only when the range of the dependency accepts it. Before 1.0.0, a new MINOR is outside each caret range. So `^0.11.1` does not accept 0.12.0, and `^0.11.1 || ^0.12.0` accepts it.
+
+```sh
+node packages/release-train/src/bin.ts ranges
+node packages/release-train/src/bin.ts ranges --apps range-apps.json --holds range-holds.json --gate --out ranges.json
+```
+
+The command reads the `package.json` files on GitHub and the versions on npm. It makes no write.
+
+- It lists each peer range and each dev range that excludes the newest version. A row names the package, the range and that version.
+- `--apps <file>` gives the app list. The command then reads the normal dependencies of each app too, because no release of a package moves them.
+- A repair is a version with a PATCH above 0, for example 0.75.1. A version with the PATCH 0, for example 0.75.0, is also a repair when its change notes have a patch entry.
+- The row gives the oldest repair that the range misses, and its age since the publish. The oldest repair is the first row.
+- The column "It misses" tells what the missed versions hold: only repairs, a feature or a break. The command reads it from the `CHANGELOG.md` of the package. A version with no change notes gives "unknown".
+- Before 1.0.0, a minor entry is a break. A feature is then a patch entry, so the notes cannot tell it from a repair.
+- A repair older than 3 days fails the gate (`REPAIR_LIMIT_DAYS`). A new MINOR with no repair gives a row, and it does not fail the gate.
+- `--holds <file>` gives the reason of a range that stays. A held row does not fail the gate, and the report shows its reason, its link and its last day.
+- The step of a row tells if the range misses a new MAJOR, a new MINOR or only a PATCH.
+- A `workspace:` specifier has no range in the repository. The command then reads the peer range of the latest published version, and the row has the note "on npm".
+- An exact range with a reason in `releaseTrain.keep` goes to the list "Kept on purpose". A commit on GitHub or a dist-tag goes to the list "Specifiers with no range".
+- `--gate` gives the exit code 1 for a repair over the limit with no hold, and for a fault of the holds.
+- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A `package.json` that does not parse and lost change notes are such parts too. A run that compares no range fails too.
+- `--kept <file>` keeps the answers of GitHub and npm for the next run, with a seal from `RELEASE_TRAIN_KEPT_KEY`. The next run then reads only what changed.
+- `--max-requests <n>` is the most requests of the run, to GitHub and npm together. The default is 4,000. A run over the limit stops with the exit code 1 and no report.
+- `--rate-need`, `--rate-part` and `--rate-wait` work as in the command `apply`, but the default need is 0. The run then waits only for a spent rate limit.
+- The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
+- `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
+
+The file `range-apps.json` lists the apps. Each entry has a `repo` and an optional `path`. The text `*` means each repository of the run, so the public file names no private app. An entry with no `path` means each `package.json` of the repository that is not on npm.
+
+```json
+{ "apps": [{ "repo": "*" }, { "repo": "name", "path": "packages/site" }] }
+```
+
+The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. A local run matches this hash only with the same `RELEASE_TRAIN_HASH_KEY`. The `ruling` is the link to the open item with the reason.
+
+The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, a log record and the histogram `release_train.procedure.duration` through the API of OpenTelemetry. The gauge `release_train.ranges` has the count of the ranges by state. The gauge `release_train.ranges.missed` has the count by what they miss. The gauge `release_train.ranges.oldest_repair` has the highest age in days. The command starts no SDK, so it sends nothing by itself.
+
+### The move of api-report
+
+The shared CI has a step that compares the version bump of a pull request with its API change. The step starts `api-report semver`, and api-report has this command since 0.7.0. A new version also writes each report in a new form. So a raise of the range alone fails the check of the reports.
+
+```sh
+node packages/release-train/src/bin.ts report-list
+node packages/release-train/src/bin.ts report-move --dir ../some-checkout
+```
+
+`report-list` reads the lockfile of each repository on its default branch. It lists each repository with a version below 0.7.0. The table also tells what the step does at the pinned commit of the shared CI:
+
+- `fails`: the step fails from the day in the table. The step reads only the exit code of an old api-report.
+- `notice`: the step gives a notice and no check.
+- `skipped`: the repository gives the shared CI a list of scripts with no `check:api`, so the step does not start. A new api-report does not change that.
+- `absent`: the pinned commit has no such step.
+
+`--gate` gives the exit code 1 for an open repository and for a repository with no read. The options `--public-only`, `--also-owner`, `--show-private`, `--json` and `--out <file>` work as in the command `ranges`.
+
+`report-move` moves one checkout with no changes. It makes no commit. It changes no code of a package, but the script of step 3 can:
+
+1. It writes the range `^0.7.3` in each `package.json` that names api-report. `--to <range>` gives another range.
+2. It updates the lockfile with the version of pnpm or npm that the repository names. Another version stops the move.
+3. It starts the root script `release-train:update` after the install, when the repository has one. The train starts the same script. The move keeps the files of the script and names each one, and a failure of the script stops the move.
+4. It builds the packages and writes the reports, with the steps that the train uses for an update of api-report.
+5. It restores each tracked file that the build changed, and it names each one.
+6. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
+7. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
+
+The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
+
+The table gives two counts for each report. The lines of the form are the new lines that the old report does not have. A real change stays in its own column, also when a line only moves.
+
+A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
+
+The command does not move these repositories. The output gives the reason, and the checkout stays as it was:
+
+- the repository of api-report itself
+- a repository with a specifier that is no version range, for example `catalog:`
+- a repository whose root `package.json` does not name api-report, or does not name the version of its package manager
+
+The pull request of the move changes the key of each export. The step of the version bump reads that as a break, so the step warns before its day and fails from it. Merge each move before that day.
+
+The commands are the command lines of the procedures `train.reports.move` and `train.reports.list` (`reports-procedure.ts`). Each call makes a span, the histogram `release_train.procedure.duration` and log records in its trace. A move makes one span for each command, and it counts the moves by status and the findings. A list gives the gauge `release_train.report_repositories` for each state.
+
+### The weekly measure
+
+The function `trainWeek` tells if the packages stay current. It takes the open and the merged pull requests of the train, and it reads no clock. It gives these numbers:
+
+- The count of the open pull requests, their median age and their maximum age. `overLimit` counts each one older than 2 days.
+- The count of the repositories with an open pull request.
+- The count of the merges in the week, and the median time from the opening to the merge.
+
+An age is null, not 0, when no pull request gives one. `mergedComplete` is false when the search did not give each merge. The function `trainWeekDue` tells if the last measure is a week old.
+
+The command `week` reads the pull requests and gives the measure:
+
+```sh
+node packages/release-train/src/bin.ts week --json
+```
+
+- `measureTrainWeek` takes the two reads as parameters, so a test or a different source needs no GitHub. `searchTrainPrs` is the read through the search of GitHub.
+- The search gives at most 1000 pull requests. `openComplete` and `mergedComplete` are false when there are more.
+- A failed read gives the exit code 1 and no numbers. A different account with no token does the same, except with `--public-only`.
+- The measure is for the time of the call. A search gives no past state, so the option `--now` gives the exit code 1.
+- The options `--also-owner`, `--public-only`, `--json` and `--out <file>` work as in the command `ranges`. The measure has no name of a repository.
+
+The command is the command line of the procedure `train.week` (`week-procedure.ts`). Each call makes a span with one child span for each read, and one log record. The gauges are `release_train.week.pull_requests`, `release_train.week.repositories_behind`, `release_train.week.age` and `release_train.week.merge_time`.
+
 ## The gate of a move
 
 A package can move to another repository with its npm name. The command `move-check` examines the release after the move against the last release before it.
@@ -470,6 +629,16 @@ The template sync keeps the files from the repository `template` current in each
   - The gate reads each called shared workflow at the new commit, with its nested calls. It compares the `permissions` of each called job with the `permissions` of the caller job, or else of the caller workflow. `write` covers `read`, and `read-all` and `write-all` set each scope. A called job with no `permissions` gets the block of its file, or asks for nothing.
   - When one called job asks for more, no pin of the repository moves. The rule is held, and each gap goes under "Needs a hand" with the caller job, the called workflow and the missing scopes. The cause of the hold is `permissions`, and an open sync pull request with only these pins closes.
   - A caller with no `permissions` gets the default of the repository, which the train does not read. The gate does not examine such a call. An action (`.github/actions/`) has no permissions.
+- `private-names-secret`: each job of a public repository that calls `reusable-ci.yml` passes the secret `CONVENTIONS_PRIVATE_NAMES` (`src/caller-secret.ts`). Without the line, the step `Private names of the change` of the shared CI has no list, and it examines nothing.
+  - A job with no `secrets` gets the block after its `uses` line. A job with a block gets one more line at the end of the block. Each other line of the file stays.
+  - A job that passes the secret, by name or with `secrets: inherit`, does not change.
+  - GitHub refuses a call that passes a secret which the called workflow does not declare. So the rule reads `reusable-ci.yml` at the pinned commit. With an old pin, the line comes in the same pull request as the move of the pin. When the pin does not move, the line waits too, and "Changes that wait" names the job and the old pin.
+  - A form that the rule cannot change safely goes under "Needs a hand". Examples are `secrets: {}`, and a file that starts only as a called workflow: its own caller must pass the secret too.
+  - The rule reads and writes only the name of the secret. The owner sets its value in each repository. With no value, the step shows "no read" and passes.
+- `setup-pnpm`: each step `pnpm/action-setup` in `.github/workflows/` becomes the shared action `setup-pnpm` of the template, at the commit of the pins (`src/setup-pnpm.ts`). The shared action starts the pnpm that it installs, and it tries one more time.
+  - The rule deletes `run_install: false`, and a `version` that agrees with the field `packageManager`. It renames `package_json_file` to `package-json-file`.
+  - A step that the rule cannot change safely stays and goes under "Needs a hand". Examples are another input, a `version` that does not agree, a step before the checkout, and a step in a composite action.
+  - While a version is in flight, `release.yml` keeps its step. The rule does not change a global npm install of pnpm in a script: the conventions check reports it.
 - `release-scripts`: when `release.yml` uses `reusable-release-build.yml` at a template commit that contains template#50, the rule deletes `scripts/release/`. When a workflow or a script of `package.json` still refers to `scripts/release`, the folder stays and the rule asks for a hand.
 - `template-cli`: when the script `package` starts the copy `packages/cli/`, the rule deletes the copy. It sets the scripts `package` and `template` to the published CLI, and adds the dev dependency `@<owner>/template-cli`. The package manager updates the lockfile, as for an update. The copy stays when its package is not private, or when another file still uses it.
 - `coverage`: this rule is for a pnpm repository. A workspace package (or the root) can have a test script that starts Vitest. When that package and the root have no `@vitest/coverage-v8`, the rule adds it to the root dev dependencies. It uses the range of `vitest`. The action `coverage` of the template finds it there. The package manager updates the lockfile. When the packages name different ranges of `vitest`, the rule changes nothing and asks for a hand. It does the same when the range is not a version range (for example `catalog:`).
@@ -501,7 +670,7 @@ The workflow also keeps the answers of the GitHub API from one run to the next i
 
 The rules do not change the repository `template`. Each repository gets one branch `release-train/template` and one pull request with the label `release-train`, apart from the update pull request. The body tells each change and its reason, the changes that wait, and the problems that need a hand. The fingerprint in the body stops a push when the changes are the same. It covers the text of each change, the content of each written file and each removed path. Thus a new content, for example from a fix of the train, gives a new build of the open pull request. CI, the label `release-train:blocked`, the merge on green and the close follow the rules of the update pull request.
 
-GitHub refuses a change to a workflow file from an App without the permission Workflows: write. Until the App has this permission, the rules `pins` and `release-scripts` wait. The rule `retired` also waits when it deletes a workflow. The pull request and the summary tell "The change waits for the Workflows permission of the App." The other rules work. The run does not fail.
+GitHub refuses a change to a workflow file from an App without the permission Workflows: write. Until the App has this permission, the rules `pins`, `private-names-secret` and `release-scripts` wait. The rule `retired` also waits when it deletes a workflow. The pull request and the summary tell "The change waits for the Workflows permission of the App." The other rules work. The run does not fail.
 
 - `--no-sync` turns off the template sync.
 - `--state <file>` reads the state of the train at the start of the run and writes it at the end.
@@ -520,6 +689,10 @@ node packages/release-train/src/bin.ts version-fix --owner <owner> --author "<na
 - The command reads the open pull requests of each repository of the token. It acts only on the Renovate groups `npm-patch`, `npm-minor`, `npm-dev-minor` and `lock-file-maintenance`, and on an update of the train that is not a breaking adoption. A 0.x minor update, a major update, the template sync and a pull request of a person stay as they are.
 - It acts only when CI of the head is complete. Each failed check must give the message of the release check or of the changeset check, or only the results of other jobs. When the annotations of a job give only its last line, the command reads the log of the job. Each other error stops the fix.
 - A repository with `.changeset/config.json` gets one patch changeset. Another repository gets the PATCH of the version on npm in `package.json`, and a section in `CHANGELOG.md` when the file exists. The `version` script of the package starts, as for a release of the cascade. The command refuses a PATCH that npm has, or a PATCH that is not greater than the `latest` version on npm.
+- On the branch `renovate/lock-file-maintenance`, a failed `check:api` does not stop the fix. The command builds the packages and writes the API report again with `api-report update`. The report goes into the commit of the PATCH, with each reference page of `apiReport.pages`.
+- The report goes into the commit only when it differs in generated names, for example `Rect` and `Rect$1` (`onlyGeneratedNames`). Each report must declare its form of the name, or the two forms must have a number. Each old name must have one new name in the full file. A removed export, a new export or a changed declaration is a change of the API. Then the command commits nothing, also no PATCH, and the check stays red for a person.
+- A failed build and a failed `api-report update` also stay for a person. A failed install does not, and the next run tries it again.
+- A comment on the pull request tells the cause and names the head. The next run reads the comment and does not build that head again. To start the build again, remove the comment.
 - The fix is one commit of the App on the head branch, pushed with no force. Its message has one trailer line for each package (`Release-Train-Version-Fix:`). A second run reads the trailers in the commits of the pull request and does not raise a version two times. When the head has a new commit, the command does nothing.
 - When the train builds its branch again, the update keeps each fix of the head commit. It keeps a version while the default branch has the old version and npm does not have the new one. Thus the next run does not push the branch back without the fix. The body of the pull request shows the fix under "Version fix".
 - The command writes one log line for each open pull request. It gives a private repository only as a hash, with no package name and no detail.
