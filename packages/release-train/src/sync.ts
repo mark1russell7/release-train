@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import semver from "semver";
-import type { SpacePolicy } from "@mark1russell7/boundaries";
 import type { FetchFn } from "./collect.ts";
 import type { GitHub } from "./github.ts";
 import { matchWorkspaces, parsePnpmWorkspace } from "./parse.ts";
@@ -11,7 +10,7 @@ import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/p
 import { declaresSecret, passSecret, PRIVATE_NAMES_SECRET, SHARED_CI } from "./caller-secret.ts";
 import { moveSetupPnpm, SETUP_PNPM_ACTION } from "./setup-pnpm.ts";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
-import { BOUNDARIES, BOUNDARIES_CONFIG, IMPORT_POLICIES_URL, importPoliciesFrom, lockedBoundaries, refusedDependencies, SPACES_BOUNDARIES, SPACES_COMMENT, SPACES_PATH, withSpaces, type PackageNeeds } from "./spaces.ts";
+import { BOUNDARIES, BOUNDARIES_CONFIG, IMPORT_POLICIES_URL, importPoliciesFrom, lockedBoundaries, POLICIES_WAIT, refusedDependencies, SPACES_BOUNDARIES, SPACES_COMMENT, SPACES_PATH, withSpaces, type ImportPolicies, type PackageNeeds } from "./spaces.ts";
 import { WORKFLOW_FILE } from "./types.ts";
 import { assignDays, configDay, pullRequestJobs, PRESET_DAY, renovateSchedule, usesSharedPreset, withSchedule, type DayInput, type RenovateConfig, type RenovateDay } from "./renovate.ts";
 
@@ -77,9 +76,9 @@ export interface RunFacts {
   renovateDay?(repo: string): RenovateDay | null;
   /**
    * The import policy of each repository, by its name `owner/name` in lower case, from `IMPORT_POLICIES_URL`. Without it,
-   * the rule `spaces` changes nothing.
+   * the rule `spaces` changes nothing. A null is a failed read: the rule waits.
    */
-  importPolicies?: ReadonlyMap<string, SpacePolicy> | undefined;
+  importPolicies?: ImportPolicies | null | undefined;
 }
 
 /** The facts that the rules read for one repository. */
@@ -943,15 +942,22 @@ async function packageNeeds(files: RepoFiles): Promise<PackageNeeds[]> {
  *
  * The rule waits while the lockfile has a version of `boundaries` before `SPACES_BOUNDARIES`. It holds while a workspace
  * package has a run-time dependency that the policy refuses. Else its own pull request has a red check.
+ *
+ * A refused dev dependency does not hold the rule. Most of them are tools that no source file imports, and the rule does
+ * not read the source files. When a source file imports one, the check of the pull request is red and names the import.
  */
 const spacesRule: SyncRule = {
   id: "spaces",
   why: "The check of the import boundaries refuses an import from a space with fewer guards, unless a vet permits the exact version.",
   except: [TEMPLATE_REPO],
   async check(files, f) {
-    const policy = f.importPolicies?.get(`${f.account ?? f.owner}/${f.repo}`.toLowerCase());
-    const config = files.paths.includes(BOUNDARIES_CONFIG) ? await files.read(BOUNDARIES_CONFIG) : null;
-    if (policy === undefined || config === null) return null;
+    if (f.importPolicies === undefined || !files.paths.includes(BOUNDARIES_CONFIG)) return null;
+    if (f.importPolicies === null) return { changes: [], waits: [POLICIES_WAIT] };
+    const policy = f.importPolicies.get(`${f.account ?? f.owner}/${f.repo}`.toLowerCase());
+    if (policy === undefined) return null;
+    if (policy === null) return { changes: [], needs: [`The import policy of this repository has a wrong form in \`${IMPORT_POLICIES_URL}\`. Correct it in canon.`] };
+    const config = await files.read(BOUNDARIES_CONFIG);
+    if (config === null) return null;
     const next = withSpaces(config);
     if (next === null) return { changes: [], needs: [`The option \`spaces\` of \`boundaries()\` in \`${BOUNDARIES_CONFIG}\` needs a hand: give it the data of \`${SPACES_PATH}\`.`] };
     const old = files.paths.includes(SPACES_PATH) ? await files.read(SPACES_PATH) : null;
@@ -1284,12 +1290,12 @@ export async function syncFacts(o: { gh: GitHub; owner: string; fetch?: FetchFn;
   } catch {
     cliVersion = null;
   }
-  let importPolicies: ReadonlyMap<string, SpacePolicy> | undefined;
+  let importPolicies: ImportPolicies | null = null;
   try {
     const res = await f(IMPORT_POLICIES_URL, { headers: { accept: "application/json" } });
     if (res.ok) importPolicies = importPoliciesFrom(await res.json());
   } catch {
-    importPolicies = undefined;
+    importPolicies = null;
   }
   const known = new Map<string, Promise<boolean>>();
   const contains = (sha: string): Promise<boolean> => {

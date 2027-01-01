@@ -1,7 +1,7 @@
 // The sync rule `spaces`: the import policy of each home, from the spaces of canon.
 // All repository and package names in these tests are made up.
 import { describe, expect, it } from "vitest";
-import { importPoliciesFrom, SPACES_COMMENT, withSpaces } from "./spaces.ts";
+import { importPoliciesFrom, POLICIES_WAIT, SPACES_COMMENT, withSpaces } from "./spaces.ts";
 import { syncRepo, type RepoFiles, type SyncFacts } from "./sync.ts";
 
 const OWNER = "example-owner";
@@ -62,6 +62,28 @@ describe("the rule spaces", () => {
     expect((await run(bare)).outcome).toBeUndefined();
   });
 
+  it("waits when the run did not read the policies, and only in a repository with a boundaries config", async () => {
+    const { ".dependency-cruiser.ts": _config, ...bare } = home();
+    const { writes, outcome } = await run(home(), {}, { importPolicies: null });
+    expect(writes).toEqual({});
+    expect(outcome).toMatchObject({ state: "report", waits: [POLICIES_WAIT] });
+    expect((await run(bare, {}, { importPolicies: null })).outcome).toBeUndefined();
+  });
+
+  it("asks for a hand when the policy of the repository has a wrong form", async () => {
+    const { writes, outcome } = await run(home(), { "example-owner/demo-repo": policy({ vets: [{ package: "@demo/lab", version: "1.0.0" }] }) });
+    expect(writes).toEqual({});
+    expect(outcome?.needs.join()).toContain("has a wrong form");
+  });
+
+  it("does not examine a package of the workspace, also when the policy examines each package", async () => {
+    const each = { "example-owner/demo-repo": policy({ packages: { "*": null } }) };
+    const files = (dependencies: Record<string, string>) =>
+      home({ "packages/a/package.json": JSON.stringify({ name: "@demo/a", dependencies }), "packages/b/package.json": JSON.stringify({ name: "@demo/b" }) });
+    expect((await run(files({ "@demo/b": "workspace:*" }), each)).outcome?.state).toBe("applied");
+    expect((await run(files({ "@demo/b": "workspace:*", stray: "1.0.0" }), each)).outcome?.needs.join()).toContain("refuses a dependency: `@demo/a` depends on `stray`.");
+  });
+
   it("waits for the first version of boundaries with the option", async () => {
     const { writes, outcome } = await run(home({ "pnpm-lock.yaml": lock("0.4.1") }));
     expect(writes).toEqual({});
@@ -119,9 +141,11 @@ describe("withSpaces", () => {
 });
 
 describe("importPoliciesFrom", () => {
-  it("leaves out each policy that boundaries cannot use", () => {
+  it("gives null for each policy that boundaries cannot use, and for a value that is not an object", () => {
     const bad = { list: [], space: { ...policy(), space: 1 }, guards: policy({ guards: { core: "ci" } }), unknown: policy({ space: "gone" }), packages: policy({ packages: { a: 1 } }), vet: policy({ vets: [{ package: "a" }] }) };
-    expect([...importPoliciesFrom({ ...bad, good: policy() }).keys()]).toEqual(["good"]);
-    expect(importPoliciesFrom("text").size).toBe(0);
+    const read = importPoliciesFrom({ ...bad, good: policy() });
+    expect([...(read ?? [])].filter(([, each]) => each !== null)).toEqual([["good", policy()]]);
+    expect([...(read?.keys() ?? [])]).toEqual([...Object.keys(bad), "good"]);
+    expect(importPoliciesFrom("text")).toBeNull();
   });
 });

@@ -24,6 +24,9 @@ export const BOUNDARIES = "@mark1russell7/boundaries";
 /** The first version of `BOUNDARIES` with the option `spaces`. */
 export const SPACES_BOUNDARIES = "0.4.2";
 
+/** The text of the wait when the run did not read `IMPORT_POLICIES_URL`. An open pull request of the sync then stays open. */
+export const POLICIES_WAIT: string = `The import policy waits, because the train did not read \`${IMPORT_POLICIES_URL}\`.`;
+
 /** The text of the key `$comment` of `spaces.json`. */
 export const SPACES_COMMENT = "The release train writes this file from the spaces of canon. Do not change it by hand.";
 
@@ -58,14 +61,12 @@ function policyOf(value: unknown): SpacePolicy | null {
   }
 }
 
-/** This function reads the policies of `IMPORT_POLICIES_URL`. It leaves out a policy with a wrong form. */
-export function importPoliciesFrom(value: unknown): ReadonlyMap<string, SpacePolicy> {
-  const policies = new Map<string, SpacePolicy>();
-  for (const [name, each] of Object.entries(isRecord(value) ? value : {})) {
-    const policy = policyOf(each);
-    if (policy !== null) policies.set(name, policy);
-  }
-  return policies;
+/** The policy of each repository. A null is a policy with a wrong form. */
+export type ImportPolicies = ReadonlyMap<string, SpacePolicy | null>;
+
+/** This function reads the policies of `IMPORT_POLICIES_URL`, or gives null when the value is not an object. */
+export function importPoliciesFrom(value: unknown): ImportPolicies | null {
+  return isRecord(value) ? new Map(Object.entries(value).map(([name, each]) => [name, policyOf(each)])) : null;
 }
 
 /** This function gives the lowest version of `BOUNDARIES` in a `pnpm-lock.yaml`, or null when the lockfile has none. */
@@ -80,11 +81,15 @@ export interface PackageNeeds {
   readonly dependencies: readonly string[];
 }
 
-/** This function gives the text `<package>` depends on `<dependency>` for each dependency that the policy refuses. */
+/**
+ * This function gives the text `<package>` depends on `<dependency>` for each dependency that the policy refuses.
+ * It leaves out the packages of the workspace, because `boundaries` does not examine an import of them.
+ */
 export function refusedDependencies(policy: SpacePolicy, packages: readonly PackageNeeds[], lockfile: string): string[] {
   const matches = (key: string, name: string): boolean => (key.endsWith("*") ? name.startsWith(key.slice(0, -1)) : name === key);
   const strict = lessStrictPackages(policy, lockedVersions(lockfile));
-  const refused = (name: string): boolean => strict.some((each) => matches(each.key, name) && !each.except.some((other) => matches(other, name)) && !each.vetted.includes(name));
+  const own = new Set(packages.map(({ name }) => name));
+  const refused = (name: string): boolean => !own.has(name) && strict.some((each) => matches(each.key, name) && !each.except.some((other) => matches(other, name)) && !each.vetted.includes(name));
   return packages.flatMap(({ name, dependencies }) => dependencies.filter(refused).sort().map((each) => `\`${name}\` depends on \`${each}\``));
 }
 
