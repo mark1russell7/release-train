@@ -765,13 +765,16 @@ const callersRule: SyncRule = {
   },
 };
 
-/** The Renovate config files that the rule `renovate-day` reads and changes, in the order of Renovate: it reads only the first file that is there. */
-export const RENOVATE_FILES: readonly string[] = ["renovate.json", ".github/renovate.json"];
+/**
+ * The first config files that Renovate looks for, in its order. Renovate reads only the first file that is there.
+ * The rule `renovate-day` changes only a `.json` file. A `.json5` file that comes first stops the rule.
+ */
+export const RENOVATE_FILES: readonly string[] = ["renovate.json", "renovate.json5", ".github/renovate.json"];
 
-/** This function reads the Renovate config of a repository, or gives null when no file is there or the file is not a JSON object. */
+/** This function reads the Renovate config of a repository. It gives null for no file, a JSON5 file, and a file that is not a JSON object. */
 async function readRenovate(files: RepoFiles): Promise<{ path: string; text: string; value: RenovateConfig } | null> {
   const path = RENOVATE_FILES.find((file) => files.paths.includes(file));
-  if (path === undefined) return null;
+  if (path === undefined || !path.endsWith(".json")) return null;
   const text = await files.read(path);
   if (text === null) return null;
   try {

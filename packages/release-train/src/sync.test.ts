@@ -593,6 +593,13 @@ describe("renovate-day", () => {
     expect(await renovateInput("demo-repo", mem({ ".github/renovate.json": renovate() }), day)).toMatchObject({ repo: "demo-repo", current: null });
   });
 
+  it("changes nothing when Renovate reads renovate.json5 before .github/renovate.json", async () => {
+    const day = facts({ renovateDay: () => "thursday" });
+    const files = mem({ "renovate.json5": "{ extends: [] }\n", ".github/renovate.json": renovate() });
+    expect((await syncRepo(files, day)).writes).toEqual({});
+    expect(await renovateInput("demo-repo", files, day)).toBeNull();
+  });
+
   it("changes nothing when the day is already there, with no day, or for a schedule of another form", async () => {
     const day = facts({ renovateDay: () => "monday" });
     expect(outcome(await syncRepo(mem({ "renovate.json": renovate({ schedule: ["before 6am on monday"] }) }), day), "renovate-day")).toBeUndefined();
