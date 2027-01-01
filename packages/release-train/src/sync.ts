@@ -765,24 +765,28 @@ const callersRule: SyncRule = {
   },
 };
 
-/** The Renovate config file of a repository that the rule `renovate-day` reads and changes. */
-export const RENOVATE_FILE = "renovate.json";
+/**
+ * The first config files that Renovate looks for, in its order. Renovate reads only the first file that is there.
+ * The rule `renovate-day` changes only a `.json` file. A `.json5` file that comes first stops the rule.
+ */
+export const RENOVATE_FILES: readonly string[] = ["renovate.json", "renovate.json5", ".github/renovate.json"];
 
-/** This function reads the Renovate config of a repository, or gives null when the file is not there or is not a JSON object. */
-async function readRenovate(files: RepoFiles): Promise<{ text: string; value: RenovateConfig } | null> {
-  if (!files.paths.includes(RENOVATE_FILE)) return null;
-  const text = await files.read(RENOVATE_FILE);
+/** This function reads the Renovate config of a repository. It gives null for no file, a JSON5 file, and a file that is not a JSON object. */
+async function readRenovate(files: RepoFiles): Promise<{ path: string; text: string; value: RenovateConfig } | null> {
+  const path = RENOVATE_FILES.find((file) => files.paths.includes(file));
+  if (path === undefined || !path.endsWith(".json")) return null;
+  const text = await files.read(path);
   if (text === null) return null;
   try {
     const value: unknown = JSON.parse(text);
-    return value !== null && typeof value === "object" && !Array.isArray(value) ? { text, value: value as RenovateConfig } : null;
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? { path, text, value: value as RenovateConfig } : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Rule 6: a repository with the shared Renovate preset gets the day of `RunFacts.renovateDay` in its `renovate.json`.
+ * Rule 6: a repository with the shared Renovate preset gets the day of `RunFacts.renovateDay` in its Renovate config (`RENOVATE_FILES`).
  * The shared preset gives each repository the same morning. Then the pull requests of all repositories wait for the same runners.
  * A schedule of another form stays.
  */
@@ -798,8 +802,8 @@ const renovateDayRule: SyncRule = {
     const now = configDay(config.value);
     if (now === "own" || now === day) return null;
     return {
-      changes: [`\`${RENOVATE_FILE}\` gets the schedule \`${renovateSchedule(day)}\`. The weekly Renovate pull requests of this repository start on that day.`],
-      edit: { write: { [RENOVATE_FILE]: formatJson(config.text, withSchedule(config.value, day), await jsonWidthOf(files, RENOVATE_FILE)) } },
+      changes: [`\`${config.path}\` gets the schedule \`${renovateSchedule(day)}\`. The weekly Renovate pull requests of this repository start on that day.`],
+      edit: { write: { [config.path]: formatJson(config.text, withSchedule(config.value, day), await jsonWidthOf(files, config.path)) } },
     };
   },
 };
