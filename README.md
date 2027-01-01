@@ -338,11 +338,17 @@ An update goes first when the train finds a security fix in it, or when a person
 **The train finds the fix.** Each run reads the published advisories of the public packages that its ready updates change. An update is urgent when an advisory covers the version that the repository has, and does not cover the new version.
 
 - The train reads two lists of GitHub: the global list of reviewed advisories, and the published advisories of the repository of each package. Thus a fix goes first from the time when a maintainer publishes the advisory.
-- A request holds only the names of public packages and public repositories.
+- The train also reads the public database of [OSV](https://osv.dev), which has the records of malicious packages too. One batch query gives the ids, and one request gives each record.
+- A request holds only the names of public packages and public repositories. The requests to OSV have no key and no version.
+- The procedure `train.advisories` does the reads. It sends a span, the counts of the reading and a log record.
+- `@mark1russell7/package-id` tells if a range covers a version. The train does not use a range that it cannot read, and the summary counts it.
+- A withdrawn advisory has no effect.
 - A fix with no published advisory is not visible to the train. Publish the advisory in the repository of the package, or name the package.
 - The age rule stays for such an update, because no person named the version.
-- The pull request gives the link of each advisory. The summary gives the count of the updates, and the ids of the advisories of public repositories.
-- A failed read gives a warning, and the update then goes in its usual order.
+- The pull request gives the link of each advisory, its level and the first good version. The summary gives the same facts for public repositories, and only the count for private ones.
+- An advisory that also covers the new version does not make the update urgent. The summary has a line `Still covered` for it.
+- A read that fails, is late or is not complete gives a warning, and the update then goes in its usual order. The read of OSV ends after 30 seconds at most.
+- A name of a person wins: the update is then urgent also when no advisory asks for it.
 - A run that stops at the rate budget reads no advisories. The next run finds the fix.
 
 **A person names the package.** Use it for a fix with no advisory. A run from the schedule or from a `released` event has no urgent names of a person.
@@ -492,14 +498,20 @@ The command reads the `package.json` files on GitHub and the versions on npm. It
 
 - It lists each peer range and each dev range that excludes the newest version. A row names the package, the range and that version.
 - `--apps <file>` gives the app list. The command then reads the normal dependencies of each app too, because no release of a package moves them.
-- A repair is a version with a PATCH above 0, for example 0.75.1. The row gives the oldest repair that the range misses, and its age since the publish.
+- A repair is a version with a PATCH above 0, for example 0.75.1. A version with the PATCH 0, for example 0.75.0, is also a repair when its change notes have a patch entry.
+- The row gives the oldest repair that the range misses, and its age since the publish. The oldest repair is the first row.
+- The column "It misses" tells what the missed versions hold: only repairs, a feature or a break. The command reads it from the `CHANGELOG.md` of the package. A version with no change notes gives "unknown".
+- Before 1.0.0, a minor entry is a break. A feature is then a patch entry, so the notes cannot tell it from a repair.
 - A repair older than 3 days fails the gate (`REPAIR_LIMIT_DAYS`). A new MINOR with no repair gives a row, and it does not fail the gate.
 - `--holds <file>` gives the reason of a range that stays. A held row does not fail the gate, and the report shows its reason, its link and its last day.
 - The step of a row tells if the range misses a new MAJOR, a new MINOR or only a PATCH.
 - A `workspace:` specifier has no range in the repository. The command then reads the peer range of the latest published version, and the row has the note "on npm".
 - An exact range with a reason in `releaseTrain.keep` goes to the list "Kept on purpose". A commit on GitHub or a dist-tag goes to the list "Specifiers with no range".
 - `--gate` gives the exit code 1 for a repair over the limit with no hold, and for a fault of the holds.
-- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A run that compares no range fails too.
+- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A `package.json` that does not parse and lost change notes are such parts too. A run that compares no range fails too.
+- `--kept <file>` keeps the answers of GitHub and npm for the next run, with a seal from `RELEASE_TRAIN_KEPT_KEY`. The next run then reads only what changed.
+- `--max-requests <n>` is the most requests of the run, to GitHub and npm together. The default is 4,000. A run over the limit stops with the exit code 1 and no report.
+- `--rate-need`, `--rate-part` and `--rate-wait` work as in the command `apply`, but the default need is 0. The run then waits only for a spent rate limit.
 - The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
 - `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
 
@@ -511,7 +523,7 @@ The file `range-apps.json` lists the apps. Each entry has a `repo` and an option
 
 The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. A local run matches this hash only with the same `RELEASE_TRAIN_HASH_KEY`. The `ruling` is the link to the open item with the reason.
 
-The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, the histogram `release_train.procedure.duration` and the gauge `release_train.ranges` through the API of OpenTelemetry. The command starts no SDK, so it sends nothing by itself.
+The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, a log record and the histogram `release_train.procedure.duration` through the API of OpenTelemetry. The gauge `release_train.ranges` has the count of the ranges by state. The gauge `release_train.ranges.missed` has the count by what they miss. The gauge `release_train.ranges.oldest_repair` has the highest age in days. The command starts no SDK, so it sends nothing by itself.
 
 ### The move of api-report
 
@@ -543,6 +555,8 @@ node packages/release-train/src/bin.ts report-move --dir ../some-checkout
 
 The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
 
+The table gives two counts for each report. The lines of the form are the new lines that the old report does not have. A real change stays in its own column, also when a line only moves.
+
 A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
 
 The command does not move these repositories. The output gives the reason, and the checkout stays as it was:
@@ -564,6 +578,20 @@ The function `trainWeek` tells if the packages stay current. It takes the open a
 - The count of the merges in the week, and the median time from the opening to the merge.
 
 An age is null, not 0, when no pull request gives one. `mergedComplete` is false when the search did not give each merge. The function `trainWeekDue` tells if the last measure is a week old.
+
+The command `week` reads the pull requests and gives the measure:
+
+```sh
+node packages/release-train/src/bin.ts week --json
+```
+
+- `measureTrainWeek` takes the two reads as parameters, so a test or a different source needs no GitHub. `searchTrainPrs` is the read through the search of GitHub.
+- The search gives at most 1000 pull requests. `openComplete` and `mergedComplete` are false when there are more.
+- A failed read gives the exit code 1 and no numbers. A different account with no token does the same, except with `--public-only`.
+- The measure is for the time of the call. A search gives no past state, so the option `--now` gives the exit code 1.
+- The options `--also-owner`, `--public-only`, `--json` and `--out <file>` work as in the command `ranges`. The measure has no name of a repository.
+
+The command is the command line of the procedure `train.week` (`week-procedure.ts`). Each call makes a span with one child span for each read, and one log record. The gauges are `release_train.week.pull_requests`, `release_train.week.repositories_behind`, `release_train.week.age` and `release_train.week.merge_time`.
 
 ## The gate of a move
 

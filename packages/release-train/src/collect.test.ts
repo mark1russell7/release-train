@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs, runApply, summary } from "./cli.ts";
+import { withoutEndSlash } from "@mark1russell7/files/url-path";
 import { retryAfterDelay, type Clock } from "@mark1russell7/service";
 import { collect, HttpError, listRepos, manifestFolder, MAX_SKIPPED_REPOS, nextLink, patchVersion, rateLimited, rateLimitText, rateLimitWait, runtimeRanges, tokenKind } from "./collect.ts";
 import type { FetchFn, GhRepo, PageRead } from "./collect.ts";
@@ -15,6 +16,9 @@ import { RateStop } from "./meter.ts";
 import { NetworkError, networkReason } from "./network-error.ts";
 import { keptStore } from "polite-crawler/api";
 import { buildGraph, publicView } from "./graph.ts";
+import { accountOfPath } from "./accounts.ts";
+import { routeTemplate } from "./meter.ts";
+import { repositoryOf } from "./move.ts";
 import { matchWorkspaces, parseNpmLock, parsePnpmLock, parseSpec } from "./parse.ts";
 import { plan } from "./plan.ts";
 import { addProgress, checkState } from "./progress.ts";
@@ -171,7 +175,7 @@ describe("parse", () => {
   });
 });
 
-/** The copy of release-train 0.2.9, word for word: the reference of the move to `globToRegExp` of conventions. */
+/** The copy of release-train 0.2.9, word for word: the reference of the move to `globToRegExp` of `@mark1russell7/files`. */
 function copyGlobToRegExp(glob: string): RegExp {
   const start = glob.startsWith("./") ? 2 : 0;
   let end = glob.length;
@@ -197,18 +201,19 @@ function copyGlobToRegExp(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-describe("the workspace globs of conventions and the copy of release-train 0.2.9", () => {
+describe("the workspace globs of the home and the copy of release-train 0.2.9", () => {
   const globs = [
     "packages/*", "packages/**", "apps/*", "./packages/*", "packages/*/", "./packages/**/", "**", "**/*",
     "packages/*/*", "tools/?x", "packages/a.b", "packages/(x)", "packages/{a,b}", "docs", "packages/**/test", "**/test/**",
+    "packages/[ab]", "/", "",
   ];
   const paths = [
     "packages", "packages/a", "packages/a/b", "packages/a/b/c", "apps/web", "apps", "tools/ax", "tools/abx", "packages/a.b",
-    "packages/aXb", "packages/(x)", "packages/b", "packages/{a,b}", "docs", "docs/x", "packages/a/test",
+    "packages/aXb", "packages/(x)", "packages/b", "packages/{a,b}", "packages/[ab]", "docs", "docs/x", "packages/a/test",
     "packages/test", "x/test/y", "test", "test/a",
   ];
 
-  it("agree on each pair of a glob and a path, except the three forms where conventions reads the glob as pnpm does", () => {
+  it("agree on each pair of a glob and a path, except the four forms where the home reads the glob as pnpm does", () => {
     const differ: string[] = [];
     let same = 0;
     for (const glob of globs) {
@@ -230,8 +235,54 @@ describe("the workspace globs of conventions and the copy of release-train 0.2.9
       "**/test/** packages/a/test true",
       "**/test/** packages/test true",
       "**/test/** test true",
+      // `[ab]` is one character of the set, not the text "[ab]"
+      "packages/[ab] packages/a true",
+      "packages/[ab] packages/b true",
+      "packages/[ab] packages/[ab] false",
     ]);
-    expect(same).toBe(globs.length * paths.length - 8);
+    expect(same).toBe(globs.length * paths.length - 11);
+  });
+});
+
+/** The function of release-train before the move to `withoutEndSlash` of `@mark1russell7/files`, word for word. */
+function copyWithoutEndSlashes(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === "/") end -= 1;
+  return text.slice(0, end);
+}
+
+/** The path of a URL after the path of the base, or null, as `accountOfPath` and `routeTemplate` had it before the move, word for word. */
+function copyAfterBase(pathname: string, basePath: string): string | null {
+  const prefix = basePath.replace(/\/+$/, "");
+  if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) return null;
+  return pathname.slice(prefix.length);
+}
+
+describe("the end slashes of the home and the copy of release-train", () => {
+  it("give the same account and the same route for each base and path of the API", () => {
+    const host = "https://ghe.example.test";
+    const answers = ["", "/", "/api/v3", "/api/v3/", "/api/v3//"].flatMap((base) =>
+      ["/repos/ex/one", "/api/v3/repos/ex/one", "/api/v3", "/api/v30/repos/ex/one", "/", "//repos/ex/one"].map((path) => {
+        const after = copyAfterBase(new URL(host + path).pathname, new URL(host + base).pathname);
+        const got = [accountOfPath(host + path, new Map(), host + base), routeTemplate("GET", host + path, host + base)];
+        expect([base, path, ...got]).toEqual([base, path, after === null ? null : accountOfPath(after), after === null ? null : routeTemplate("GET", host + after, host)]);
+        return got[0];
+      }),
+    );
+    expect(answers.filter((account) => account === "ex")).toHaveLength(7);
+  });
+
+  it("agree on each text with a character that is not a slash", () => {
+    for (const text of ["", "a", "a/", "a//", "/a", "/a/", "//a//", "https://registry.example/", "github:ex/one/", `a${"/".repeat(5000)}`]) {
+      expect(withoutEndSlash(text)).toBe(copyWithoutEndSlashes(text));
+    }
+  });
+
+  it("differ for a text of slashes only: the home keeps one slash, and no workspace and no repository has that name", () => {
+    expect([withoutEndSlash("/"), withoutEndSlash("//")]).toEqual(["/", "/"]);
+    expect([copyWithoutEndSlashes("/"), copyWithoutEndSlashes("//")]).toEqual(["", ""]);
+    expect(matchWorkspaces(["/", "//"], ["", "a", "/"])).toEqual(["/"]);
+    expect(repositoryOf("//")).toBeNull();
   });
 });
 
@@ -946,8 +997,24 @@ describe("runApply and the published advisories", () => {
       ],
       "/rate_limit": { resources: { core: { limit: 10_000, used: 0, remaining: 10_000, reset: 1 } } },
     };
+    const osvRequests: string[] = [];
+    // OSV has a wider copy of the advisory of GitHub, and the record of a malicious version that only OSV has.
+    const osvRecords: Record<string, unknown> = {
+      "GHSA-aaaa-bbbb-cccc": { ranges: [{ type: "SEMVER", events: [{ introduced: "0" }] }] },
+      "MAL-2026-1": { versions: ["1.3.0", "1.2.0"] },
+    };
+    const osvAnswer = (path: string, init?: RequestInit): unknown => {
+      const id = path.split("/").at(-1) ?? "";
+      if (id !== "querybatch") return { id, affected: [{ package: { ecosystem: "npm", name: "@ex/core" }, ...(osvRecords[id] as object) }] };
+      const { queries } = JSON.parse(String(init?.body)) as { queries: { package: { name: string } }[] };
+      return { results: queries.map((q) => (q.package.name === "@ex/core" ? { vulns: Object.keys(osvRecords).map((key) => ({ id: key })) } : {})) };
+    };
     const fetch: FetchFn = async (url, init) => {
       const path = new URL(url).pathname;
+      if (url.startsWith("https://api.osv.dev/")) {
+        osvRequests.push(`${url} ${String(init?.body)} ${JSON.stringify([...new Headers(init?.headers)])}`);
+        return Response.json(osvAnswer(path, init));
+      }
       if (path.includes("advisories")) asked.push(url);
       if (path in answers) return new Response(JSON.stringify(answers[path]), { status: 200 });
       if (/^\/repos\/example-owner\/[^/]+$/.test(path)) return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
@@ -959,9 +1026,12 @@ describe("runApply and the published advisories", () => {
     const code = await runApply(parseArgs(["apply", "--owner", "example-owner", "--dry-run", "--no-sync", "--rate-need", "0", "--report", report]), { fetch });
     expect({ code, log: stderr.mock.calls.map((c) => String(c[0])).join("") }).toMatchObject({ code: 0, log: expect.stringContaining("GHSA-aaaa-bbbb-cccc") as string });
     const written: unknown = JSON.parse(readFileSync(report, "utf8"));
-    expect(written).toMatchObject({ security: { updates: 2, advisories: ["GHSA-aaaa-bbbb-cccc"], failed: 0 } });
+    expect(written).toMatchObject({ security: { updates: 2, advisories: expect.arrayContaining(["GHSA-aaaa-bbbb-cccc", "MAL-2026-1"]) as string[], coveredUpdates: 0, failed: 0 } });
     // The name of a private package stays out of each request.
     expect(asked).toHaveLength(2);
     expect(asked.join(" ")).not.toContain("hidden");
+    // OSV gets the batch and the two records, with no token.
+    expect(osvRequests).toHaveLength(3);
+    expect(osvRequests.join(" ")).not.toMatch(/hidden|example-token|authorization/);
   });
 });

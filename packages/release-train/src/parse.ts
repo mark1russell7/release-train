@@ -1,4 +1,5 @@
-import { globToRegExp } from "@mark1russell7/conventions";
+import { globToRegExp } from "@mark1russell7/files/glob";
+import { withoutEndSlash } from "@mark1russell7/files/url-path";
 import { parse as parseYaml, parseAllDocuments } from "yaml";
 import { DEP_TYPES } from "./types.ts";
 import type { Manifest, Resolved, SpecKind } from "./types.ts";
@@ -39,21 +40,11 @@ export function parseSpec(name: string, spec: string): ParsedSpec {
 
 /** This function removes a `./` at the start of a workspace glob and each `/` at its end. */
 function cleanGlob(glob: string): string {
-  return withoutEndSlashes(glob.startsWith("./") ? glob.slice(2) : glob);
+  return withoutEndSlash(glob.startsWith("./") ? glob.slice(2) : glob);
 }
 
 /**
- * This function removes each `/` at the end of a text. A loop removes them: the expression /\/+$/ backtracks in
- * polynomial time on a long run of slashes (CodeQL js/polynomial-redos).
- */
-export function withoutEndSlashes(text: string): string {
-  let end = text.length;
-  while (end > 0 && text.charAt(end - 1) === "/") end -= 1;
-  return text.slice(0, end);
-}
-
-/**
- * This function gives a regular expression for a workspace glob, with `globToRegExp` of `@mark1russell7/conventions`.
+ * This function gives a regular expression for a workspace glob, with `globToRegExp` of `@mark1russell7/files`.
  * As in pnpm, `a/**` also names `a`, `**` matches zero or more segments, and `{a,b}` matches one of its parts.
  */
 const workspacePattern = (glob: string): RegExp => globToRegExp(cleanGlob(glob));

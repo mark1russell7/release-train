@@ -234,6 +234,22 @@ function changedLines(diff: readonly DiffLine[]): RealLine[] {
   return lines;
 }
 
+/**
+ * This function gives the number of each line of `after` that `before` does not have. Each line of `before` counts for one
+ * equal line. The place of a line has no effect. A line diff is wrong here, because the form changes many lines of a large
+ * report. Above its limit of changes, `diffLines` replaces the whole text.
+ */
+function newLines(before: readonly string[], after: readonly string[]): number[] {
+  const left = new Map<string, number>();
+  for (const line of before) left.set(line, (left.get(line) ?? 0) + 1);
+  return after.flatMap((line, at) => {
+    const count = left.get(line) ?? 0;
+    if (count === 0) return [at + 1];
+    left.set(line, count - 1);
+    return [];
+  });
+}
+
 /** This function gives the changes of the ambient declarations. `classifyReports` does not read them, because a label can have spaces. */
 function ambientChanges(base: ReportParts, head: ReportParts): ReportChange[] {
   const groupsOf = (parts: ReportParts): Map<string, { subpath: string; name: string; text: string }> =>
@@ -292,8 +308,7 @@ export function compareReports(before: string, after: string): ReportComparison 
   const linesOf = (text: string): string[] => text.replace(/\r\n/g, "\n").split("\n");
   const realLines = changedLines(diffLines(linesOf(base), linesOf(head)));
   const realAdded = new Set(realLines.filter((line) => line.sign === "+").map((line) => line.line));
-  const raw = changedLines(diffLines(linesOf(before), linesOf(after)));
-  const formLines = raw.filter((line) => line.sign === "+" && !realAdded.has(line.line)).map((line) => line.line);
+  const formLines = newLines(linesOf(before), linesOf(after)).filter((line) => !realAdded.has(line));
   const changes: ReportChange[] = [...classifyReports(base, head).map(({ change, subpath, name }) => ({ change, subpath, name })), ...ambientChanges(partsOf(base), partsOf(head))];
   // A line outside the names is a change too, for example a file of an entry with no declarations
   if (changes.length === 0 && realLines.length > 0) changes.push({ change: "changed", subpath: "", name: "" });

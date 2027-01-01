@@ -41,9 +41,9 @@ describe("the ranges of a package", () => {
   it("gives a row for a peer range that excludes the newest MINOR", () => {
     const r = report([CORE, withRange("^0.11.1")]);
     expect(r.rows).toEqual([
-      { repo: "user-repo", private: false, path: "", name: "@ex/user", dep: "@ex/core", type: "peerDependencies", range: "^0.11.1", source: "main", latest: "0.12.0", step: "minor", app: false, repair: null, over: false, held: null },
+      { repo: "user-repo", private: false, path: "", name: "@ex/user", dep: "@ex/core", type: "peerDependencies", range: "^0.11.1", source: "main", latest: "0.12.0", step: "minor", missing: "unknown", app: false, repair: null, over: false, held: null },
     ]);
-    expect(rangesSummary(r)).toContain("| @ex/user | user-repo | @ex/core | peerDependencies | ^0.11.1 | 0.12.0 | minor | none | no repair |");
+    expect(rangesSummary(r)).toContain("| @ex/user | user-repo | @ex/core | peerDependencies | ^0.11.1 | 0.12.0 | minor | unknown | none | no repair |");
   });
 
   it("gives no row for a peer range that also accepts the newest MINOR", () => {
@@ -131,7 +131,7 @@ describe("a repair that an app misses", () => {
     ]);
     expect(rangesOver(r)).toBe(true);
     expect(rangesSummary(r)).toContain("The gate fails: 1 range misses a repair that is older than 3 days.");
-    expect(rangesSummary(r)).toContain("| app | app-repo | @ex/kit | dependencies | ^0.74.1 | 0.75.1 | minor | 0.75.1, 4 days | over |");
+    expect(rangesSummary(r)).toContain("| app | app-repo | @ex/kit | dependencies | ^0.74.1 | 0.75.1 | minor | unknown | 0.75.1, 4 days | over |");
   });
 
   it.each([
@@ -369,7 +369,7 @@ describe("the command ranges", () => {
       expect(await run(a, apps)).toBe(1);
       const text = out.join("");
       expect(text).toContain("The gate fails: 1 range misses a repair that is older than 3 days.");
-      expect(text).toContain(`| no name | ${hashName("app-repo", "example-key")} | private | dependencies | private | private | minor | private, 4 days | over |`);
+      expect(text).toContain(`| no name | ${hashName("app-repo", "example-key")} | private | dependencies | private | private | minor | unknown | private, 4 days | over |`);
       for (const word of ["app-repo", "0.74.1", "@ex/kit"]) expect(text).not.toContain(word);
       expect(await run(a, [...apps, "--holds", file("holds.json", hold({ repo: hashName("app-repo", "example-key") }))])).toBe(0);
       // A run that shows the names reads the same hold.
