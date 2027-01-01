@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { apiLevel, changesetBumps, checkBump } from "@mark1russell7/api-report";
 import type { Bump } from "@mark1russell7/api-report";
@@ -11,7 +11,8 @@ import { changesetText } from "./release.ts";
 import { compareReports } from "./report-form.ts";
 import type { RealLine, ReportChange } from "./report-form.ts";
 import { API_REPORT_PACKAGE, API_SCRIPT, errorLines, readScripts, referencePages, reportFile, reportSteps, tail } from "./report-steps.ts";
-import { DEP_TYPES } from "./types.ts";
+import type { ReportStep } from "./report-steps.ts";
+import { DEP_TYPES, UPDATE_SCRIPT } from "./types.ts";
 import type { DepType, LockKind, Resolved } from "./types.ts";
 import { changesetName, CREDENTIAL_NAME, lockChanges, startCommand } from "./workspace.ts";
 import type { RunFn } from "./workspace.ts";
@@ -88,7 +89,12 @@ export interface ReportMove {
   readonly findings: readonly ReportFinding[];
   /** The change note that the move wrote. Null: the repository has no Changesets, or the move did not come so far. */
   readonly note: { readonly file: string; readonly kind: "empty" | "named" } | null;
-  /** The tracked files that the build changed. The move restored each one, because it changes no code. */
+  /**
+   * The files that the root script `release-train:update` changed or made. The train starts this script after each update, and
+   * CI can hold its files to the installed version. So the move keeps them.
+   */
+  readonly updated: readonly string[];
+  /** The files that the build changed: tracked files and files of the update script. The move restored each one, because it changes no code. */
   readonly restored: readonly string[];
   /** The `package.json` files of no package of the lockfile that name api-report, for example of a test. The move does not change them. */
   readonly outside: readonly string[];
@@ -197,7 +203,8 @@ function noteText(findings: readonly ReportFinding[]): string {
 /**
  * This function moves one checkout to a new version of api-report. It writes the range, the lockfile, each report and the
  * change note, and then it runs the check. It changes no code: a tracked file that the build changes goes back to its text.
- * It makes no commit. After a failed step the checkout keeps its changes, so a person can see them.
+ * Only the root script `release-train:update` of the repository can write other files, and the result names them. It makes no
+ * commit. After a failed step the checkout keeps its changes, so a person can see them.
  */
 export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps = {}): Promise<ReportMove> {
   const { dir, range } = input;
@@ -222,8 +229,8 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       }
     });
   };
-  const state = { manager: null as string | null, ranges: [] as MovedRange[], from: [] as string[], to: [] as string[], otherLocks: [] as ReportMove["otherLocks"], reports: [] as MovedReport[], findings: [] as ReportFinding[], note: null as ReportMove["note"], restored: [] as string[], outside: [] as string[], left: [] as string[] };
-  const result = (status: ReportMove["status"], reason: string | null = null, step: string | null = null): ReportMove => ({ status, reason, step, manager: state.manager, ranges: state.ranges, locked: { from: state.from, to: state.to }, otherLocks: state.otherLocks, reports: state.reports, findings: state.findings, note: state.note, restored: state.restored, outside: state.outside, left: state.left });
+  const state = { manager: null as string | null, ranges: [] as MovedRange[], from: [] as string[], to: [] as string[], otherLocks: [] as ReportMove["otherLocks"], reports: [] as MovedReport[], findings: [] as ReportFinding[], note: null as ReportMove["note"], updated: [] as string[], restored: [] as string[], outside: [] as string[], left: [] as string[] };
+  const result = (status: ReportMove["status"], reason: string | null = null, step: string | null = null): ReportMove => ({ status, reason, step, manager: state.manager, ranges: state.ranges, locked: { from: state.from, to: state.to }, otherLocks: state.otherLocks, reports: state.reports, findings: state.findings, note: state.note, updated: state.updated, restored: state.restored, outside: state.outside, left: state.left });
 
   try {
     const root = join(dir, "package.json");
@@ -280,23 +287,43 @@ export async function moveReports(input: ReportMoveInput, deps: ReportMoveDeps =
       writeFileSync(join(dir, file), text);
       state.ranges.push(...items);
     }
+    const pages = referencePages(root);
+    const own = (file: string): boolean => moves.has(file) || file === lockfile || isReport(file) || pages.has(file);
+    const dirty = async (): Promise<string[]> => [...linesOf(await run("git", ["diff", "--name-only"])), ...linesOf(await run("git", ["ls-files", "--others", "--exclude-standard"]))];
     const steps = reportSteps(dir, { lockKind: kind }, reports);
-    for (const [cmd, args] of steps) {
+    const take = async ([cmd, args]: ReportStep): Promise<void> => {
       log(`${cmd} ${args.join(" ")}`);
       await run(cmd, args);
+    };
+    /** This function gives the bytes of a file, or null when the file is not there. */
+    const bytesOf = (file: string): Buffer | null => (existsSync(join(dir, file)) ? readFileSync(join(dir, file)) : null);
+    // The update script needs the install (the first two steps), and the build needs the files of the script
+    for (const step of steps.slice(0, 2)) await take(step);
+    if (typeof readScripts(root)?.[UPDATE_SCRIPT] === "string") {
+      const known = new Set(await dirty());
+      await take([kind, ["run", UPDATE_SCRIPT]]);
+      state.updated = (await dirty()).filter((file) => !known.has(file) && !own(file));
     }
+    const wrote = new Map(state.updated.map((file) => [file, bytesOf(file)]));
+    for (const step of steps.slice(2)) await take(step);
     const after = resolvedOf(kind, readFileSync(join(dir, lockfile), "utf8"));
     state.to = lockedReports(after);
     state.otherLocks = lockChanges(before, after, new Set()).filter((change) => change.dep !== API_REPORT_PACKAGE).map(({ path, dep, from, to }) => ({ path, dep, from, to }));
 
-    // Only the ranges, the lockfile, the reports and the pages of the reports stay changed
-    const pages = referencePages(root);
-    const own = (file: string): boolean => moves.has(file) || file === lockfile || isReport(file) || pages.has(file);
+    // Only the ranges, the lockfile, the reports, the pages of the reports and the files of the update script stay changed
     const changed = linesOf(await run("git", ["diff", "--name-only"]));
     const added = linesOf(await run("git", ["ls-files", "--others", "--exclude-standard"]));
-    state.restored = changed.filter((file) => !own(file));
+    state.restored = changed.filter((file) => !own(file) && !wrote.has(file));
     if (state.restored.length > 0) await run("git", ["checkout", "--quiet", "--", ...state.restored]);
-    state.left = added.filter((file) => !own(file));
+    // A file of the update script goes back to the text of the script, and not to the text of the commit
+    for (const [file, bytes] of wrote) {
+      const now = bytesOf(file);
+      if (bytes === null ? now === null : now?.equals(bytes) === true) continue;
+      if (bytes === null) rmSync(join(dir, file));
+      else writeFileSync(join(dir, file), bytes);
+      state.restored.push(file);
+    }
+    state.left = added.filter((file) => !own(file) && !wrote.has(file));
 
     const notes = pendingNotes(dir);
     const pending = changesetBumps(notes ?? []);
@@ -360,6 +387,7 @@ export function reportMoveSummary(move: ReportMove): string {
     lines.push("", move.note === null ? "The repository has no Changesets, so the move wrote no change note." : `The change note is \`${move.note.file}\` (${move.note.kind}).`);
   }
   if (move.otherLocks.length > 0) lines.push("", `Other locked versions changed: ${move.otherLocks.map(({ path, dep, from, to }) => `${dep} ${from ?? "none"} to ${to ?? "none"} in ${path || "."}`).join(", ")}.`);
+  if (move.updated.length > 0) lines.push("", `The script ${UPDATE_SCRIPT} of the repository wrote these files: ${move.updated.map((file) => `\`${file}\``).join(", ")}. Read them before the commit.`);
   if (move.restored.length > 0) lines.push("", `The build changed these files, and the move restored them: ${move.restored.map((file) => `\`${file}\``).join(", ")}.`);
   if (move.outside.length > 0) lines.push("", `These files are of no package of the lockfile, and the move did not change them: ${move.outside.map((file) => `\`${file}\``).join(", ")}.`);
   if (move.left.length > 0) lines.push("", `The build made these files, and git does not ignore them: ${move.left.map((file) => `\`${file}\``).join(", ")}.`);
