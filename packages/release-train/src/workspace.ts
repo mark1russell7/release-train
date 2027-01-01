@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import semver from "semver";
 import { addChangelogSection, changesetText, decideBump, decisionBreaks, setManifestVersion, typedFiles } from "./release.ts";
+import { API_REPORT_PACKAGE, API_SCRIPT, errorLines, readScripts, referencePages, reportBuildSteps, reportFile, reportSteps, tail } from "./report-steps.ts";
 import { ageExcludeAdd, ageRuleEdit, globMatch, ownScopes } from "./settings.ts";
 import type { LockChange, ReleaseDone, RepoUpdate, UpdateResult, Updater, YoungItem } from "./apply.ts";
 import type { FetchFn } from "./collect.ts";
@@ -27,7 +28,7 @@ import { parseNpmLock, parsePnpmLock } from "./parse.ts";
 import { SYNC_BRANCH, syncCommitMessage, syncRepo, workflowsRefused } from "./sync.ts";
 import type { RepoFiles, SyncJob, SyncPush, SyncResult, SyncUpdater } from "./sync.ts";
 import { UPDATE_SCRIPT, manifestKey, type LockKind, type Resolved } from "./types.ts";
-import { FIX_TEXT, fixCommitMessage, fixFingerprint, fixTrailer, parseFixMarks, patchTarget } from "./version-fix.ts";
+import { FIX_TEXT, REPORT_LEFT, fixCommitMessage, fixFingerprint, fixTrailer, parseFixMarks, patchTarget, onlyGeneratedNames } from "./version-fix.ts";
 import type { FixDone, FixJob, FixMark, FixResult, VersionFixer } from "./version-fix.ts";
 
 /** The result of one command. */
@@ -40,7 +41,8 @@ export interface RunResult {
 /** The function that starts one command. Tests give a mock. */
 export type RunFn = (cmd: string, args: readonly string[], opts: { cwd: string; env: NodeJS.ProcessEnv }) => Promise<RunResult>;
 
-const runCommand: RunFn = (cmd, args, opts) =>
+/** This function starts one command with no shell on Linux, and waits for its end. The limit of its time is 15 minutes. */
+export const startCommand: RunFn = (cmd, args, opts) =>
   new Promise((resolve) => {
     execFile(
       cmd,
@@ -193,9 +195,7 @@ function readText(file: string): string {
 export const CONVENTIONS = "@mark1russell7/conventions";
 export const FIX_SINCE = "0.8.2";
 
-/** The root script that checks the API reports, and the report of a package when the repository names no other file. */
-export const API_SCRIPT = "check:api";
-
+export { API_REPORT, API_REPORT_PACKAGE, API_SCRIPT, apiReportUpdateArgs, reportBuildArgs } from "./report-steps.ts";
 export { UPDATE_SCRIPT } from "./types.ts";
 
 /** The names of the environment variables that no child command gets: tokens, secrets, keys and the settings of the train. */
@@ -269,73 +269,11 @@ export function cloneEnv(env: Readonly<NodeJS.ProcessEnv>, clone: CloneIdentity)
 }
 
 /**
- * This function gives the arguments of `pnpm` that build the packages of the API reports and the packages that they depend
- * on. A package with no report does not build. An example is a site: its build can read the history of git, and the clone of
- * the train has one commit. With no report file, or with a report of the root package, each package builds.
- * @param files - The files of the reports on the default branch, relative to the root of the clone, with `/`.
- * @param report - The path of the report in a package folder, for example `test/api/public-api.txt`.
- */
-export function reportBuildArgs(files: readonly string[], report: string): string[] {
-  const each = ["-r", "--if-present", "run", "build"];
-  const folders = new Set<string>();
-  for (const file of files) {
-    if (!file.endsWith(`/${report}`)) return each;
-    folders.add(file.slice(0, -report.length - 1));
-  }
-  if (folders.size === 0) return each;
-  return ["-r", "--if-present", ...[...folders].sort().flatMap((folder) => ["--filter", `{${folder}}...`]), "run", "build"];
-}
-
-/**
  * This function tells if a child command gets the token of the train. Only `git clone`, `git fetch` and `git push` get it.
  * They start no code of the repository. Each other command, and each package manager, gets no token.
  */
 export function needsGitAuth(cmd: string, args: readonly string[]): boolean {
   return cmd === "git" && (args[0] === "clone" || args[0] === "fetch" || args[0] === "push");
-}
-
-/**
- * This function gives the arguments of `api-report` that write the reports that the script `check:api` compares.
- * A script `api-report check <folders and options>` gives `update` with the same folders and options. With no
- * folder, `api-report` reads the globs of the workspace, and these can leave out the root package. Logger names only
- * `site` in its workspace, and its script is `api-report check .`. For any other form, the function gives `update`.
- */
-export function apiReportUpdateArgs(script: string | undefined): string[] {
-  const match = /^\s*api-report\s+check((?:\s+[\w./@:=*!-]+)*)\s*$/.exec(script ?? "");
-  if (match === null) return ["update"];
-  return ["update", ...(match[1] ?? "").trim().split(/\s+/).filter((part) => part !== "")];
-}
-export const API_REPORT = "test/api/public-api.txt";
-/** The package of the reports. A new version can change the form of each report. */
-export const API_REPORT_PACKAGE = "@mark1russell7/api-report";
-
-function tail(s: string, n = 800): string {
-  const t = s.trim();
-  return t.length > n ? `...${t.slice(-n)}` : t;
-}
-
-/**
- * This function gives the lines of a tool output that tell a failure. A line that names an error stays. When that
- * line ends with a colon, the indented lines below it stay too, because they hold the reason (`api-report` prints so).
- */
-function errorLines(text: string): string[] {
-  const kept: string[] = [];
-  let heading = false;
-  for (const line of text.split("\n")) {
-    const named = /error/i.test(line);
-    heading = (heading && /^\s+\S/.test(line)) || (named && line.trimEnd().endsWith(":"));
-    if (named || heading) kept.push(line);
-  }
-  return kept;
-}
-
-/** This function reads the scripts of a package.json. It gives undefined when the file has none or does not parse. */
-function readScripts(file: string): Record<string, unknown> | undefined {
-  try {
-    return (JSON.parse(readFileSync(file, "utf8")) as { scripts?: Record<string, unknown> }).scripts;
-  } catch {
-    return undefined;
-  }
 }
 
 /** The lockfiles: the package manager writes them, so the formatter of the repository does not change them. */
@@ -357,7 +295,7 @@ interface FixOutcome {
  * of the train. The token goes to git in the environment, not in a URL.
  */
 export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & VersionFixer {
-  const run = o.run ?? runCommand;
+  const run = o.run ?? startCommand;
   const f: FetchFn = o.fetch ?? ((u, i) => fetch(u, i));
   const registry = o.registry ?? "https://registry.npmjs.org";
   const now = o.now ?? Date.now;
@@ -458,52 +396,6 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
   };
 
   /**
-   * This function starts `conventions fix` of the target version, when the update moves the repository to a version that
-   * has the command. It gives the changed files. A break that stays does not stop the update: CI of the pull request shows it.
-   * The rules read the repository from GITHUB_REPOSITORY, so it names the repository of the clone, not the train (`cloneEnv`).
-   * The rule typed-files reads the tsconfig files with the typescript of the repository, so the packages are installed
-   * first, with no install scripts. The install and the fix get no git credentials: they need none.
-   *
-   * A fix can break the build of a repository that its tests did not know (conventions 0.12.0: TS6059 and TS9037). So
-   * when the repository has a `typecheck` script, the function starts it after the fix. When it fails, the function
-   * starts it again without the fix. When it then passes, the fix caused the failure: the function removes the fix and
-   * gives the files in `reverted`, with the first error lines. Else the failure is not from the fix, and the fix stays.
-   *
-   * A fix can add the script `check:api`. That script fails until the repository has its reports.
-   * So the function writes the first reports in the same commit. It updates the lockfile, builds and starts `api-report update`. When a step
-   * fails, the root `package.json` and the lockfile go back. Thus an update cannot add the script without its reports.
-   * The build follows CI: the root script when the repository has one, else the script of each package.
-   *
-   * An update that moves `api-report` builds only the packages with a report and their dependencies (`reportBuildArgs`).
-   */
-  /**
-   * This function gives the steps that write the API reports: the lockfile, the install, the build as CI does it, and `api-report update`.
-   * With the files of the reports on the default branch, a pnpm build with no root script builds only their packages.
-   */
-  const reportSteps = (dir: string, u: RepoUpdate, reports: readonly string[] = []): readonly (readonly [string, readonly string[]])[] => {
-    const manifest = join(dir, "package.json");
-    const npm = u.lockKind === "npm";
-    const quiet = ["--ignore-scripts", "--no-audit", "--no-fund"];
-    const workspaces = (JSON.parse(readFileSync(manifest, "utf8")) as { workspaces?: unknown }).workspaces !== undefined;
-    const eachBuild: readonly (readonly [string, readonly string[]])[] = npm ? (workspaces ? [["npm", ["run", "build", "--workspaces", "--if-present"]]] : []) : [["pnpm", reportBuildArgs(reports, reportFile(manifest))]];
-    const scripts = readScripts(manifest);
-    const check = scripts?.[API_SCRIPT];
-    const update = apiReportUpdateArgs(typeof check === "string" ? check : undefined);
-    return [
-      npm ? ["npm", ["install", "--package-lock-only", ...quiet]] : ["pnpm", ["install", "--lockfile-only"]],
-      npm ? ["npm", ["ci", ...quiet]] : ["pnpm", ["install", "--frozen-lockfile", "--ignore-scripts"]],
-      ...(typeof scripts?.["build"] === "string" ? [[npm ? "npm" : "pnpm", ["run", "build"]] as const] : eachBuild),
-      npm ? ["npm", ["exec", "--", "api-report", ...update]] : ["pnpm", ["exec", "api-report", ...update]],
-    ];
-  };
-
-  /** This function gives the path of a report inside a package: the file that the repository names, or the default. */
-  const reportFile = (manifest: string): string => {
-    const config = (JSON.parse(readFileSync(manifest, "utf8")) as { apiReport?: { report?: unknown } }).apiReport?.report;
-    return typeof config === "string" ? config.replace(/^\.\//, "") : API_REPORT;
-  };
-
-  /**
    * A new version of `api-report` can change the form of each report, and then `check:api` fails with no change to the API.
    * So an update that moves the tool in a repository with the script writes the reports in the same commit. The default branch
    * passed `check:api` with the old tool, so a difference in the commit comes from the tool. When a step fails, the update
@@ -530,6 +422,65 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
     return { reports: listed.stdout.split("\n").filter(isReport), error: null };
   };
 
+  /**
+   * This function writes the API reports of a clone again, for a version fix. It gives the new text of each report that
+   * changed, and the clone keeps its old files. A report that differs in more than generated names is an API change.
+   * Then the function gives a reason and no text, so the check stays red and a person decides. A reference page comes from
+   * a report, so it goes with the reports.
+   */
+  const renamedReports = async (dir: string, lockKind: LockKind, e: NodeJS.ProcessEnv): Promise<{ texts: Map<string, string>; reason: string | null; error: string | null }> => {
+    const none = { texts: new Map<string, string>(), reason: null, error: null };
+    const manifest = join(dir, "package.json");
+    if (typeof readScripts(manifest)?.[API_SCRIPT] !== "string") return { ...none, reason: `the root package.json has no script ${API_SCRIPT}` };
+    const report = reportFile(manifest);
+    const isReport = (file: string): boolean => file === report || file.endsWith(`/${report}`);
+    const pages = referencePages(manifest);
+    const inGit = await run("git", ["ls-files"], { cwd: dir, env: e });
+    if (inGit.code !== 0) return { ...none, error: `git ls-files failed (exit ${inGit.code}): ${tail(inGit.stderr || inGit.stdout)}` };
+    const tracked = inGit.stdout.split("\n").filter((file) => isReport(file) && existsSync(join(dir, file)));
+    const before = new Map(tracked.map((file) => [file, readFileSync(join(dir, file), "utf8")]));
+    for (const [step, [cmd, args]] of reportBuildSteps(dir, { lockKind }, tracked).entries()) {
+      const result = await run(cmd, [...args], { cwd: dir, env: e });
+      // The install reads npm, so it can pass in a next run. The build and the report give the same result for one head.
+      if (result.code !== 0) return { ...none, [step === 0 ? "error" : "reason"]: `${cmd} ${args.join(" ")} failed (exit ${result.code}): ${tail(errorLines(`${result.stdout}\n${result.stderr}`).slice(0, 5).join("\n") || result.stderr || result.stdout, 500)}` };
+    }
+    const listed = await run("git", ["ls-files", "--modified", "--others", "--exclude-standard"], { cwd: dir, env: e });
+    if (listed.code !== 0) return { ...none, error: `git ls-files --modified failed (exit ${listed.code}): ${tail(listed.stderr || listed.stdout)}` };
+    const changed = new Set(listed.stdout.split("\n"));
+    const texts = new Map<string, string>();
+    for (const file of [...changed].filter(isReport)) {
+      const old = before.get(file);
+      const text = existsSync(join(dir, file)) ? readFileSync(join(dir, file), "utf8") : null;
+      if (old === undefined || text === null || !onlyGeneratedNames(old, text)) return { ...none, reason: `${file} differs in more than generated names, so a person decides` };
+      texts.set(file, text);
+    }
+    if (texts.size === 0) return { ...none, reason: `api-report update changes no report, so ${API_SCRIPT} fails for another reason` };
+    for (const file of pages) if (changed.has(file) && existsSync(join(dir, file))) texts.set(file, readFileSync(join(dir, file), "utf8"));
+    // The build can change other files of git. Only the reports go into the commit.
+    const back = await run("git", ["checkout", "--quiet", "--", "."], { cwd: dir, env: e });
+    if (back.code !== 0) return { ...none, error: `git checkout failed (exit ${back.code}): ${tail(back.stderr || back.stdout)}` };
+    return { ...none, texts };
+  };
+
+  /**
+   * This function starts `conventions fix` of the target version, when the update moves the repository to a version that
+   * has the command. It gives the changed files. A break that stays does not stop the update: CI of the pull request shows it.
+   * The rules read the repository from GITHUB_REPOSITORY, so it names the repository of the clone, not the train (`cloneEnv`).
+   * The rule typed-files reads the tsconfig files with the typescript of the repository, so the packages are installed
+   * first, with no install scripts. The install and the fix get no git credentials: they need none.
+   *
+   * A fix can break the build of a repository that its tests did not know (conventions 0.12.0: TS6059 and TS9037). So
+   * when the repository has a `typecheck` script, the function starts it after the fix. When it fails, the function
+   * starts it again without the fix. When it then passes, the fix caused the failure: the function removes the fix and
+   * gives the files in `reverted`, with the first error lines. Else the failure is not from the fix, and the fix stays.
+   *
+   * A fix can add the script `check:api`. That script fails until the repository has its reports.
+   * So the function writes the first reports in the same commit. It updates the lockfile, builds and starts `api-report update`. When a step
+   * fails, the root `package.json` and the lockfile go back. Thus an update cannot add the script without its reports.
+   * The build follows CI: the root script when the repository has one, else the script of each package.
+   *
+   * An update that moves `api-report` builds only the packages with a report and their dependencies (`reportBuildArgs`).
+   */
   const conventionsFix = async (dir: string, u: RepoUpdate, fixEnv: NodeJS.ProcessEnv, install: () => Promise<void>): Promise<FixOutcome> => {
     const none: FixOutcome = { fixed: [], reverted: [], error: null };
     const to = u.items.find((i) => i.dep === CONVENTIONS)?.to;
@@ -1074,6 +1025,9 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
      * failed check names. A repository with Changesets gets one patch changeset. Another repository gets the PATCH of the
      * version on npm in package.json, and a CHANGELOG section. The function pushes one commit with no force, so a new head of
      * the branch wins. A head with another commit than the CI result gets no change.
+     *
+     * With `report`, the commit also has each API report that differs only in generated names. When a report has another
+     * difference, the function changes nothing: the PATCH alone can be too small for a change of the API.
      */
     async versionFix(job: FixJob): Promise<FixResult> {
       const dir = mkdtempSync(join(o.tmpRoot ?? tmpdir(), "rt-"));
@@ -1122,21 +1076,33 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
           }
           plans.push({ name: need.name, path, from: need.version, to: target.to });
         }
-        if (plans.length === 0) return { status: "no-change", sha: head, done: [], left, error: null };
-        const w = writeFixes(dir, plans, viaChangeset);
+        // A pull request can need only the report. A need with no plan stays for a person, also with a report.
+        if (plans.length === 0 && (job.report !== true || job.needs.length > 0)) return { status: "no-change", sha: head, done: [], left, error: null };
         const lockKind: LockKind = existsSync(join(dir, "pnpm-lock.yaml")) ? "pnpm" : existsSync(join(dir, "package-lock.json")) ? "npm" : "none";
         const e = await scriptEnv(dir, job.repo, job.branch);
+        const again = job.report === true ? await renamedReports(dir, lockKind, e) : null;
+        if (again !== null && again.error !== null) return { status: "failed", sha: null, done: [], left, error: again.error };
+        if (again !== null && again.reason !== null) return { status: "no-change", sha: head, done: [], left: [...left, { name: REPORT_LEFT, reason: again.reason }], error: null };
+        // The reports are in the clone before the version scripts, because such a script can write its version into a report.
+        const reports = [...(again?.texts ?? [])].map(([file, text]) => {
+          writeFileSync(join(dir, file), text);
+          return file;
+        }).sort();
+        const w = writeFixes(dir, plans, viaChangeset);
         const install = installer(dir, { lockKind }, e);
         const hooks = await versionScripts(dir, { lockKind }, w.bumped, e, install);
         if (hooks.error !== null) return { status: "failed", sha: null, done: [], left, error: hooks.error };
         if (hooks.ran.length > 0 && lockKind === "pnpm") await sh("pnpm", ["install", "--lockfile-only"], "pnpm install --lockfile-only");
         if (hooks.ran.length > 0 && lockKind === "npm") await sh("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], "npm install --package-lock-only");
+        // A formatter can change a report, and then the check of the report fails. So the reports keep their text.
+        const written = reports.map((file) => [file, readFileSync(join(dir, file), "utf8")] as const);
         await formatChanged(dir, { lockKind }, w.added, e, install);
+        for (const [file, text] of written) writeFileSync(join(dir, file), text);
         if ((await sh("git", ["status", "--porcelain"], "git status")).stdout.trim() === "") return { status: "no-change", sha: head, done: [], left, error: null };
         await sh("git", ["add", "-u"], "git add");
         if (w.added.length > 0) await sh("git", ["add", "--", ...w.added], "git add");
         const marks = w.done.map((d) => ({ name: d.name, from: d.from, to: d.to }));
-        await sh("git", ["-c", `user.name=${o.author.name}`, "-c", `user.email=${o.author.email}`, "commit", "--quiet", "--no-verify", "-m", fixCommitMessage(marks)], "git commit");
+        await sh("git", ["-c", `user.name=${o.author.name}`, "-c", `user.email=${o.author.email}`, "commit", "--quiet", "--no-verify", "-m", fixCommitMessage(marks, reports)], "git commit");
         const sha = (await sh("git", ["rev-parse", "HEAD"], "git rev-parse")).stdout.trim();
         const pushArgs = ["push", "--quiet", "--no-verify", "origin", `HEAD:refs/heads/${job.branch}`];
         const pushed = await run("git", pushArgs, { cwd: dir, env: envFor("git", pushArgs, job.repo) });
@@ -1145,7 +1111,7 @@ export function gitUpdater(o: GitUpdaterOptions): Updater & SyncUpdater & Versio
           if (/\[rejected\]|non-fast-forward|fetch first/.test(`${pushed.stderr}\n${pushed.stdout}`)) return { status: "moved", sha: null, done: [], left, error: null };
           return { status: "failed", sha: null, done: [], left, error: `git push failed (exit ${pushed.code}): ${tail(pushed.stderr || pushed.stdout)}` };
         }
-        return { status: "pushed", sha, done: w.done, left, error: null };
+        return { status: "pushed", sha, done: w.done, ...(reports.length > 0 ? { reports } : {}), left, error: null };
       } catch (e) {
         return { status: "failed", sha: null, done: [], left, error: e instanceof Error ? e.message : String(e) };
       } finally {

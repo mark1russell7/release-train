@@ -16,6 +16,19 @@ A package is a `package.json` with a name and without `"private": true`. An edge
 
 The prefix of `GH_TOKEN` gives the list of the repositories. An installation token (`ghs_`) reads the list of its installation. The token of the owner reads each repository of the owner. Another token reads the public repositories. A failed read of the list stops the command, because a different list is not a correct answer.
 
+### A failed read
+
+- A read of GitHub gets up to 4 tries. A network error, a 5xx and a rate limit with `retry-after` start a new try. The read of the body is a part of each try.
+- The last error names the method, the path, the count of tries and the cause, for example `fetch failed (ECONNRESET)`.
+- When a read of one repository fails after its tries, the run skips that repository. The log names it with the error. The report and the summary give the count.
+- When more than 3 repositories fail (`MAX_SKIPPED_REPOS`), the run fails and names each one. A run that read no repository also fails.
+- A rate limit and a permission error are not faults of one repository, so they do not skip it.
+- A run with a skip has no complete plan. So it closes no pull request for a missing update, and `--write-db` moves no action to `done`. The state of the skipped repository stays.
+- The plan can have other changes than an open pull request of the train, or no update for it. Then the pull request keeps its changes and waits. The report names it. Only a security update replaces the changes.
+- Such a pull request does not merge in that run, because a release in flight can hold its ranges.
+- The template sync also waits, because the Renovate days need the files of each repository.
+- The gate of the command `lag` fails when a repository has no read, because its lag is not known.
+
 ### Several accounts
 
 The home account (`--owner`) has the template, the npm scope and the GitHub App of the train. Each other account (`--also-owner <account>`, one or more times) has only repositories.
@@ -325,11 +338,17 @@ An update goes first when the train finds a security fix in it, or when a person
 **The train finds the fix.** Each run reads the published advisories of the public packages that its ready updates change. An update is urgent when an advisory covers the version that the repository has, and does not cover the new version.
 
 - The train reads two lists of GitHub: the global list of reviewed advisories, and the published advisories of the repository of each package. Thus a fix goes first from the time when a maintainer publishes the advisory.
-- A request holds only the names of public packages and public repositories.
+- The train also reads the public database of [OSV](https://osv.dev), which has the records of malicious packages too. One batch query gives the ids, and one request gives each record.
+- A request holds only the names of public packages and public repositories. The requests to OSV have no key and no version.
+- The procedure `train.advisories` does the reads. It sends a span, the counts of the reading and a log record.
+- `@mark1russell7/package-id` tells if a range covers a version. The train does not use a range that it cannot read, and the summary counts it.
+- A withdrawn advisory has no effect.
 - A fix with no published advisory is not visible to the train. Publish the advisory in the repository of the package, or name the package.
 - The age rule stays for such an update, because no person named the version.
-- The pull request gives the link of each advisory. The summary gives the count of the updates, and the ids of the advisories of public repositories.
-- A failed read gives a warning, and the update then goes in its usual order.
+- The pull request gives the link of each advisory, its level and the first good version. The summary gives the same facts for public repositories, and only the count for private ones.
+- An advisory that also covers the new version does not make the update urgent. The summary has a line `Still covered` for it.
+- A read that fails, is late or is not complete gives a warning, and the update then goes in its usual order. The read of OSV ends after 30 seconds at most.
+- A name of a person wins: the update is then urgent also when no advisory asks for it.
 - A run that stops at the rate budget reads no advisories. The next run finds the fix.
 
 **A person names the package.** Use it for a fix with no advisory. A run from the schedule or from a `released` event has no urgent names of a person.
@@ -466,6 +485,114 @@ A release can wait on purpose. Without a hold, the gate then stays red, and a ne
 - `lag-flip.ts` is the flip test. In one job, a new package over the limit fails while another is held. A date in the past fails, and a held row alone passes. A hold 3 days before its date passes with a warning. The workflows `lag.yml` and `lag-holds.yml` start it.
 - `--from-report <file>` reads a saved report in place of the repositories, and `--now <time>` sets the time of the run. The flip test uses both.
 
+### Ranges that exclude the newest version
+
+A user gets a new version only when the range of the dependency accepts it. Before 1.0.0, a new MINOR is outside each caret range. So `^0.11.1` does not accept 0.12.0, and `^0.11.1 || ^0.12.0` accepts it.
+
+```sh
+node packages/release-train/src/bin.ts ranges
+node packages/release-train/src/bin.ts ranges --apps range-apps.json --holds range-holds.json --gate --out ranges.json
+```
+
+The command reads the `package.json` files on GitHub and the versions on npm. It makes no write.
+
+- It lists each peer range and each dev range that excludes the newest version. A row names the package, the range and that version.
+- `--apps <file>` gives the app list. The command then reads the normal dependencies of each app too, because no release of a package moves them.
+- A repair is a version with a PATCH above 0, for example 0.75.1. A version with the PATCH 0, for example 0.75.0, is also a repair when its change notes have a patch entry.
+- The row gives the oldest repair that the range misses, and its age since the publish. The oldest repair is the first row.
+- The column "It misses" tells what the missed versions hold: only repairs, a feature or a break. The command reads it from the `CHANGELOG.md` of the package. A version with no change notes gives "unknown".
+- Before 1.0.0, a minor entry is a break. A feature is then a patch entry, so the notes cannot tell it from a repair.
+- A repair older than 3 days fails the gate (`REPAIR_LIMIT_DAYS`). A new MINOR with no repair gives a row, and it does not fail the gate.
+- `--holds <file>` gives the reason of a range that stays. A held row does not fail the gate, and the report shows its reason, its link and its last day.
+- The step of a row tells if the range misses a new MAJOR, a new MINOR or only a PATCH.
+- A `workspace:` specifier has no range in the repository. The command then reads the peer range of the latest published version, and the row has the note "on npm".
+- An exact range with a reason in `releaseTrain.keep` goes to the list "Kept on purpose". A commit on GitHub or a dist-tag goes to the list "Specifiers with no range".
+- `--gate` gives the exit code 1 for a repair over the limit with no hold, and for a fault of the holds.
+- It also gives this code when the run cannot read a part: a package on npm, a repository, an account or an app. A `package.json` that does not parse and lost change notes are such parts too. A run that compares no range fails too.
+- `--kept <file>` keeps the answers of GitHub and npm for the next run, with a seal from `RELEASE_TRAIN_KEPT_KEY`. The next run then reads only what changed.
+- `--max-requests <n>` is the most requests of the run, to GitHub and npm together. The default is 4,000. A run over the limit stops with the exit code 1 and no report.
+- `--rate-need`, `--rate-part` and `--rate-wait` work as in the command `apply`, but the default need is 0. The run then waits only for a spent rate limit.
+- The output and the log show each private repository only as a hash. `--show-private` shows the names, so a run with it stays on a local computer.
+- `--public-only`, `--json`, `--out <file>` and `--now <time>` work as in the command `lag`.
+
+The file `range-apps.json` lists the apps. Each entry has a `repo` and an optional `path`. The text `*` means each repository of the run, so the public file names no private app. An entry with no `path` means each `package.json` of the repository that is not on npm.
+
+```json
+{ "apps": [{ "repo": "*" }, { "repo": "name", "path": "packages/site" }] }
+```
+
+The file `range-holds.json` has the format of `lag-holds.json`, and each hold needs the field `repo`. The two files are apart, because a hold with `repo` in `lag-holds.json` also stops the updates of the train. For a private repository, write the hash that the report shows. A local run matches this hash only with the same `RELEASE_TRAIN_HASH_KEY`. The `ruling` is the link to the open item with the reason.
+
+The command is the command line of the procedure `train.ranges` (`ranges-procedure.ts`). Its input and its output are data with a schema. Each call makes a span, a log record and the histogram `release_train.procedure.duration` through the API of OpenTelemetry. The gauge `release_train.ranges` has the count of the ranges by state. The gauge `release_train.ranges.missed` has the count by what they miss. The gauge `release_train.ranges.oldest_repair` has the highest age in days. The command starts no SDK, so it sends nothing by itself.
+
+### The move of api-report
+
+The shared CI has a step that compares the version bump of a pull request with its API change. The step starts `api-report semver`, and api-report has this command since 0.7.0. A new version also writes each report in a new form. So a raise of the range alone fails the check of the reports.
+
+```sh
+node packages/release-train/src/bin.ts report-list
+node packages/release-train/src/bin.ts report-move --dir ../some-checkout
+```
+
+`report-list` reads the lockfile of each repository on its default branch. It lists each repository with a version below 0.7.0. The table also tells what the step does at the pinned commit of the shared CI:
+
+- `fails`: the step fails from the day in the table. The step reads only the exit code of an old api-report.
+- `notice`: the step gives a notice and no check.
+- `skipped`: the repository gives the shared CI a list of scripts with no `check:api`, so the step does not start. A new api-report does not change that.
+- `absent`: the pinned commit has no such step.
+
+`--gate` gives the exit code 1 for an open repository and for a repository with no read. The options `--public-only`, `--also-owner`, `--show-private`, `--json` and `--out <file>` work as in the command `ranges`.
+
+`report-move` moves one checkout with no changes. It makes no commit. It changes no code of a package, but the script of step 3 can:
+
+1. It writes the range `^0.7.3` in each `package.json` that names api-report. `--to <range>` gives another range.
+2. It updates the lockfile with the version of pnpm or npm that the repository names. Another version stops the move.
+3. It starts the root script `release-train:update` after the install, when the repository has one. The train starts the same script. The move keeps the files of the script and names each one, and a failure of the script stops the move.
+4. It builds the packages and writes the reports, with the steps that the train uses for an update of api-report.
+5. It restores each tracked file that the build changed, and it names each one.
+6. It writes an empty changeset when no public API changes. A repository with no Changesets gets no note.
+7. It runs the script `check:api`, as CI does. With no such script, it runs `api-report check`.
+
+The command then compares each old report with its new report. It writes the old report in the new form first. A line that is then equal changed only by the form. White space outside a string is a part of the form, because a new comment in the source leaves a space in the report. Each other line is a real change of the public API.
+
+The table gives two counts for each report. The lines of the form are the new lines that the old report does not have. A real change stays in its own column, also when a line only moves.
+
+A real change with no changeset, or with a bump that is too small, is a finding. The output names the package, its version and the needed bump. A finding and a failed step give the exit code 1. After a failed step, the checkout keeps its changes.
+
+The command does not move these repositories. The output gives the reason, and the checkout stays as it was:
+
+- the repository of api-report itself
+- a repository with a specifier that is no version range, for example `catalog:`
+- a repository whose root `package.json` does not name api-report, or does not name the version of its package manager
+
+The pull request of the move changes the key of each export. The step of the version bump reads that as a break, so the step warns before its day and fails from it. Merge each move before that day.
+
+The commands are the command lines of the procedures `train.reports.move` and `train.reports.list` (`reports-procedure.ts`). Each call makes a span, the histogram `release_train.procedure.duration` and log records in its trace. A move makes one span for each command, and it counts the moves by status and the findings. A list gives the gauge `release_train.report_repositories` for each state.
+
+### The weekly measure
+
+The function `trainWeek` tells if the packages stay current. It takes the open and the merged pull requests of the train, and it reads no clock. It gives these numbers:
+
+- The count of the open pull requests, their median age and their maximum age. `overLimit` counts each one older than 2 days.
+- The count of the repositories with an open pull request.
+- The count of the merges in the week, and the median time from the opening to the merge.
+
+An age is null, not 0, when no pull request gives one. `mergedComplete` is false when the search did not give each merge. The function `trainWeekDue` tells if the last measure is a week old.
+
+The command `week` reads the pull requests and gives the measure:
+
+```sh
+node packages/release-train/src/bin.ts week --json
+```
+
+- `measureTrainWeek` takes the two reads as parameters, so a test or a different source needs no GitHub. `searchTrainPrs` is the read through the search of GitHub.
+- The search gives at most 1000 pull requests. `openComplete` and `mergedComplete` are false when there are more.
+- A failed read gives the exit code 1 and no numbers. A different account with no token does the same, except with `--public-only`.
+- The measure is for the time of the call. A search gives no past state, so the option `--now` gives the exit code 1.
+- The options `--also-owner`, `--public-only`, `--json` and `--out <file>` work as in the command `ranges`. The measure has no name of a repository.
+
+The command is the command line of the procedure `train.week` (`week-procedure.ts`). Each call makes a span with one child span for each read, and one log record. The gauges are `release_train.week.pull_requests`, `release_train.week.repositories_behind`, `release_train.week.age` and `release_train.week.merge_time`.
+
 ## The gate of a move
 
 A package can move to another repository with its npm name. The command `move-check` examines the release after the move against the last release before it.
@@ -502,6 +629,12 @@ The template sync keeps the files from the repository `template` current in each
   - The gate reads each called shared workflow at the new commit, with its nested calls. It compares the `permissions` of each called job with the `permissions` of the caller job, or else of the caller workflow. `write` covers `read`, and `read-all` and `write-all` set each scope. A called job with no `permissions` gets the block of its file, or asks for nothing.
   - When one called job asks for more, no pin of the repository moves. The rule is held, and each gap goes under "Needs a hand" with the caller job, the called workflow and the missing scopes. The cause of the hold is `permissions`, and an open sync pull request with only these pins closes.
   - A caller with no `permissions` gets the default of the repository, which the train does not read. The gate does not examine such a call. An action (`.github/actions/`) has no permissions.
+- `private-names-secret`: each job of a public repository that calls `reusable-ci.yml` passes the secret `CONVENTIONS_PRIVATE_NAMES` (`src/caller-secret.ts`). Without the line, the step `Private names of the change` of the shared CI has no list, and it examines nothing.
+  - A job with no `secrets` gets the block after its `uses` line. A job with a block gets one more line at the end of the block. Each other line of the file stays.
+  - A job that passes the secret, by name or with `secrets: inherit`, does not change.
+  - GitHub refuses a call that passes a secret which the called workflow does not declare. So the rule reads `reusable-ci.yml` at the pinned commit. With an old pin, the line comes in the same pull request as the move of the pin. When the pin does not move, the line waits too, and "Changes that wait" names the job and the old pin.
+  - A form that the rule cannot change safely goes under "Needs a hand". Examples are `secrets: {}`, and a file that starts only as a called workflow: its own caller must pass the secret too.
+  - The rule reads and writes only the name of the secret. The owner sets its value in each repository. With no value, the step shows "no read" and passes.
 - `setup-pnpm`: each step `pnpm/action-setup` in `.github/workflows/` becomes the shared action `setup-pnpm` of the template, at the commit of the pins (`src/setup-pnpm.ts`). The shared action starts the pnpm that it installs, and it tries one more time.
   - The rule deletes `run_install: false`, and a `version` that agrees with the field `packageManager`. It renames `package_json_file` to `package-json-file`.
   - A step that the rule cannot change safely stays and goes under "Needs a hand". Examples are another input, a `version` that does not agree, a step before the checkout, and a step in a composite action.
@@ -543,7 +676,7 @@ The workflow also keeps the answers of the GitHub API from one run to the next i
 
 The rules do not change the repository `template`. Each repository gets one branch `release-train/template` and one pull request with the label `release-train`, apart from the update pull request. The body tells each change and its reason, the changes that wait, and the problems that need a hand. The fingerprint in the body stops a push when the changes are the same. It covers the text of each change, the content of each written file and each removed path. Thus a new content, for example from a fix of the train, gives a new build of the open pull request. CI, the label `release-train:blocked`, the merge on green and the close follow the rules of the update pull request.
 
-GitHub refuses a change to a workflow file from an App without the permission Workflows: write. Until the App has this permission, the rules `pins` and `release-scripts` wait. The rule `retired` also waits when it deletes a workflow. The pull request and the summary tell "The change waits for the Workflows permission of the App." The other rules work. The run does not fail.
+GitHub refuses a change to a workflow file from an App without the permission Workflows: write. Until the App has this permission, the rules `pins`, `private-names-secret` and `release-scripts` wait. The rule `retired` also waits when it deletes a workflow. The pull request and the summary tell "The change waits for the Workflows permission of the App." The other rules work. The run does not fail.
 
 - `--no-sync` turns off the template sync.
 - `--state <file>` reads the state of the train at the start of the run and writes it at the end.
@@ -562,6 +695,10 @@ node packages/release-train/src/bin.ts version-fix --owner <owner> --author "<na
 - The command reads the open pull requests of each repository of the token. It acts only on the Renovate groups `npm-patch`, `npm-minor`, `npm-dev-minor` and `lock-file-maintenance`, and on an update of the train that is not a breaking adoption. A 0.x minor update, a major update, the template sync and a pull request of a person stay as they are.
 - It acts only when CI of the head is complete. Each failed check must give the message of the release check or of the changeset check, or only the results of other jobs. When the annotations of a job give only its last line, the command reads the log of the job. Each other error stops the fix.
 - A repository with `.changeset/config.json` gets one patch changeset. Another repository gets the PATCH of the version on npm in `package.json`, and a section in `CHANGELOG.md` when the file exists. The `version` script of the package starts, as for a release of the cascade. The command refuses a PATCH that npm has, or a PATCH that is not greater than the `latest` version on npm.
+- On the branch `renovate/lock-file-maintenance`, a failed `check:api` does not stop the fix. The command builds the packages and writes the API report again with `api-report update`. The report goes into the commit of the PATCH, with each reference page of `apiReport.pages`.
+- The report goes into the commit only when it differs in generated names, for example `Rect` and `Rect$1` (`onlyGeneratedNames`). Each report must declare its form of the name, or the two forms must have a number. Each old name must have one new name in the full file. A removed export, a new export or a changed declaration is a change of the API. Then the command commits nothing, also no PATCH, and the check stays red for a person.
+- A failed build and a failed `api-report update` also stay for a person. A failed install does not, and the next run tries it again.
+- A comment on the pull request tells the cause and names the head. The next run reads the comment and does not build that head again. To start the build again, remove the comment.
 - The fix is one commit of the App on the head branch, pushed with no force. Its message has one trailer line for each package (`Release-Train-Version-Fix:`). A second run reads the trailers in the commits of the pull request and does not raise a version two times. When the head has a new commit, the command does nothing.
 - When the train builds its branch again, the update keeps each fix of the head commit. It keeps a version while the default branch has the old version and npm does not have the new one. Thus the next run does not push the branch back without the fix. The body of the pull request shows the fix under "Version fix".
 - The command writes one log line for each open pull request. It gives a private repository only as a hash, with no package name and no detail.

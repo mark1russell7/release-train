@@ -1,0 +1,78 @@
+# The public API of @ex/generated
+#
+# The names of each entry of the exports field, and the declaration of each name, without comments
+# and private members. The command `api-report check` compares this file with the built .d.ts files.
+# To accept a change of the API, start the build, then `api-report update`, and review the diff.
+
+## . (dist/index.d.mts): names
+
+Alpha: dist/index.d.mts#Alpha
+type Beta: dist/core.chunk2.d.mts#Beta
+parse: a-parser#parse (external)
+renamedOne: dist/core.chunk.d.mts#Gamma
+tools: dist/tools.d.mts#* (namespace)
+tools.grid: dist/tools.d.mts#grid
+ambient: dist/core.chunk.d.mts#declare global
+ambient: dist/core.chunk2.d.mts#declare global
+ambient: dist/index.d.mts#declare global
+ambient: dist/tools.d.mts#declare module "#own"
+
+## ./svg (dist/svg.d.mts): names
+
+alpha: dist/svg.d.mts#alpha
+tools: dist/tools.d.mts#* (namespace)
+tools.grid: dist/tools.d.mts#grid
+zeta: dist/core.chunk2.d.mts#Beta
+ambient: dist/core.chunk.d.mts#declare global
+ambient: dist/core.chunk2.d.mts#declare global
+ambient: dist/svg.d.mts#declare module "a b"
+ambient: dist/tools.d.mts#declare module "#own"
+
+## bin: 1 commands
+
+generated: ./dist/cli.mjs
+
+## Declarations
+
+### dist/core.chunk.d.mts#Gamma
+declare const Gamma: 0xff | import("./core.chunk2.mjs").Seed;
+
+### dist/core.chunk.d.mts#declare global
+declare global {
+  interface Theme {}
+}
+
+### dist/core.chunk2.d.mts#Beta
+type Beta = 0x1f | "0x1f";
+
+### dist/core.chunk2.d.mts#declare global
+declare global {
+  interface Window {}
+}
+
+### dist/index.d.mts#Alpha
+interface Alpha {
+  readonly value: 0x93af17d | import("./core.chunk2.mjs").Seed;
+}
+
+### dist/index.d.mts#declare global
+declare global {
+  interface Theme {}
+}
+
+### dist/svg.d.mts#alpha
+declare function alpha(input: string): string;
+declare function alpha(input: 3 | "0x1f"): number;
+
+### dist/svg.d.mts#declare module "a b"
+declare module "a b" {
+  interface Extra {}
+}
+
+### dist/tools.d.mts#declare module "#own"
+declare module "#own" {
+  interface Extra {}
+}
+
+### dist/tools.d.mts#grid
+declare function grid(input: 0x1000 | "0x1f"): void;

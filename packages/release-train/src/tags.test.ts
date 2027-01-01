@@ -582,6 +582,11 @@ describe("the output", () => {
     expect(text).not.toContain(" x\n");
   });
 
+  it("tells how many repositories had no read", () => {
+    expect(tagsSummary({ ...report, skipped: 1 })).toContain("No read: the reads of 1 repository failed, so the versions of it are not in this report.");
+    expect(tagsSummary(report)).not.toContain("No read");
+  });
+
   it("tells that a run with write made changes", () => {
     expect(tagsSummary({ ...report, write: true })).toContain("(write)");
   });

@@ -8,6 +8,7 @@ import { escapeRegExp as escapeRe } from "@mark1russell7/text";
 import { addSummaryJob, hasSummaryJob, pinWorkflow, RETIRED_FILES, securityCallers, startsOnPullRequest, SUMMARY_GATES, withOneJob } from "@mark1russell7/conventions";
 import { SITE_CONFIG_PATH } from "@mark1russell7/site-pages/config";
 import { gapLine, workflowGaps, type ReadAt } from "@mark1russell7/conventions/permissions";
+import { declaresSecret, passSecret, PRIVATE_NAMES_SECRET, SHARED_CI } from "./caller-secret.ts";
 import { moveSetupPnpm, SETUP_PNPM_ACTION } from "./setup-pnpm.ts";
 import { moveSiteConfig, type WorkflowText } from "./site-config.ts";
 import { BOUNDARIES, BOUNDARIES_CONFIG, IMPORT_POLICIES_URL, importPoliciesFrom, lockedBoundaries, refusedDependencies, SPACES_BOUNDARIES, SPACES_COMMENT, SPACES_PATH, withSpaces, type PackageNeeds } from "./spaces.ts";
@@ -542,6 +543,48 @@ const setupPnpmRule: SyncRule = {
 };
 
 /**
+ * The rule `private-names-secret`: each call of the shared CI in a public repository passes the secret with the private
+ * name list. The rule comes after `pins`, so it reads the new pin when the pins move in the same run. A call whose pinned
+ * shared CI does not declare the secret gets no line, because GitHub refuses such a call. Then the line waits for the pin.
+ *
+ * The rule leaves a private repository: the step protects the text that is public.
+ */
+const privateNamesSecretRule: SyncRule = {
+  id: "private-names-secret",
+  why: "The shared CI reads the private name list only when its caller passes the secret. Without the line, the step `Private names of the change` examines nothing.",
+  except: [TEMPLATE_REPO],
+  async check(files, f) {
+    const read = templateReader(f);
+    if (f.private !== false || read === null) return null;
+    const changes: string[] = [];
+    const needs: string[] = [];
+    const waits: string[] = [];
+    const write: Record<string, string> = {};
+    const shared = `.github/workflows/${SHARED_CI}`;
+    const declares = async (ref: string): Promise<boolean | null> => {
+      const text = await read(shared, ref);
+      return text === null ? null : declaresSecret(text, PRIVATE_NAMES_SECRET);
+    };
+    for (const path of files.paths.filter((p) => WORKFLOW_FILE.test(p))) {
+      const text = await files.read(path);
+      if (text === null) continue;
+      const move = await passSecret({ text, secret: PRIVATE_NAMES_SECRET, call: `${f.owner}/${TEMPLATE_REPO}/${shared}@`, declares });
+      for (const s of move.stays) {
+        const job = s.job === "" ? `\`${path}\`` : `The job \`${s.job}\` of \`${path}\``;
+        if (s.kind === "form") needs.push(`${job} does not pass \`${PRIVATE_NAMES_SECRET}\` to \`${SHARED_CI}\`. A person must add the line, because ${s.reason}.`);
+        else if (s.kind === "old-pin") waits.push(`${job} has an old pin: \`${SHARED_CI}\` at \`${s.ref.slice(0, 7)}\` does not declare \`${PRIVATE_NAMES_SECRET}\`. The line comes with the move of the pin.`);
+        else waits.push(`${job} gets no line, because the train did not read \`${SHARED_CI}\` at \`${s.ref.slice(0, 7)}\`.`);
+      }
+      if (move.added.length === 0) continue;
+      write[path] = move.text;
+      changes.push(`\`${path}\`: the ${move.added.length === 1 ? "job" : "jobs"} ${move.added.map((j) => `\`${j}\``).join(", ")} ${move.added.length === 1 ? "passes" : "pass"} the secret \`${PRIVATE_NAMES_SECRET}\` to \`${SHARED_CI}\`.`);
+    }
+    if (changes.length === 0 && needs.length === 0 && waits.length === 0) return null;
+    return { changes, ...(changes.length > 0 ? { edit: { write } } : {}), needs, waits };
+  },
+};
+
+/**
  * Rule 0: a repository keeps no retired file of the template (`RETIRED_FILES` of conventions). The template gives these
  * files to no new repository, and the rule `retired-files` of conventions breaks on each one. The conventions check has
  * no fix for it, so this rule deletes the files. A retired file that a workflow line or a script of `package.json` names
@@ -936,7 +979,7 @@ const spacesRule: SyncRule = {
 };
 
 /** The sync rules, in the sequence of their application. A later rule reads the files after the changes of the earlier rules. */
-export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, setupPnpmRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule, spacesRule];
+export const SYNC_RULES: readonly SyncRule[] = [retiredRule, pinsRule, privateNamesSecretRule, setupPnpmRule, releaseScriptsRule, templateCliRule, coverageRule, lockfileCallerRule, callersRule, renovateDayRule, siteConfigRule, summaryJobRule, spacesRule];
 
 /** This function gives the file of a `uses:` value for the job count. The file is a local workflow or a shared workflow of the template. */
 function usesReader(files: RepoFiles, f: RunFacts): (uses: string) => Promise<string | null> {

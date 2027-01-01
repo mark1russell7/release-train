@@ -19,7 +19,7 @@ import type { LagHold } from "./holds.ts";
 import { adoptWhy, moveSets } from "./plan.ts";
 import type { Action, ActionItem, Plan } from "./plan.ts";
 import { UPDATE_SCRIPT, hasCiWorkflow, manifestKey, type DepType, type LockKind, type RepoHooks } from "./types.ts";
-import { securityFixes } from "./security.ts";
+import { securityChanges, securityText } from "./security.ts";
 import type { AdvisoryReading, AdvisoryTarget, SecurityFix } from "./security.ts";
 import { ownScopes } from "./settings.ts";
 import type { FixDone } from "./version-fix.ts";
@@ -426,6 +426,14 @@ export function noReadLine(accounts: readonly string[]): string {
   return `No read: the run has no token for the accounts ${accounts.join(", ")}, so it did not read or change their repositories.`;
 }
 
+/**
+ * This function gives the summary line of the repositories that the collector skipped after a failed read. It has only the
+ * count, so it stays public. The log of the run names each one.
+ */
+export function skippedLine(count: number): string {
+  return `No read: the reads of ${count} ${count === 1 ? "repository" : "repositories"} failed, so the run did not read or change ${count === 1 ? "it" : "them"}. The log names each one.`;
+}
+
 /** The security updates of a run. It names no repository, so the report stays public. */
 export interface SecurityReport {
   /** The count of the public packages whose advisories the run asked for. */
@@ -437,7 +445,13 @@ export interface SecurityReport {
    * only a private repository is open to, because the report is public.
    */
   advisories: string[];
-  /** The count of the lists of advisories that the run did not read to the end. */
+  /** The changes of public repositories that correct these advisories, each one time. They are the reason of the first place. */
+  reasons: SecurityFix[];
+  /** The count of the ready updates with a new version that an advisory of the old version still covers. */
+  coveredUpdates: number;
+  /** These changes of public repositories, each one time. Such a change does not make its update urgent. */
+  covered: SecurityFix[];
+  /** The count of the lists of advisories that the run did not read to the end. The database of OSV is one list. */
   failed: number;
   /** The count of the ranges with a form that the train cannot read. */
   unreadable: number;
@@ -454,6 +468,8 @@ export interface ApplyReport {
    * names are of accounts, not of repositories, so the report stays public. The command `apply` adds them.
    */
   noRead?: string[];
+  /** The count of the repositories that the collector skipped after a failed read. The report has only the count, so it stays public. */
+  skipped?: number;
   /** The public packages whose version on main is not on npm yet. The release workflow of each repository publishes them. */
   inFlight?: { name: string; version: string }[];
   /** The security updates that the train found by itself. Absent: the run read no advisories. */
@@ -589,6 +605,11 @@ export interface ApplyOptions {
   gh: GitHub;
   updater: Updater;
   dryRun: boolean;
+  /**
+   * The count of the repositories that the collector skipped after a failed read. The plan does not have their packages, so it
+   * cannot tell that an update is not necessary. With a count of more than 0, the run closes no pull request for that reason.
+   */
+  skipped?: number;
   only?: readonly string[] | null;
   log?: (line: string) => void;
   /** This function gives the name of a repository for the log. The default hides each private name. */
@@ -1042,7 +1063,7 @@ export function prBody(u: RepoUpdate, r: (Pick<UpdateResult, "changes" | "unreso
   }
   if (u.security && u.security.length > 0) {
     lines.push("", "This update corrects published security advisories, so it goes before the other updates of the train:", "");
-    for (const f of u.security) lines.push(`- \`${f.dep}\` ${f.from} -> ${f.to}: ${f.advisories.map((id) => `[${id}](https://github.com/advisories/${id})`).join(", ")}`);
+    for (const f of u.security) lines.push(`- ${securityText(f, true)}`);
   }
   if (r?.urgentAge && r.urgentAge.length > 0) {
     const list = r.urgentAge.map((e) => `\`${e}\``).join(", ");
@@ -1307,6 +1328,7 @@ export function publicReport(r: ApplyReport, key = ""): ApplyReport {
 export function applySummary(r: ApplyReport): string {
   const lines = [`Release train apply for ${r.owner} at ${r.at}${r.dryRun ? " (dry run)" : ""}`];
   if (r.noRead !== undefined && r.noRead.length > 0) lines.push(noReadLine(r.noRead));
+  if (r.skipped !== undefined && r.skipped > 0) lines.push(skippedLine(r.skipped));
   const prStates = new Set<RepoState>(["planned", "opened", "updated", "unchanged", "merged", "blocked"]);
   const isPr = (x: RepoResult): boolean => prStates.has(x.state) && x.kind !== SYNC_KIND && x.kind !== MERGE_KIND;
   const waves = [...new Set(r.results.filter(isPr).map((x) => x.wave ?? 0))].sort((a, b) => a - b);
@@ -1347,6 +1369,11 @@ export function applySummary(r: ApplyReport): string {
   if (r.security) {
     const s = r.security;
     lines.push(`Security updates that the train found: ${s.updates}${s.advisories.length > 0 ? ` (${s.advisories.join(", ")})` : ""}, in ${s.packages} packages.`);
+    for (const f of s.reasons) lines.push(`Goes first: ${securityText(f)}.`);
+    if (s.coveredUpdates > 0) {
+      lines.push(`Updates whose new version an advisory still covers, so the advisory does not make them urgent: ${s.coveredUpdates}.`);
+      for (const f of s.covered) lines.push(`Still covered: ${securityText(f)}.`);
+    }
     if (s.failed > 0) lines.push(`No read: ${s.failed} lists of advisories. A security update can wait its usual time.`);
     if (s.unreadable > 0) lines.push(`Advisory ranges with a form that the train cannot read: ${s.unreadable}.`);
   }
@@ -2378,18 +2405,34 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const urgentNames = new Set((o.urgent ?? []).filter((n) => publicPackages.has(n)));
   // The security updates that no person named. The requests hold only public names, as the urgent names do.
   const fixesOf = new Map<string, SecurityFix[]>();
+  const coveredOf = new Map<string, SecurityFix[]>();
   let security: SecurityReport | null = null;
   if (o.advisories) {
     const deps = new Set(sel.ready.flatMap((u) => u.items.map((i) => i.dep)));
     const targets = o.plan.nodes.filter((n) => n.kind === "package" && !n.repoPrivate && deps.has(n.name)).map((n) => ({ package: n.name, repo: `${accountOf(n.repo)}/${n.repo}` }));
     const read = targets.length > 0 ? await o.advisories(targets) : { ranges: [], failed: 0, unreadable: 0 };
     for (const u of sel.ready) {
-      const fixes = securityFixes(u.items, read.ranges);
+      const { fixes, covered } = securityChanges(u.items, read.ranges);
       if (fixes.length > 0) fixesOf.set(u.actionId, fixes);
+      if (covered.length > 0) coveredOf.set(u.actionId, covered);
     }
-    const shown = sel.ready.filter((u) => !u.private).flatMap((u) => fixesOf.get(u.actionId) ?? []);
-    const advisories = [...new Set(shown.flatMap((f) => f.advisories))].sort();
-    security = { packages: new Set(targets.map((t) => t.package)).size, updates: fixesOf.size, advisories, failed: read.failed, unreadable: read.unreadable };
+    // The report is public, so it has the changes of public repositories only. The counts have all the updates.
+    const shown = (of: ReadonlyMap<string, SecurityFix[]>): SecurityFix[] => {
+      const changes = sel.ready.filter((u) => !u.private).flatMap((u) => of.get(u.actionId) ?? []);
+      return [...new Map(changes.map((f) => [`${f.dep}|${f.from}|${f.to}`, f])).values()];
+    };
+    const reasons = shown(fixesOf);
+    const advisories = [...new Set(reasons.flatMap((f) => f.advisories.map((a) => a.id)))].sort();
+    security = {
+      packages: new Set(targets.map((t) => t.package)).size,
+      updates: fixesOf.size,
+      advisories,
+      reasons,
+      coveredUpdates: coveredOf.size,
+      covered: shown(coveredOf),
+      failed: read.failed,
+      unreadable: read.unreadable,
+    };
     if (fixesOf.size > 0) log(`Security updates that the train found: ${fixesOf.size}${advisories.length > 0 ? ` (${advisories.join(", ")})` : ""}. They go first.`);
     if (read.failed > 0) log(`::warning::The run did not read ${read.failed} lists of advisories, so a security update can wait its usual time.`);
   }
@@ -2600,8 +2643,10 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   const branches = new Set(sel.ready.flatMap((u) => (u.breaking ? [`${u.repo}@${u.breaking.branch}`] : [])));
   const waits = new Set(sel.waiting.map((w) => w.repo));
 
-  // 1. Close each open pull request of the train that the plan no longer needs.
-  for (const [repo, prs] of opened.breaking) {
+  // 1. Close each open pull request of the train that the plan no longer needs. A plan with a skipped repository is not complete, so
+  // it closes none: the update can be for a package of that repository.
+  const complete = (o.skipped ?? 0) === 0;
+  for (const [repo, prs] of complete ? opened.breaking : []) {
     for (const pr of prs) {
       if (branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
       const base0 = { repo, actionId: null, kind: null, wave: null, items: 0, pr: prRef(pr), autoMerge: null, ci: null };
@@ -2609,7 +2654,7 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
       result({ ...base0, state: "closed", detail: o.dryRun ? "The run closes this pull request: the plan has no such breaking step." : "The plan has no such breaking step for the repository." });
     }
   }
-  for (const [repo, pr] of open) {
+  for (const [repo, pr] of complete ? open : []) {
     if (sel.needed.has(repo)) continue;
     if (o.dryRun) {
       result({ repo, actionId: null, kind: null, wave: null, state: "closed", items: 0, pr: { number: pr.number, url: pr.html_url }, autoMerge: null, ci: null, detail: "The run closes this pull request: the plan has no update for the repository." });
@@ -2617,6 +2662,15 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
     }
     await closeTrainPr(repo, pr, "the plan has no update for this repository now");
     result({ repo, actionId: null, kind: null, wave: null, state: "closed", items: 0, pr: { number: pr.number, url: pr.html_url }, autoMerge: null, ci: null, detail: "The plan has no update for the repository." });
+  }
+
+  // In a plan that is not complete, such a pull request stays as it is. The skipped repository can have a release in flight
+  // that holds its ranges, so the run does not merge it. The report names it.
+  for (const [repo, prs] of complete ? [] : [...[...open].map(([name, pr]) => [name, [pr]] as const), ...opened.breaking]) {
+    for (const pr of prs) {
+      if (pr === open.get(repo) ? sel.needed.has(repo) : branches.has(`${repo}@${pr.head.ref}`) || waits.has(repo)) continue;
+      result({ repo, actionId: null, kind: null, wave: null, state: "waiting", items: 0, pr: prRef(pr), autoMerge: null, ci: null, detail: "The plan is not complete, because the reads of a repository failed. It has no update for this pull request, so the pull request waits for a complete plan." });
+    }
   }
 
   // 2. The adoptions that wait for a release. An open pull request of the train in such a repository still merges on green,
@@ -2782,6 +2836,16 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
           return;
         }
       }
+      if (existing && !complete && !urgent && bodyFingerprint(existing.body) !== u.fingerprint) {
+        // The plan has no package of a skipped repository, so its update can have fewer changes than the pull request. The
+        // pull request keeps its changes. It does not merge in this run, because a release in flight can hold a range that
+        // the plan does not show. The next complete plan updates it.
+        const why = "The plan is not complete, because the reads of a repository failed. The run does not replace the changes of the pull request.";
+        if (!o.dryRun) await disableAutoMerge(existing, u.repo);
+        record.cause = "skip";
+        result({ ...common, state: "waiting", pr: prRef(existing), autoMerge: null, ci: null, detail: why });
+        return;
+      }
       const mode = modeOf(u.repo, u.private);
       const target = { repo: u.repo, private: u.private, branch, defaultBranch: meta.default_branch, pr: existing };
       // A branch with no candidate always gets a push from the strict rule. When the limit of the run holds that push, it
@@ -2888,6 +2952,11 @@ async function applySteps(o: ApplyOptions, sofar: ApplySoFar): Promise<ApplyRepo
   async function syncQueue(s: SyncOptions, tie0: number): Promise<Turn[]> {
     if (!s.facts) {
       log("Template sync: the template is not readable, so the sync waits.");
+      return [];
+    }
+    if (!complete) {
+      // The Renovate days balance the load of all repositories. With no read of one of them, a day can move for no reason.
+      log("Template sync: the plan is not complete, so the sync waits.");
       return [];
     }
     const rules = s.rules ?? SYNC_RULES;

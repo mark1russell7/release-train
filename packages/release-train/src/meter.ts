@@ -1,6 +1,7 @@
 // The meter of the GitHub requests of a run. It counts each request by its route: the method and the path with each
 // variable segment replaced. The template holds only the words of the API and the placeholders, so it holds no name of
 // a repository, a branch or a file, and the public report can show it.
+import { isUnderBase, withoutEndSlash } from "@mark1russell7/files/url-path";
 import type { FetchFn } from "./collect.ts";
 import type { RateLimitRead } from "./github.ts";
 
@@ -165,10 +166,8 @@ export function routeTemplate(method: string, url: string, apiBase: string = GIT
   } catch {
     return null;
   }
-  if (target.origin !== base.origin) return null;
-  const prefix = base.pathname.replace(/\/+$/, "");
-  if (prefix !== "" && target.pathname !== prefix && !target.pathname.startsWith(`${prefix}/`)) return null;
-  const segments = target.pathname.slice(prefix.length).split("/").filter((s) => s !== "");
+  if (target.origin !== base.origin || !isUnderBase(target.pathname, base.pathname)) return null;
+  const segments = target.pathname.slice(withoutEndSlash(base.pathname).length).split("/").filter((s) => s !== "");
   const out: string[] = [];
   let i = 0;
   const head = segments[0];
@@ -461,12 +460,15 @@ export function rateTracker(): RateTracker {
   };
 }
 
+/** This error stops a run at its own limit. `collect` gives it no new try, because a new try cannot pass. */
+export class RunStop extends Error {}
+
 /**
  * This error stops a run. The rate limit is spent, and its reset comes after the longest wait or after the one wait of
  * the run. Its message names the reset time. The caller ends the run with the note and the exit code 0. The guard of
  * the run throws it (budget.ts), and `collect` gives it no new try.
  */
-export class RateStop extends Error {
+export class RateStop extends RunStop {
   /** The reset of the spent window, as an ISO text. */
   readonly reset: string;
   constructor(message: string, reset: string) {

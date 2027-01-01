@@ -381,6 +381,44 @@ describe("apply", () => {
     expect(states).toEqual({ "stale-repo": "closed", "app-repo": "waiting", "lib-repo": "planned", "secret-repo": "planned" });
   });
 
+  it("closes no pull request when the collector skipped a repository, because the plan is not complete", async () => {
+    const { gh } = server({
+      [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],
+      [`GET ${base}/lib-repo`]: meta,
+      [`GET ${base}/secret-repo`]: meta,
+    });
+    const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: updater(), dryRun: true, skipped: 1 });
+    expect(r.results.filter((x) => x.repo === "stale-repo")).toMatchObject([{ state: "waiting", pr: { number: 3 }, detail: expect.stringContaining("The plan is not complete") as string }]);
+    expect(r.results.map((x) => x.state)).not.toContain("closed");
+    expect(applySummary({ ...r, skipped: 2 })).toContain("No read: the reads of 2 repositories failed");
+  });
+
+  it("keeps the changes of an open pull request when the collector skipped a repository", async () => {
+    const routes: Record<string, Handler> = {
+      [`GET ${base}/secret-repo/pulls`]: (_b, u) => [200, u.searchParams.get("state") === "open" ? [pull(7, "secret-repo")] : []],
+      [`GET ${base}/secret-repo/pulls/7`]: () => [200, { ...pull(7, "secret-repo"), mergeable: true }],
+      [`GET ${base}/secret-repo`]: meta,
+      [`GET ${base}/secret-repo/commits/sha7/check-runs`]: () => [200, { check_runs: [{ status: "completed", conclusion: "success" }] }],
+      [`GET ${base}/secret-repo/commits/sha7/status`]: () => [200, { state: "pending", total_count: 0 }],
+      [`GET ${base}/secret-repo/compare/main...sha7`]: () => [200, { behind_by: 0 }],
+      [`PUT ${base}/secret-repo/pulls/7/merge`]: () => [200, { merged: true, sha: "m7" }],
+    };
+    for (const dryRun of [true, false]) {
+      const up = updater();
+      const { gh, calls } = server(routes);
+      const r = await apply({ owner: OWNER, plan: fixture(), gh, updater: up, dryRun, skipped: 1, only: ["secret-repo"] });
+      expect(r.results.find((x) => x.repo === "secret-repo")).toMatchObject({ state: "waiting", pr: { number: 7 }, detail: expect.stringContaining("The plan is not complete") as string });
+      expect(up.seen).toEqual([]);
+      expect(calls.filter((c) => c.method === "PATCH")).toEqual([]);
+      // CI is green, but a release in flight of the skipped repository is not known, so the run does not merge.
+      expect(calls.filter((c) => c.method === "PUT")).toEqual([]);
+    }
+    // With a complete plan, the same pull request gets the update.
+    const up = updater();
+    await apply({ owner: OWNER, plan: fixture(), gh: server(routes).gh, updater: up, dryRun: false, only: ["secret-repo"] });
+    expect(up.seen.map((u) => u.repo)).toEqual(["secret-repo"]);
+  });
+
   it("opens one pull request, updates an existing one and closes a stale one", async () => {
     const { gh, calls } = server({
       [`GET ${base}/stale-repo/pulls`]: () => [200, [pull(3, "stale-repo")]],
@@ -1850,7 +1888,8 @@ describe("an urgent update", () => {
 
 describe("a security update that the train finds", () => {
   const GHSA = "GHSA-aaaa-bbbb-cccc";
-  const ranges = [{ id: GHSA, package: "@ex/fix", range: "<1.0.1" }];
+  const ranges = [{ id: GHSA, package: "@ex/fix", range: "vers:npm/<1.0.1", level: "high" as const, patched: null }];
+  const REASON = `\`@ex/fix\` 1.0.0 -> 1.0.2: ${GHSA} (level high, first good version 1.0.1)`;
   const all = ["a-repo", "b-repo", "y-repo", "z-repo"];
   /** y-repo has the version that the advisory covers. z-repo already has the fix and gets a later version. */
   const fixed = (more: { private?: boolean; hiddenFix?: boolean } = {}) => {
@@ -1866,14 +1905,14 @@ describe("a security update that the train finds", () => {
     return plan(buildGraph({ owner: OWNER, repos, npm: { "@ex/fix": npm("1.0.2"), "@ex/other": npm("1.1.0") }, now: new Date("2026-01-01T00:00:00Z") }));
   };
   /** This function runs the train with no urgent name of a person. */
-  const run = async (p = fixed(), reading: Partial<AdvisoryReading> = {}) => {
+  const run = async (p = fixed(), reading: Partial<AdvisoryReading> = {}, more: { urgent?: string[]; maxPushes?: number } = {}) => {
     const asked: AdvisoryTarget[][] = [];
     const lines: string[] = [];
     const seen: RepoUpdate[] = [];
     const m = memory(all);
     const up: Updater = { async update(u) { seen.push(u); return { status: "pushed", sha: "newsha", changes: [], unresolved: [], young: [], tool: "pnpm 12.0.0", error: null }; } };
     const advisories = async (targets: readonly AdvisoryTarget[]) => { asked.push([...targets]); return { ranges, failed: 0, unreadable: 0, ...reading }; };
-    const r = await apply({ owner: OWNER, plan: p, gh: m.gh, updater: up, dryRun: false, maxPushes: 0, advisories, now: slot(0), log: (l) => lines.push(l) });
+    const r = await apply({ owner: OWNER, plan: p, gh: m.gh, updater: up, dryRun: false, maxPushes: 0, advisories, now: slot(0), log: (l) => lines.push(l), ...more });
     return { r, asked, lines, seen, calls: m.calls };
   };
 
@@ -1883,8 +1922,30 @@ describe("a security update that the train finds", () => {
     expect(r.results.find((x) => x.repo === "y-repo")).toMatchObject({ state: "opened", urgent: true });
     expect(r.results.find((x) => x.repo === "z-repo")).toMatchObject({ state: "waiting", paced: true });
     expect(r.results.find((x) => x.repo === "z-repo")).not.toHaveProperty("urgent");
-    expect(r.security).toEqual({ packages: 2, updates: 1, advisories: [GHSA], failed: 0, unreadable: 0 });
+    expect(r.security).toMatchObject({ packages: 2, updates: 1, advisories: [GHSA], coveredUpdates: 0, covered: [], failed: 0, unreadable: 0 });
     expect(applySummary(r)).toContain(`Security updates that the train found: 1 (${GHSA}), in 2 packages.`);
+    expect(applySummary(r)).toContain(`Goes first: ${REASON}.`);
+  });
+
+  it("goes before each other update, also when the limit has room for all", async () => {
+    const { seen } = await run(fixed(), {}, { maxPushes: 9 });
+    expect(seen).toHaveLength(4);
+    expect(seen[0]?.repo).toBe("y-repo");
+  });
+
+  it("gives no first place to a new version that the advisory still covers, and the plan tells it", async () => {
+    const { r } = await run(fixed(), { ranges: [{ ...ranges[0]!, range: "vers:npm/<1.0.5" }] });
+    expect(r.results.find((x) => x.repo === "y-repo")).toMatchObject({ state: "waiting", paced: true });
+    expect(r.results.some((x) => x.urgent)).toBe(false);
+    expect(r.security).toMatchObject({ updates: 0, coveredUpdates: 2 });
+    expect(applySummary(r)).toContain("so the advisory does not make them urgent: 2.");
+    expect(applySummary(r)).toContain(`Still covered: \`@ex/fix\` 1.0.0 -> 1.0.2: ${GHSA} (level high, first good version 1.0.5).`);
+  });
+
+  it("lets the name of a person win over the advisory that still covers the new version", async () => {
+    const { r, seen } = await run(fixed(), { ranges: [{ ...ranges[0]!, range: "vers:npm/<1.0.5" }] }, { urgent: ["@ex/fix"] });
+    expect(r.results.find((x) => x.repo === "y-repo")).toMatchObject({ state: "opened", urgent: true });
+    expect(seen.map((u) => u.urgentDeps)).toEqual([["@ex/fix"], ["@ex/fix"]]);
   });
 
   it("keeps the age rule, because no person named the version", async () => {
@@ -1897,6 +1958,7 @@ describe("a security update that the train finds", () => {
     const body = JSON.stringify(calls.find((c) => c.method === "POST" && c.path.endsWith("/pulls"))?.body);
     expect(body).toContain(`https://github.com/advisories/${GHSA}`);
     expect(body).toContain("`@ex/fix` 1.0.0 -> 1.0.2");
+    expect(body).toContain("(level high, first good version 1.0.1)");
   });
 
   it("asks only for public packages that a ready update changes", async () => {
@@ -1907,12 +1969,13 @@ describe("a security update that the train finds", () => {
 
   it("gives an advisory that only a private repository has as a count", async () => {
     const { r, lines } = await run(fixed({ private: true }));
-    expect(r.security).toMatchObject({ updates: 1, advisories: [] });
+    expect(r.security).toMatchObject({ updates: 1, advisories: [], reasons: [] });
     expect(`${lines.join("\n")}\n${JSON.stringify(publicReport(r, "key"))}\n${applySummary(r)}`).not.toContain(GHSA);
   });
 
   it("goes on after a failed read, and tells it", async () => {
     const { r, lines } = await run(fixed(), { ranges: [], failed: 2 });
+    expect(r.results.map((x) => [x.repo, x.state])).toEqual((await run(fixed(), { ranges: [] })).r.results.map((x) => [x.repo, x.state]));
     expect(r.results.find((x) => x.repo === "y-repo")).toMatchObject({ state: "waiting", paced: true });
     expect(applySummary(r)).toContain("No read: 2 lists of advisories.");
     expect(lines.some((l) => l.startsWith("::warning::The run did not read 2 lists"))).toBe(true);

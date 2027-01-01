@@ -1,0 +1,68 @@
+# The public API of @ex/generated
+#
+# The names of each entry of the exports field, and the declaration of each name, without comments
+# and private members. The command `api-report check` compares this file with the built .d.ts files.
+# To accept a change of the API, start the build, then `api-report update`, and review the diff.
+
+## . (dist/index.d.mts): names
+
+Alpha: .#Alpha
+type Beta: .#Beta
+parse: a-parser#parse (external)
+renamedOne: .:renamedOne#Gamma
+tools: .:tools#* (namespace)
+tools.grid: .:tools.grid#grid
+ambient: .#declare global
+ambient: .#declare module "#own"
+
+## ./svg (dist/svg.d.mts): names
+
+alpha: ./svg#alpha
+tools: .:tools#* (namespace)
+tools.grid: .:tools.grid#grid
+zeta: .#Beta
+ambient: .#declare global
+ambient: .#declare module "#own"
+ambient: ./svg#declare module "a b"
+
+## bin: 1 commands
+
+generated: ./dist/cli.mjs
+
+## Declarations
+
+### .#Alpha
+interface Alpha {
+  readonly value: 154857853 | import("./chunk.mjs").Seed;
+}
+
+### .#Beta
+type Beta = 31 | "0x1f";
+
+### .#declare global
+declare global {
+  interface Theme {}
+}
+declare global {
+  interface Window {}
+}
+
+### .#declare module "#own"
+declare module "#own" {
+  interface Extra {}
+}
+
+### ./svg#alpha
+declare function alpha(input: string): string;
+declare function alpha(input: 3 | "0x1f"): number;
+
+### ./svg#declare module "a b"
+declare module "a b" {
+  interface Extra {}
+}
+
+### .:renamedOne#Gamma
+declare const Gamma: 255 | import("./chunk.mjs").Seed;
+
+### .:tools.grid#grid
+declare function grid(input: 4096 | "0x1f"): void;
