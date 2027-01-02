@@ -26,7 +26,7 @@
     "@mark1russell7/api-report": "^0.7.3",
     "@mark1russell7/boundaries": "^0.4.2",
     "@mark1russell7/conventions": "^0.74.20",
-    "@mark1russell7/files": "^0.2.0",
+    "@mark1russell7/files": "^0.3.0",
     "@mark1russell7/optional": "^1.5.1",
     "@mark1russell7/otel-ts": "^0.16.9",
     "@mark1russell7/package-id": "^0.1.4",
