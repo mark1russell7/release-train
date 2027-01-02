@@ -23,7 +23,7 @@
   "devDependencies": {
     "@mark1russell7/api-report": "^0.7.3",
     "@mark1russell7/conventions": "^0.74.20",
-    "@mark1russell7/cue": "^9.0.0",
+    "@mark1russell7/cue": "^10.0.0",
     "@mark1russell7/ste-lint": "^0.14.0",
     "@mark1russell7/template-cli": "^0.1.0",
     "publint": "^0.3.25",
