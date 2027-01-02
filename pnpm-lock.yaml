@@ -246,8 +246,8 @@ importers:
         specifier: ^0.14.2
         version: 0.14.2
       '@mark1russell7/text':
-        specifier: ^0.2.0
-        version: 0.2.0
+        specifier: ^0.3.0
+        version: 0.3.0
       '@opentelemetry/api':
         specifier: ^1.10.0
         version: 1.10.0
@@ -1004,6 +1004,10 @@ packages:
 
   '@mark1russell7/text@0.2.0':
     resolution: {integrity: sha512-RwATyhH9VchY4BdPh46isz+Zi7ebZwF89JcvKnZ+Cr4ie/FAPZSpfZu50ziHxtnLCzAxgNddit0CuYDPZs5TEQ==}
+    engines: {node: '>=22.12'}
+
+  '@mark1russell7/text@0.3.0':
+    resolution: {integrity: sha512-2OHF4nxqeMi5g7t0b32HiIdpwrJcmxlXaLybXMbwLFf+8Ll56UA4Zq/jWl8qWZsL56Oade/VaPPdGuDyQQ7e8A==}
     engines: {node: '>=22.12'}
 
   '@mozilla/readability@0.6.0':
@@ -2257,6 +2261,8 @@ snapshots:
   '@mark1russell7/text@0.0.6': {}
 
   '@mark1russell7/text@0.2.0': {}
+
+  '@mark1russell7/text@0.3.0': {}
 
   '@mozilla/readability@0.6.0': {}
 
